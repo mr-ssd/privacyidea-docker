@@ -31,7 +31,7 @@ The issue's acceptance criterion — `docker compose config` shows no plaintext 
 
 **User-visible impact.** `docker compose config` prints no secret value for the repository stacks. `make run` brings up the compose stack with generated `secrets/` files, keeps them across runs, and no longer writes `secretkey`/`pipepper` in the repository root. The image gains an opt-in `_FILE` route; existing environment-variable deployments are unchanged.
 
-**Changed files.** `docker-compose.yml`, `example/docker-compose-posgresql.yml`, `Makefile`, `.gitignore`, `.dockerignore`, `rootfs/usr/local/bin/_privacyidea_common.sh`, `rootfs/usr/local/bin/configure_privacyidea.sh`, `structure-tests.yaml`, `openspec/config.yaml` (declared `checks:`), `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `CLAUDE.md`, plus a new `tests/test-compose-secrets.sh`. No `Dockerfile` change and no new dependency.
+**Changed files.** `docker-compose.yml`, `example/docker-compose-posgresql.yml`, `Makefile`, `.gitignore`, `.dockerignore`, `rootfs/usr/local/bin/_privacyidea_common.sh`, `rootfs/usr/local/bin/configure_privacyidea.sh`, `structure-tests.yaml`, `openspec/config.yaml` (declared `checks:` and refreshed context), `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `CLAUDE.md`, plus a new `tests/test-compose-secrets.sh`. No `Dockerfile` change and no new dependency.
 
 **Out of scope, with reasons.**
 
@@ -59,7 +59,8 @@ Every path that reads the secret-delivery rule, with the requirement that covers
 - `rootfs/usr/local/bin/_privacyidea_common.sh` — hosts the resolver; `rootfs/usr/local/bin/configure_privacyidea.sh` — resolves before configuration, URI assembly and admin bootstrap: `container-configuration` "Configuration is entirely environment-driven" and "Startup refuses to run without secrets".
 - `rootfs/opt/templates/pi-config.template` — reads the resolved `PI_SECRET_KEY` / `PI_PEPPER` from the environment at load time; unchanged code, covered by `container-configuration` "Configuration is entirely environment-driven".
 - `structure-tests.yaml` — evidence that the resolver exists in the built image and that the image still requires both secrets: `container-configuration` "Startup refuses to run without secrets".
-- `tests/test-compose-secrets.sh` (new), `openspec/config.yaml` (`checks:` entry) and `.github/workflows/ci.yml` (one step) — the regression gate: `compose-deployment` "The compose secret contract is checked in CI".
+- `tests/test-compose-secrets.sh` (new) and `.github/workflows/ci.yml` (one named non-matrix PR job) — the regression gate: `compose-deployment` "The compose secret contract is checked in CI".
+- `openspec/config.yaml` — the `checks:` entry and the refreshed `context:` block that documents the changed `make` targets and the new CI job: `compose-deployment` "The compose secret contract is checked in CI".
 - `README.md`, `AGENTS.md`, `CLAUDE.md` — operator-facing delivery and rotation documentation: `compose-deployment` "Production secret delivery and rotation are documented".
 
 ### Excluded
