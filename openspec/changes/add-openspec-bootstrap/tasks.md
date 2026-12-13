@@ -24,8 +24,8 @@
 
 ## 5. Integration evidence
 
-- [ ] 5.1 From a clean checkout of the branch with no pre-installation, run the three declared `checks` commands; record each check's name, command and exit code in the pull request, and quote the file and section that evidence every scenario no check covers.
-- [ ] 5.2 Verify the declared checks from a fresh clone and across a lockfile change: clone the branch into a temporary directory with no `node_modules` and run all three declared checks (the first run installs from the lockfile), then install an earlier lockfile into `tools/openspec/node_modules` and run the checks again to confirm the wrapper reinstalls the matching tree instead of executing the stale one; confirm a repeat run reuses the install, `git status --porcelain` stays empty, and no cache or log write lands outside `tools/openspec/`.
+- [x] 5.1 From a clean checkout of the branch with no pre-installation, run the three declared `checks` commands; record each check's name, command and exit code in the pull request, and quote the file and section that evidence every scenario no check covers.
+- [x] 5.2 Verify the declared checks from a fresh clone and across a lockfile change: clone the branch into a temporary directory with no `node_modules` and run all three declared checks (the first run installs from the lockfile), then install an earlier lockfile into `tools/openspec/node_modules` and run the checks again to confirm the wrapper reinstalls the matching tree instead of executing the stale one; confirm a repeat run reuses the install, `git status --porcelain` stays empty, and no cache or log write lands outside `tools/openspec/`.
 
 ## Workflow follow-up
 
