@@ -304,6 +304,16 @@ PY
     fi
 }
 
+# Resolve file-delivered secrets before any consumer reads the environment.
+resolve_secret_file PI_SECRET_KEY
+resolve_secret_file PI_PEPPER
+resolve_secret_file PI_DB_PASSWORD
+resolve_secret_file PI_ADMIN_PASSWORD
+
+# Required values have no defaults; refuse before a template write or bootstrap.
+require_secret_value PI_SECRET_KEY
+require_secret_value PI_PEPPER
+
 # Run configuration and setup
 generate_pi_config
 prestart_privacyidea
