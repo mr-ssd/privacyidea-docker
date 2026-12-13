@@ -35,7 +35,6 @@ services:
       - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
       - PI_PAGE_TITLE=pivacyIDEA
       - PI_SUPERUSER_REALM=administrator,api
-      - PI_DB_ARGS=ssl_check_hostname=false
       - PI_BASE_URL=http://localhost:8080
     secrets:
       - pi_db_password

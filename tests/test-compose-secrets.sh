@@ -355,6 +355,11 @@ main() {
       "pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" \
       "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
     expect_names "docker-compose.yml" "privacyIDEA image" "$(jq -r '.services.pi.image // empty' "$tmp/root.json")" "privacyidea:dev"
+    if jq -r '.services.pi.environment.PI_DB_ARGS // empty' "$tmp/root.json" | grep -q 'ssl_check_hostname'; then
+      fail "docker-compose.yml: PI_DB_ARGS carries the TLS-forcing ssl_check_hostname"
+    else
+      pass
+    fi
   fi
 
   if render "example/docker-compose-posgresql.yml" "$tmp/example.json"; then
