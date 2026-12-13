@@ -13,7 +13,6 @@ Exit status:
   2  the canary does not decrypt, or the check could not complete
 """
 
-import contextlib
 import logging
 import os
 import sys
@@ -53,6 +52,10 @@ MSG_VERIFY_FAILED = (
 )
 
 
+class ConfigLoadError(Exception):
+    """The effective configuration file could not be loaded."""
+
+
 def _effective_config_path():
     """Resolve the configuration file the gunicorn workers will load.
 
@@ -60,13 +63,19 @@ def _effective_config_path():
     values are concatenated, not joined. Flask then resolves a relative path
     against the application root (the privacyidea package directory), not the
     working directory. ``PRIVACYIDEA_CONFIGFILE`` wins when it is present in
-    the environment, exactly as it does inside the app factory.
+    the environment, exactly as it does inside the app factory. An empty
+    variable is passed through, as the entrypoint's literal expansion does, so
+    a deliberately empty ``PI_CFG_FILE`` does not silently select the default.
     """
     if "PRIVACYIDEA_CONFIGFILE" in os.environ:
         candidate = os.environ["PRIVACYIDEA_CONFIGFILE"]
     else:
-        config_dir = os.environ.get("PI_CFG_DIR") or "/etc/privacyidea"
-        config_file = os.environ.get("PI_CFG_FILE") or "pi.cfg"
+        config_dir = os.environ.get("PI_CFG_DIR")
+        if config_dir is None:
+            config_dir = "/etc/privacyidea"
+        config_file = os.environ.get("PI_CFG_FILE")
+        if config_file is None:
+            config_file = "pi.cfg"
         candidate = f"{config_dir}/{config_file}"
     return _resolve_like_flask(candidate)
 
@@ -81,42 +90,31 @@ def _resolve_like_flask(path):
     )
 
 
-def _config_is_readable(path):
-    """A missing, unreadable or non-regular config file must refuse startup."""
-    if not path or not os.path.isfile(path):
-        return False
-    try:
-        with open(path, "rb") as handle:
-            handle.read(1)
-    except OSError:
-        return False
-    return True
-
-
-def _config_loads(path):
-    """Execute the configuration file exactly as the app factory will.
-
-    Readability alone proves nothing: Flask compiles and executes the file, and
-    privacyIDEA swallows an ``OSError`` raised during that execution
-    (``from_pyfile`` in ``app.py``) and continues with fallback settings. A
-    readable file whose evaluation fails must therefore refuse startup here,
-    before any database work, instead of letting the factory fall back.
-    """
-    try:
-        from flask import Config
-
-        probe = Config(root_path="/")
-        probe.from_pyfile(path, silent=False)
-    except (Exception, SystemExit):
-        return False
-    return True
-
-
 def _create_app(path):
-    """Create the app exactly as the image's gunicorn workers do."""
+    """Create the app exactly as the image's gunicorn workers do.
+
+    The factory calls ``Config.from_pyfile`` itself and swallows an ``OSError``
+    from it, continuing with fallback settings. Wrap that one call for the
+    duration of app creation so the same, single evaluation of the file raises
+    instead: the config is loaded once per command, and a missing, unreadable
+    or failing file aborts before any database initialisation or lookup.
+    """
+    import flask
     from privacyidea.app import create_app
 
-    return create_app(config_name="production", config_file=path, silent=True)
+    original = flask.Config.from_pyfile
+
+    def strict_from_pyfile(self, filename, silent=False):
+        try:
+            return original(self, filename, silent=silent)
+        except (Exception, SystemExit) as error:
+            raise ConfigLoadError("could not load the configuration") from error
+
+    flask.Config.from_pyfile = strict_from_pyfile
+    try:
+        return create_app(config_name="production", config_file=path, silent=True)
+    finally:
+        flask.Config.from_pyfile = original
 
 
 def _canary_row():
@@ -150,6 +148,8 @@ def install(path):
             except Exception:
                 db.session.rollback()
                 return 2, MSG_INSTALL_FAILED, True
+    except ConfigLoadError:
+        return 2, MSG_CONFIG_UNREADABLE, True
     except Exception:
         return 2, MSG_INSTALL_FAILED, True
     return 0, MSG_INSTALLED, False
@@ -166,6 +166,8 @@ def verify(path):
             if row is None:
                 return 1, MSG_MISSING, True
             decrypted = decryptPassword(row.Value)
+    except ConfigLoadError:
+        return 2, MSG_CONFIG_UNREADABLE, True
     except Exception:
         return 2, MSG_VERIFY_FAILED, True
     if decrypted == CANARY_PLAINTEXT:
@@ -178,28 +180,48 @@ def _run(argv):
         return 2, USAGE, True
 
     path = _effective_config_path()
-    if not _config_is_readable(path) or not _config_loads(path):
-        return 2, MSG_CONFIG_UNREADABLE, True
-
     if argv[1] == "install":
         return install(path)
     return verify(path)
 
 
-def main(argv):
-    # Emit only the fixed diagnostics below: privacyIDEA's libraries print and
-    # log freely during app creation and crypto, and none of that output is a
-    # contract. Everything the command does runs with stdout and stderr
-    # redirected to a sink; only the outcome line reaches the container logs.
-    logging.disable(logging.CRITICAL)
-    real_stdout, real_stderr = sys.stdout, sys.stderr
-    sink = open(os.devnull, "w")
+def _silenced_run(argv):
+    """Run the command with file descriptors 1 and 2 pointed at /dev/null.
+
+    privacyIDEA prints and logs freely during app creation, and a configuration
+    file or a helper it starts can write to the inherited stdout/stderr too.
+    Redirecting the descriptors, not just the Python streams, keeps every one
+    of those writes out of the container log; only the outcome line is emitted
+    afterwards.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_stdout = os.dup(1)
+    saved_stderr = os.dup(2)
+    sink = os.open(os.devnull, os.O_WRONLY)
     try:
-        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-            status, message, is_error = _run(argv)
+        os.dup2(sink, 1)
+        os.dup2(sink, 2)
+        try:
+            return _run(argv)
+        finally:
+            # Flush anything the config or the libraries buffered before the
+            # descriptors are restored, or it would reach the real streams
+            # at interpreter exit.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved_stdout, 1)
+            os.dup2(saved_stderr, 2)
     finally:
-        sink.close()
-    stream = real_stderr if is_error else real_stdout
+        os.close(sink)
+        os.close(saved_stdout)
+        os.close(saved_stderr)
+
+
+def main(argv):
+    logging.disable(logging.CRITICAL)
+    status, message, is_error = _silenced_run(argv)
+    stream = sys.stderr if is_error else sys.stdout
     stream.write(message + "\n")
     stream.flush()
     return status
