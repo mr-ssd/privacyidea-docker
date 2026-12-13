@@ -130,10 +130,10 @@ The compose stacks in this repository deliver every credential this way:
 
 ```console
 make secrets           # create missing or empty files under secrets/
-make cleanup-secrets   # delete exactly the seven generated files
+make cleanup-secrets   # delete the seven files and any staging left behind
 ```
 
-The directory is created with mode `0700` and each file with mode `0644`, so the container's `nobody` user and the WordPress PHP user can read their own mount without privileges; Compose cannot remap a file secret's mode or ownership. An existing directory must be owned by you and private (`chmod 700 secrets`). Generation is serialized by a lock directory, `secrets/.lock`, that records the owning PID: a live owner makes the next run fail before it changes any file, and a stale lock left by a killed run is removed automatically. Remove `secrets/.lock` by hand if a run was interrupted in a way that left it behind. A symlink or other non-regular destination is refused.
+The directory is created with mode `0700` and each file with mode `0644`, so the container's `nobody` user and the WordPress PHP user can read their own mount without privileges; Compose cannot remap a file secret's mode or ownership. An existing directory must be owned by you and private (`chmod 700 secrets`). Generation and `make cleanup-secrets` share a lock directory, `secrets/.lock`, that records the owning PID: a live owner makes the other command fail before it changes any file, only the owner removes the lock, and a stale lock whose PID is no longer running is removed once by the next run. A lock directory without a readable owner PID must be removed by hand (`rm -rf secrets/.lock`). `make cleanup-secrets` also removes the staging files and stale lock directories an interrupted generation can leave behind. A symlink or other non-regular destination is refused.
 
 A direct `docker compose up` needs `make secrets` first, because the stack has no inline defaults. `make cleanup` stops the `pi` and `pi-db` containers but keeps the containers, volumes and secret files. After `make cleanup-secrets` or deleting `secrets/`, the retained database volumes still hold the passwords from their first initialization, so reset with `docker compose down -v` and then `make run`; regenerated files cannot authenticate against the old volumes.
 

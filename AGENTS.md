@@ -8,19 +8,19 @@ A Docker image that packages privacyIDEA (installed from PyPI) on `python:3.14-s
 
 ## Commands that matter
 
-From `Makefile` (default target is `help`, Makefile:125):
+From `Makefile` (default target is `help`, Makefile:194):
 
 ```bash
-make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:23)
-make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:110)
-make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:28)
-make cleanup-secrets # delete exactly the seven secrets/ files (Makefile:112)
-make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:120)
-make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:123)
-make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:26)
+make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:104)
+make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:166)
+make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:109)
+make cleanup-secrets # delete the seven secrets/ files and leftover staging under the same lock (Makefile:168)
+make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:189)
+make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:192)
+make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:107)
 ```
 
-`make run` needs `make secrets` for a direct `docker compose up` and requires container-structure-test on PATH for `make test`. The compose stack has no inline defaults: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` and passes `*_FILE` variables. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`, because retained database volumes keep their first-initialization passwords.
+`make run` needs `make secrets` for a direct `docker compose up` and requires container-structure-test on PATH for `make test`. The compose stack has no inline defaults: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` and passes `*_FILE` variables. `make secrets` and `make cleanup-secrets` share the `secrets/.lock` owner-PID lock: a live owner makes the other command fail before it changes any file, only the owner releases the lock, and a stale lock is recovered once. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`, because retained database volumes keep their first-initialization passwords.
 
 CI pipeline in `.github/workflows/ci.yml` (pull requests only, no secrets):
 

@@ -12,13 +12,13 @@ This repository builds a Docker image for [privacyIDEA](https://github.com/priva
 make build           # Build Docker image locally (tag: mr-ssd/privacyidea:dev)
 make run             # Build, create secrets, and run the privacyIDEA compose stack
 make secrets         # Create missing or empty files under the git-ignored secrets/
-make cleanup-secrets # Delete exactly the seven secrets/ files
+make cleanup-secrets # Delete the seven generated files and leftover staging files
 make test            # Run container-structure-test against the dev image
 make push            # Push dev image to registry
 make cleanup         # Stop the pi and pi-db containers, keeping volumes and secret files
 ```
 
-`make run` builds the image and starts `docker compose -f docker-compose.yml up --no-build pi`. The stack has no inline credentials: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` directory and passes `*_FILE` variables, and `make secrets` creates the missing ones with mode `0644` in a `0700` directory without overwriting existing values. A direct `docker compose up` therefore needs `make secrets` first. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`: the retained database volumes still hold their first-initialization passwords. The image resolves `PI_SECRET_KEY_FILE`, `PI_PEPPER_FILE`, `PI_DB_PASSWORD_FILE` and `PI_ADMIN_PASSWORD_FILE` in `_privacyidea_common.sh` and refuses to start on a conflicting, missing, unreadable, empty or NUL-containing file.
+`make run` builds the image and starts `docker compose -f docker-compose.yml up --no-build pi`. The stack has no inline credentials: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` directory and passes `*_FILE` variables, and `make secrets` creates the missing ones with mode `0644` in a `0700` directory without overwriting existing values. `make secrets` and `make cleanup-secrets` share the `secrets/.lock` owner-PID lock, so a live generation makes cleanup refuse and vice versa. A direct `docker compose up` therefore needs `make secrets` first. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`: the retained database volumes still hold their first-initialization passwords. The image resolves `PI_SECRET_KEY_FILE`, `PI_PEPPER_FILE`, `PI_DB_PASSWORD_FILE` and `PI_ADMIN_PASSWORD_FILE` in `_privacyidea_common.sh` and refuses to start on a conflicting, missing, unreadable, empty or NUL-containing file.
 
 Build with specific privacyIDEA version:
 ```bash
