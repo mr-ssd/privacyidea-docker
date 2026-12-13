@@ -8,3 +8,6 @@ README
 secretkey
 structure-tests-report.xml
 .opencode
+tools/openspec/node_modules
+tools/openspec/.npm-cache
+tools/openspec/.npm-logs

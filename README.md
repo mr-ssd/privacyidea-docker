@@ -215,6 +215,74 @@ The key folders above have subfolders that are designated for specific actions. 
 
 We'd love for you to contribute to this container. You can request new features by creating an issue, or submitting a pull request with your contribution.
 
+## Change flow
+
+This repository uses OpenSpec for spec-driven changes. Behaviour is described in `openspec/specs/`; a change is a folder under `openspec/changes/<change-id>/` with a proposal, delta specs, tasks and (when the change needs one) a design. `openspec/config.yaml` declares the project context, the artifact rules, the checks that provide evidence and the steps that run after a merge.
+
+Changes come in three sizes:
+
+| Size | Use it for | Path |
+| --- | --- | --- |
+| **Direct** | A behaviour-restoring bug fix, typo, dependency bump, config change or tests for existing behaviour, with no change to what the specs say. | Branch, PR, Verify, In Review. No change folder. |
+| **Standard** | New or changed behaviour with a clear shape: one or a few capabilities, no new architecture. | Proposal → Proposal Review → Apply → Verify → In Review → Archive. |
+| **Large** | Cross-cutting work, new architecture, an unclear problem, or an infra/security surface across several capabilities. | Explore first, then one artifact at a time (proposal, specs, design, tasks) → Proposal Review → Apply → Verify → In Review → Archive. |
+
+Every Standard or Large change follows the same order, on one branch (`openspec/<ISSUE-KEY>-<change-id>`) and one **draft** pull request:
+
+| Stage | What happens | Commands and entry points |
+| --- | --- | --- |
+| **Proposal** | The change folder and its artifacts are created. | `/openspec-propose "<idea>"` for Standard; `/openspec-new-change` then `/openspec-continue-change` for Large. Validate with `bash tools/openspec/run.sh validate --all --strict`. |
+| **Proposal Review** | The maintainer approves the proposal or sends it back. | — |
+| **Apply** | The implementation lands; each finished task is ticked in `tasks.md`, and the declared checks are recorded. | `/openspec-apply-change <change-id>`, then the checks below. |
+| **Verify** | Every scenario is mapped to its evidence; code review and the triggered Security/DevOps reviews run. | `/openspec-verify-change <change-id>`. |
+| **In Review** | The Coordinator marks the pull request ready for review; the maintainer accepts or sends it back. | — |
+| **Archive** | The delta specs are merged into `openspec/specs/` and the change folder moves to `openspec/changes/archive/`, in the same pull request. | `bash tools/openspec/run.sh archive <change-id> --yes`, then both validation commands below. |
+
+One change means one branch and one pull request: proposal, apply, verify fixes and archive all land there. Only the Coordinator marks a pull request ready for review, and only the maintainer merges.
+
+The stage commands are the committed OpenSpec skills in `.agents/skills/` (exposed at `.claude/skills/`). They call `openspec` from `PATH`, so put the pinned binary first instead of letting a host-global copy win:
+
+```sh
+export PATH="$PWD/tools/openspec/node_modules/.bin:$PATH"
+```
+
+### Provisioning and validation
+
+The CLI is pinned through the committed lockfile (`tools/openspec/package.json` and `package-lock.json`) and CI runs it on Node 22.24.0 — the smallest exact release that meets the lockfile's `>= 22.20.0` engine floor. Install it from the repository root:
+
+```sh
+npm ci --prefix tools/openspec
+```
+
+`bash tools/openspec/run.sh <arguments>` is the shortcut used by the declared checks: it resolves the pinned binary relative to the script, installs it from the lockfile with engine enforcement when `tools/openspec/node_modules` is absent or stale, then runs it. The install, its npm cache and its logs stay inside the git-ignored `tools/openspec/` paths, and a failed install exits non-zero:
+
+```sh
+bash tools/openspec/run.sh --version
+```
+
+The `OpenSpec validation` CI job installs the lockfile with engine enforcement, audits it, and runs:
+
+```sh
+npm ci --engine-strict --prefix tools/openspec
+npm audit --omit=dev --prefix tools/openspec
+tools/openspec/node_modules/.bin/openspec validate --all --strict --json
+tools/openspec/node_modules/.bin/openspec validate --archived
+```
+
+The three declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation:
+
+```sh
+bash tools/openspec/run.sh validate --all --strict
+bash tools/openspec/run.sh validate --archived
+bash tests/test-release-input.sh
+```
+
+`openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.
+
+The wrapper keeps the install only while it matches the committed `package.json` and `package-lock.json`; when either changes it reinstalls, so a tree from an older lockfile is never executed. This repository declares no `post_merge:` step, so nothing runs unattended after a merge and the close-out is merge confirmation.
+
+Upgrading the CLI is its own change: bump the version in `tools/openspec/package.json`, regenerate `tools/openspec/package-lock.json` with `npm install --prefix tools/openspec`, commit both files together, and re-check the engine floor against the Node pin.
+
 ## Persistence
 
 The image chowns `/data/privacyidea` and `/etc/privacyidea` to `nobody` at build time. Bind mounts and reused named volumes do not inherit this ownership. If a mount is owned by another UID, `nobody` cannot write: SQLite startup fails with `PI_DATA_DIR ... is not writable`, and external-DB key/config writes fail. Use a fresh named volume, which copies ownership on first use, or pre-chown a bind mount to the `nobody` UID.

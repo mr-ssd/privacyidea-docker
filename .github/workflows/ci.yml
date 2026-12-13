@@ -83,6 +83,54 @@ jobs:
       - name: Test release input resolution
         run: bash tests/test-release-input.sh
 
+  openspec:
+    name: OpenSpec validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      # Keep the CLI's notice/telemetry state out of the runner's home.
+      OPENSPEC_TELEMETRY: '0'
+      DO_NOT_TRACK: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.24.0'
+
+      # The CLI comes from the committed lockfile, so the pinned package tree
+      # and engine floor decide the version that gates this pull request.
+      # engine-strict turns that floor into a real gate.
+      - name: Install pinned OpenSpec CLI
+        run: npm ci --engine-strict --prefix tools/openspec
+
+      - name: Audit the pinned toolchain
+        run: npm audit --omit=dev --prefix tools/openspec
+
+      - name: Validate change set
+        run: |
+          tools/openspec/node_modules/.bin/openspec validate --all --strict --json
+          tools/openspec/node_modules/.bin/openspec validate --archived
+
+      # The wrapper is what the declared checks run, so its fresh-install
+      # branch needs coverage: copy the tracked toolchain to a tree with no
+      # node_modules and let the wrapper provision itself.
+      - name: Exercise the wrapper on a fresh tree
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/tools/openspec"
+          cp tools/openspec/package.json tools/openspec/package-lock.json \
+            tools/openspec/run.sh "$tmp/tools/openspec/"
+          test "$(bash "$tmp/tools/openspec/run.sh" --version)" = "2.3.0"
+
   test:
     name: Test ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
