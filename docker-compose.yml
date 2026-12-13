@@ -2,16 +2,25 @@ services:
   pi-db:
     image: mariadb:10.11
     ports:
-      - '3306:3306'
+      - '127.0.0.1:3306:3306'
     environment:
       - MARIADB_DATABASE=privacyidea
       - MARIADB_USER=privacyidea
-      - MARIADB_ROOT_PASSWORD=${PI_DB_ROOT_PASSWORD:-privacyidea_root}
-      - MARIADB_PASSWORD=${PI_DB_PASSWORD:-privacyidea@123}
+      - MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password
+      - MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password
+    secrets:
+      - pi_db_root_password
+      - pi_db_password
     volumes:
       - pi_db_data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
+      interval: 10s
+      timeout: 5s
+      retries: 10
   pi:
     build: .
+    image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
     ports:
       - '8080:8080'
     environment:
@@ -19,39 +28,71 @@ services:
       - PI_DB_NAME=privacyidea
       - PI_DB_HOST=pi-db
       - PI_DB_USER=privacyidea
-      - PI_DB_PASSWORD=privacyidea@123
-      - PI_SECRET_KEY=suppersecretkey_privacyidea_min32bytes_secret!
-      - PI_PEPPER=secretworduseforadminencrypt
+      - PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password
+      - PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key
+      - PI_PEPPER_FILE=/run/secrets/pi_pepper
       - PI_ADMIN_USER=admin
-      - PI_ADMIN_PASSWORD=privacyidea
+      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
       - PI_PAGE_TITLE=pivacyIDEA
       - PI_SUPERUSER_REALM=administrator,api
-      - PI_DB_ARGS=ssl_check_hostname=false
       - PI_BASE_URL=http://localhost:8080
+    secrets:
+      - pi_db_password
+      - pi_secret_key
+      - pi_pepper
+      - pi_admin_password
     depends_on:
-      - pi-db
+      pi-db:
+        condition: service_healthy
   wp-db:
     image: mariadb:10.11
     ports:
-      - '3307:3306'
+      - '127.0.0.1:3307:3306'
     environment:
       - MARIADB_DATABASE=wordpress
       - MARIADB_USER=wordpress
-      - MARIADB_ROOT_PASSWORD=${WP_DB_ROOT_PASSWORD:-wordpress_root}
-      - MARIADB_PASSWORD=${WP_DB_PASSWORD:-wordpress}
+      - MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password
+      - MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password
+    secrets:
+      - wp_db_root_password
+      - wp_db_password
     volumes:
       - wp_db_data:/var/lib/mysql
+    healthcheck:
+      test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
+      interval: 10s
+      timeout: 5s
+      retries: 10
   wp:
     image: wordpress:6
     ports:
       - '8081:80'
     depends_on:
-      - wp-db
+      wp-db:
+        condition: service_healthy
     environment:
       - WORDPRESS_DB_HOST=wp-db:3306
       - WORDPRESS_DB_USER=wordpress
       - WORDPRESS_DB_NAME=wordpress
-      - WORDPRESS_DB_PASSWORD=wordpress
+      - WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password
+    secrets:
+      - wp_db_password
+
+secrets:
+  pi_db_root_password:
+    file: ./secrets/pi_db_root_password
+  pi_db_password:
+    file: ./secrets/pi_db_password
+  pi_secret_key:
+    file: ./secrets/pi_secret_key
+  pi_pepper:
+    file: ./secrets/pi_pepper
+  pi_admin_password:
+    file: ./secrets/pi_admin_password
+  wp_db_root_password:
+    file: ./secrets/wp_db_root_password
+  wp_db_password:
+    file: ./secrets/wp_db_password
 
 volumes:
   pi_db_data:

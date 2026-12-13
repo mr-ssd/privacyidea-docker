@@ -9,12 +9,16 @@ This repository builds a Docker image for [privacyIDEA](https://github.com/priva
 ## Build Commands
 
 ```bash
-make build       # Build Docker image locally (tag: mr-ssd/privacyidea:dev)
-make run         # Build, create volumes, generate secrets, and run container
-make test        # Run container-structure-test against the dev image
-make push        # Push dev image to registry
-make cleanup     # Remove container, volumes, and secret files
+make build           # Build Docker image locally (tag: mr-ssd/privacyidea:dev)
+make run             # Build, create secrets, and run the privacyIDEA compose stack
+make secrets         # Create missing or empty files under the git-ignored secrets/
+make cleanup-secrets # Delete the seven generated files and leftover staging files
+make test            # Run container-structure-test against the dev image
+make push            # Push dev image to registry
+make cleanup         # Stop the pi and pi-db containers, keeping volumes and secret files
 ```
+
+`make run` builds the image and starts `docker compose -f docker-compose.yml up --no-build pi`. The stack has no inline credentials: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` directory and passes `*_FILE` variables, and `make secrets` creates the missing ones with mode `0644` in a `0700` directory without overwriting existing values. `make secrets` and `make cleanup-secrets` share exactly one `secrets/.lock` owner-PID lock: a run refuses whenever it exists, live or dead, and only its owner or the operator removes it. There is no automatic staleness test and no `.lock.recover` directory, so an interrupted run's lock is cleared by hand with `rm -rf secrets/.lock`. A direct `docker compose up` therefore needs `make secrets` first. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`: the retained database volumes still hold their first-initialization passwords. The image resolves `PI_SECRET_KEY_FILE`, `PI_PEPPER_FILE`, `PI_DB_PASSWORD_FILE` and `PI_ADMIN_PASSWORD_FILE` in `_privacyidea_common.sh` and refuses to start on a conflicting, missing, unreadable, empty or NUL-containing file.
 
 Build with specific privacyIDEA version:
 ```bash
@@ -51,6 +55,9 @@ docker build --build-arg PI_VERSION=3.14 -t privacyidea:test .
 ### Database Support
 Supports SQLite (default), MariaDB/MySQL, and PostgreSQL. The `SQLALCHEMY_DATABASE_URI` is constructed in `configure_privacyidea.sh` from `PI_DB_VENDOR`, `PI_DB_HOST`, `PI_DB_PORT`, `PI_DB_USER`, `PI_DB_PASSWORD`, `PI_DB_NAME`.
 
+### Secrets
+`PI_SECRET_KEY`, `PI_PEPPER`, `PI_DB_PASSWORD` and `PI_ADMIN_PASSWORD` may instead be delivered through their `_FILE` companions before the configuration is generated. The resolver in `_privacyidea_common.sh` strips trailing newlines, keeps the rest of the file verbatim, rejects NUL bytes and exits on every refusal; two routes set at once is a refusal. Required values (`PI_SECRET_KEY`, `PI_PEPPER`) have no defaults. The compose stacks deliver every credential this way, and `example/docker-compose-posgresql.yml` expects four operator-provisioned files under `secrets/` and builds from this checkout under the tag `privacyidea:example`.
+
 ## Testing
 
 ### Container Structure Tests
@@ -62,6 +69,8 @@ Defined in `structure-tests.yaml`, validates:
 - Binary permissions
 
 Run with: `container-structure-test test --image mr-ssd/privacyidea:dev --config structure-tests.yaml`
+
+The compose secret contract is checked without an image or secret files: `bash tests/test-compose-secrets.sh` renders both operator compose files with a scrubbed environment (Docker Compose 2.19 or newer) and exercises `make secrets` in a throwaway copy.
 
 ### Integration Tests
 `docker-compose-test.yml` spins up the container and a test script (`run-tests.sh`) that waits for privacyIDEA to be ready and verifies the page title.

@@ -94,3 +94,140 @@ commandTests:
       - "-lc"
       - "grep -q 'handlers: \\[console\\]' /opt/privacyidea/pi-logging.yml"
     exitCode: 0
+  - name: "Secret file is resolved into its variable"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        set -eu
+        printf 'fixture-secret-value\n\n' > /tmp/cst-secret-ok
+        PI_SECRET_KEY_FILE=/tmp/cst-secret-ok
+        export PI_SECRET_KEY_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_SECRET_KEY
+        python3 -c 'import os,sys; sys.exit(0 if os.environ.get("PI_SECRET_KEY") == "fixture-secret-value" and "PI_SECRET_KEY_FILE" not in os.environ else 1)'
+    exitCode: 0
+  - name: "Secret file is not parsed as a key-value store"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        set -eu
+        printf 'first=one\nsecond two\n' > /tmp/cst-secret-multiline
+        printf 'first=one\nsecond two' > /tmp/cst-secret-expected
+        PI_PEPPER_FILE=/tmp/cst-secret-multiline
+        export PI_PEPPER_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_PEPPER
+        python3 -c 'import os,sys; sys.stdout.write(os.environ.get("PI_PEPPER",""))' > /tmp/cst-secret-actual
+        cmp /tmp/cst-secret-expected /tmp/cst-secret-actual
+    exitCode: 0
+  - name: "Resolver keeps a direct value without a companion"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        set -eu
+        PI_ADMIN_PASSWORD=direct-value
+        export PI_ADMIN_PASSWORD
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_ADMIN_PASSWORD
+        python3 -c 'import os,sys; sys.exit(0 if os.environ.get("PI_ADMIN_PASSWORD") == "direct-value" else 1)'
+    exitCode: 0
+  - name: "Resolver refuses both routes"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        exec 2>&1
+        printf 'value\n' > /tmp/cst-secret-both
+        PI_SECRET_KEY=direct
+        PI_SECRET_KEY_FILE=/tmp/cst-secret-both
+        export PI_SECRET_KEY PI_SECRET_KEY_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_SECRET_KEY
+    exitCode: 1
+    expectedOutput:
+      - "PI_SECRET_KEY and PI_SECRET_KEY_FILE are both set"
+  - name: "Resolver refuses an empty companion path"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        exec 2>&1
+        PI_SECRET_KEY_FILE=
+        export PI_SECRET_KEY_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_SECRET_KEY
+    exitCode: 1
+    expectedOutput:
+      - "PI_SECRET_KEY_FILE path is empty"
+  - name: "Resolver refuses a missing secret file"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        exec 2>&1
+        PI_SECRET_KEY_FILE=/tmp/cst-secret-missing/pi_secret_key
+        export PI_SECRET_KEY_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_SECRET_KEY
+    exitCode: 1
+    expectedOutput:
+      - "PI_SECRET_KEY_FILE path '.*' does not exist"
+  - name: "Resolver refuses a non-regular secret path"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        exec 2>&1
+        mkdir -p /tmp/cst-secret-directory
+        PI_PEPPER_FILE=/tmp/cst-secret-directory
+        export PI_PEPPER_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_PEPPER
+    exitCode: 1
+    expectedOutput:
+      - "PI_PEPPER_FILE path '.*' is not a readable regular file"
+  - name: "Resolver refuses an empty secret file"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        exec 2>&1
+        : > /tmp/cst-secret-empty
+        PI_PEPPER_FILE=/tmp/cst-secret-empty
+        export PI_PEPPER_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_PEPPER
+    exitCode: 1
+    expectedOutput:
+      - "PI_PEPPER_FILE path '.*' is empty"
+  - name: "Resolver refuses a NUL byte in a secret file"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        exec 2>&1
+        printf 'abc\000def\n' > /tmp/cst-secret-nul
+        PI_PEPPER_FILE=/tmp/cst-secret-nul
+        export PI_PEPPER_FILE
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_PEPPER
+    exitCode: 1
+    expectedOutput:
+      - "PI_PEPPER_FILE path '.*' contains a NUL byte"
+  - name: "Startup refuses a required secret that resolves empty"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        exec 2>&1
+        PI_SECRET_KEY=
+        export PI_SECRET_KEY
+        source /usr/local/bin/_privacyidea_common.sh
+        resolve_secret_file PI_SECRET_KEY
+        require_secret_value PI_SECRET_KEY
+    exitCode: 1
+    expectedOutput:
+      - "PI_SECRET_KEY is unset or empty"
