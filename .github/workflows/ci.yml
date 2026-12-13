@@ -83,6 +83,33 @@ jobs:
       - name: Test release input resolution
         run: bash tests/test-release-input.sh
 
+  openspec:
+    name: OpenSpec validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.12.0'
+
+      # The CLI comes from the committed lockfile, so the version that gates
+      # this pull request is the same one the close-out runs after a merge.
+      - name: Install pinned OpenSpec CLI
+        run: npm ci --prefix tools/openspec
+
+      - name: Validate change set
+        run: |
+          tools/openspec/node_modules/.bin/openspec validate --all --strict --json
+          tools/openspec/node_modules/.bin/openspec validate --archived
+
   test:
     name: Test ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}

@@ -1,0 +1,10 @@
+{
+  "name": "privacyidea-docker-openspec-toolchain",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned OpenSpec CLI used by the repository's change workflow and CI validation gate.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@fission-ai/openspec": "2.3.0"
+  }
+}

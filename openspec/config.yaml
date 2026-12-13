@@ -1,0 +1,83 @@
+schema: spec-driven
+
+# Facts below come from Makefile, .github/workflows/ci.yml and
+# structure-tests.yaml. The known documentation drift recorded in
+# docs/project-profile.md (README TLS/PI_AUTO_UPDATE wording, AGENTS.md
+# ShellCheck severity and pins) is left unfixed and is not repeated here.
+
+context: |
+  privacyidea-docker builds and publishes a container image that installs
+  privacyIDEA from PyPI. The image is built with Docker from a digest-pinned
+  Python base (Dockerfile) and runs as the unprivileged `nobody` user with the
+  `tini` entrypoint and `/data/privacyidea` as its data volume; the image
+  declares port 8080. Runtime configuration is driven by `PI_*` environment
+  variables rendered by the bootstrap scripts under `rootfs/`.
+
+  Local commands, run from the repository root (source: Makefile):
+    make build    # docker build -t $(IMAGE):$(IMAGE_TAG) .
+    make test     # container-structure-test against the already built image
+    make run      # create volume and secrets, then docker run with -p 8080:8080
+    make push     # docker push $(IMAGE):$(IMAGE_TAG)
+    make cleanup  # stop/remove the dev container and remove the data volume
+
+  Pull-request CI, all on GitHub-hosted ubuntu-24.04 or ubuntu-24.04-arm
+  runners (source: .github/workflows/ci.yml):
+    - hadolint on Dockerfile with failure-threshold error, plus SARIF upload
+    - ShellCheck with severity error over the tracked scripts
+    - actionlint on the workflows
+    - bash tests/test-release-input.sh (release input accept/reject cases)
+    - docker build on amd64 and arm64
+    - container-structure-test test --image privacyidea:test --config structure-tests.yaml
+    - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
+    - an installed privacyIDEA version assertion
+
+  Image metadata, users, files, permissions and selected runtime configuration
+  are asserted by structure-tests.yaml (source: structure-tests.yaml): the
+  metadata test pins the entrypoint, exposed port 8080, volume
+  /data/privacyidea, the default PI_* values and the `nobody` user; file and
+  command tests assert the bootstrap scripts, the virtualenv binaries, a
+  writable data directory, stdout logging and the audit module override.
+
+  Deployment: the container persists state in /data/privacyidea (SQLite by
+  default, configurable through PI_DB_* or SQLALCHEMY_DATABASE_URI), requires
+  PI_SECRET_KEY and PI_PEPPER, and serves HTTP on 8080 or HTTPS on the
+  PI_SSLPORT (default 8443) when both TLS files exist. Publication routes,
+  registry channels and approval boundaries are operator instructions in
+  docs/release-runbook.md.
+
+# Per-artifact rules.
+rules:
+  proposal:
+    - State the user-visible impact of the change.
+    - State the risks of the change, including its rollback when infra or runtime behaviour changes.
+  specs:
+    - Requirements use SHALL or MUST.
+    - Every requirement has at least one `#### Scenario:` with WHEN/THEN bullets.
+  design:
+    - Cover rollback whenever the change touches infrastructure or a runtime version.
+  tasks:
+    - Include the tests or scenario evidence in the task group that owns the work.
+    - Include the documentation updates the change needs in the task group that owns the work.
+
+# Advisory guidance for archive, per the team's same-pull-request rule.
+operations:
+  archive:
+    guidance:
+      - Archive happens in the same pull request as the change, before merge.
+      - Re-run `tools/openspec/node_modules/.bin/openspec validate --all --strict` and `tools/openspec/node_modules/.bin/openspec validate --archived` after archiving and report both results.
+
+# Evidence this repository provides for a change, run from the repository root
+# in this order after `npm ci --prefix tools/openspec` on Node 22.12.0.
+checks:
+  - name: openspec-validate
+    run: tools/openspec/node_modules/.bin/openspec validate --all --strict
+  - name: openspec-validate-archived
+    run: tools/openspec/node_modules/.bin/openspec validate --archived
+  - name: release-input-tests
+    run: bash tests/test-release-input.sh
+
+# Steps that run after a merge, from fetched origin/main, before the issue closes.
+post_merge:
+  - name: openspec-validate-main
+    run: tools/openspec/node_modules/.bin/openspec validate --all --strict
+    notes: Read-only and idempotent; safe to re-run if a close-out is repeated.

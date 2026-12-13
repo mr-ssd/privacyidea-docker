@@ -215,6 +215,55 @@ The key folders above have subfolders that are designated for specific actions. 
 
 We'd love for you to contribute to this container. You can request new features by creating an issue, or submitting a pull request with your contribution.
 
+## Change flow
+
+This repository uses OpenSpec for spec-driven changes. Behaviour is described in `openspec/specs/`; a change is a folder under `openspec/changes/<change-id>/` with a proposal, delta specs, tasks and (when the change needs one) a design. `openspec/config.yaml` declares the project context, the artifact rules, the checks that provide evidence and the steps that run after a merge.
+
+Changes come in three sizes:
+
+| Size | Use it for | Path |
+| --- | --- | --- |
+| **Direct** | A behaviour-restoring bug fix, typo, dependency bump, config change or tests for existing behaviour, with no change to what the specs say. | Branch, PR, Verify, In Review. No change folder. |
+| **Standard** | New or changed behaviour with a clear shape: one or a few capabilities, no new architecture. | Proposal → Proposal Review → Apply → Verify → In Review → Archive. |
+| **Large** | Cross-cutting work, new architecture, an unclear problem, or an infra/security surface across several capabilities. | Explore first, then one artifact at a time (proposal, specs, design, tasks) → Proposal Review → Apply → Verify → In Review → Archive. |
+
+Every Standard or Large change follows the same order:
+
+1. **Proposal** — the change folder is created on branch `openspec/<ISSUE-KEY>-<change-id>` and opened as a **draft pull request**.
+2. **Proposal Review** — the maintainer approves the proposal or sends it back.
+3. **Apply** — the implementation lands on the same branch; each finished task is ticked in `tasks.md`. The pull request stays a **draft**.
+4. **Verify** — QA maps every scenario to its evidence, the change is code-reviewed, and the triggered Security/DevOps reviews run.
+5. **In Review** — the maintainer accepts, then Archive merges the delta specs into `openspec/specs/` in the same pull request.
+6. The maintainer merges. Only the maintainer merges, and only the maintainer marks a pull request ready for review.
+
+One change means one branch and one pull request: proposal, apply, verify fixes and archive all land there.
+
+### Provisioning and validation
+
+The OpenSpec CLI is pinned through a committed lockfile. Install it from the repository root (Node 22.12.0 is what CI uses; any version at or above the package floor works locally):
+
+```sh
+npm ci --prefix tools/openspec
+```
+
+The CLI is then `tools/openspec/node_modules/.bin/openspec`. The same two commands gate every pull request in the `OpenSpec validation` CI job:
+
+```sh
+tools/openspec/node_modules/.bin/openspec validate --all --strict
+tools/openspec/node_modules/.bin/openspec validate --archived
+```
+
+Both commands run from the repository root after `npm ci`; `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set. The `checks:` entries in `openspec/config.yaml` also include `bash tests/test-release-input.sh`, so the full evidence set for a change is:
+
+```sh
+npm ci --prefix tools/openspec
+tools/openspec/node_modules/.bin/openspec validate --all --strict
+tools/openspec/node_modules/.bin/openspec validate --archived
+bash tests/test-release-input.sh
+```
+
+Upgrading the CLI is its own change: bump the version in `tools/openspec/package.json`, regenerate `tools/openspec/package-lock.json` with `npm install --prefix tools/openspec`, and commit both files together.
+
 ## Persistence
 
 The image chowns `/data/privacyidea` and `/etc/privacyidea` to `nobody` at build time. Bind mounts and reused named volumes do not inherit this ownership. If a mount is owned by another UID, `nobody` cannot write: SQLite startup fails with `PI_DATA_DIR ... is not writable`, and external-DB key/config writes fail. Use a fresh named volume, which copies ownership on first use, or pre-chown a bind mount to the `nobody` UID.

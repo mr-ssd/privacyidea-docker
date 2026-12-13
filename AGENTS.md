@@ -29,6 +29,14 @@ docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut
 docker compose --file docker-compose-test.yml down -v
 ```
 
+The spec-driven change flow (`README.md` → "Change flow") adds one more gate. Provision the pinned CLI once per checkout and run the two commands the `OpenSpec validation` CI job runs from the repository root:
+
+```bash
+npm ci --prefix tools/openspec                                    # Node 22.12.0 in CI
+tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
+tools/openspec/node_modules/.bin/openspec validate --archived             # ci.yml openspec job
+```
+
 Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, validated manual dispatch): builds one multi-platform staging index, tests the exact digest natively on amd64 and arm64, then promotes it in a serialized publish job. Manual dispatch is `channel=release` on a `v*` tag (with matching `pi_version`) or `channel=edge` on `main`; routing and rejection messages live in `.github/scripts/resolve-release-input.sh` and are tested by `bash tests/test-release-input.sh`. Lint is hadolint with `failure-threshold: error`, shellcheck at `warning`, and actionlint. Version tags come only from release refs; `main` publishes `edge` and `sha-<12>`. Trivy is a blocking CRITICAL gate with `ignore-unfixed` and `.trivyignore` exceptions. `.github/workflows/check-pi-version.yml` runs daily, creates missing `v*` tags at or above the 3.14 floor, dispatches release.yml, verifies the queued run, and re-dispatches tags that have no GitHub release.
 
 ## Repository map
@@ -111,6 +119,7 @@ None currently. The former `PI_DB_PASSWORD` double-encoding note was a contract,
 
 ## Working rules for agents
 
+- Follow the change flow in `README.md` → "Change flow": Direct, Standard or Large, then Proposal Review → Apply → Verify → Archive, on one branch and one draft pull request. Behaviour changes go through the OpenSpec specs, and the `OpenSpec validation` job (`npm ci --prefix tools/openspec`, then the two `openspec validate` commands above) must pass before a pull request is ready.
 - Read the code, not the README, to determine behaviour; treat README/CLAUDE.md claims as needing verification (see drift above).
 - Configuration/data-plane changes go through environment variables and `pi-config.template` (or new `PI_*` keys read there) — not edits to generated runtime files.
 - Do not add a HEALTHCHECK-motivated change alone: `curl` was installed into the image (Dockerfile:41) for a healthcheck that does not exist; if you introduce one, wire it in the same change and update structure-tests.yaml.
