@@ -8,6 +8,11 @@
 # is repeated when either manifest changes so a stale tree is never executed.
 set -euo pipefail
 
+# The CLI writes telemetry/notice state under $XDG_CONFIG_HOME (or ~/.config);
+# the checks must leave everything outside the checkout untouched.
+export OPENSPEC_TELEMETRY=0
+export DO_NOT_TRACK=1
+
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cli="${script_dir}/node_modules/.bin/openspec"
 stamp="${script_dir}/node_modules/.openspec-manifest.sha256"

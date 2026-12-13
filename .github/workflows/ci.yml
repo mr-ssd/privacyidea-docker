@@ -89,6 +89,10 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    env:
+      # Keep the CLI's notice/telemetry state out of the runner's home.
+      OPENSPEC_TELEMETRY: '0'
+      DO_NOT_TRACK: '1'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,9 +104,9 @@ jobs:
         with:
           node-version: '22.24.0'
 
-      # The CLI comes from the committed lockfile, so the version that gates
-      # this pull request is the same one the close-out runs after a merge.
-      # engine-strict turns the lockfile's engine floor into a real gate.
+      # The CLI comes from the committed lockfile, so the pinned package tree
+      # and engine floor decide the version that gates this pull request.
+      # engine-strict turns that floor into a real gate.
       - name: Install pinned OpenSpec CLI
         run: npm ci --engine-strict --prefix tools/openspec
 
@@ -125,7 +129,7 @@ jobs:
           mkdir -p "$tmp/tools/openspec"
           cp tools/openspec/package.json tools/openspec/package-lock.json \
             tools/openspec/run.sh "$tmp/tools/openspec/"
-          bash "$tmp/tools/openspec/run.sh" --version
+          test "$(bash "$tmp/tools/openspec/run.sh" --version)" = "2.3.0"
 
   test:
     name: Test ${{ matrix.arch }}
