@@ -9,6 +9,7 @@ secretkey
 secrets/
 .env
 .env.*
+*.env
 structure-tests-report.xml
 .opencode
 tools/openspec/node_modules
