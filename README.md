@@ -246,14 +246,15 @@ A deployment upgraded from an image that recorded no canary records one on its f
 Startup behaviour around the check:
 
 - A database that was never initialized cannot hold a canary, so a container with `PI_SKIP_BOOTSTRAP=true` over an empty database refuses to start. `PI_SKIP_BOOTSTRAP` skips bootstrap only; it does not skip the canary check.
-- An unreachable database, an unreadable or missing effective configuration file (`PRIVACYIDEA_CONFIGFILE`, else `${PI_CFG_DIR}/${PI_CFG_FILE}`), or a failing encryption module also refuses startup with status 2. The container's restart policy retries it, so a temporary database outage delays startup rather than serving a system that cannot decrypt tokens.
+- An unreachable database, an unreadable or missing effective configuration file (`PRIVACYIDEA_CONFIGFILE`, else `${PI_CFG_DIR}/${PI_CFG_FILE}`), a configuration file whose evaluation fails, or a failing encryption module refuses startup at the canary step with status 2, before privacyIDEA starts. The exit status is per stage: a database outage that a configured `PI_AUTO_UPDATE` schema upgrade reaches first keeps that step's existing status 1, and privacyIDEA still does not start.
+- Neither the container nor the reference compose files set a restart policy, so Docker's default (`no`) leaves a refused container stopped. To make a temporary outage delay startup instead of leaving the service down, configure a restart policy, for example `restart: unless-stopped`; without one, start the container again after the cause is fixed. Changing the compose stack is outside this change.
 - privacyIDEA filters instance-internal `__` keys in `pi-manage config export` and `pi-manage config import` on the versions this image installs (3.14.1 and later), so one instance's canary is neither exported nor imported. Images built from privacyIDEA `3.14` exactly lack that filter: prefer 3.14.1 or later for configuration transfers.
 
 Recovery:
 
 - A refusal after restoring a key volume from another backup is fixed by restoring the key volume that belongs to this database. Do not delete the canary to get past the refusal: the next start would record the wrong key as the baseline.
 - A missing canary (status 1) is recorded on the next start, or immediately with `/usr/local/bin/enckey-canary.py install`.
-- If a configuration import from a privacyIDEA `3.14`-exact instance inserted or replaced this instance's canary, stop the container, back up the database, and restore the original canary row from that backup when it is available. Only delete the imported row after confirming its provenance and independently confirming that the mounted keys belong to this database; deleting it against an unverified key makes the next start record that key as the baseline.
+- If a configuration import from a privacyIDEA `3.14`-exact instance inserted or replaced this instance's canary, stop the container and take a safety copy of the current database. Restore the original canary row from the known-good pre-import backup of this database when one exists. Only when no pre-import backup exists, delete the imported row after confirming its provenance and independently confirming that the mounted keys belong to this database; deleting it against an unverified key makes the next start record that key as the baseline. The safety copy taken now holds the imported (possibly foreign) row and is not a source for the original canary. Only an importer at exactly `3.14` can accept the row: `3.14.1` and later skip instance-internal `__` keys on import.
 
 ### API
 
@@ -322,13 +323,15 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The four declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation:
+The five declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the canary check's image:
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
 bash tools/openspec/run.sh validate --archived
 bash tests/test-release-input.sh
 bash tests/test-compose-secrets.sh
+make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next check
+bash tests/test-enckey-canary.sh
 ```
 
 `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.

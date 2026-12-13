@@ -39,6 +39,8 @@ Capture both command statuses explicitly under `set -e`. The table gives the exa
 
 A database outage or HSM failure during either canary command stops that start. The configured container restart policy owns the next attempt. On an initialized legacy database, installation records the currently configured key on first start. This establishes the baseline for subsequent starts and cannot detect a key swap that predates the first recording. The status-1 warning still applies if the row is absent when `verify` runs, including when invoked directly.
 
+The exit status is per stage. A failure of `install` or `verify` exits 2, and a failure of the enabled schema upgrade before them keeps its existing exit 1; neither reaches Gunicorn. The reference compose stack sets no restart policy, so a Docker default of `no` leaves the refused container stopped until an operator starts it again.
+
 With `PI_SKIP_BOOTSTRAP=true` and `PI_AUTO_UPDATE=false`, an uninitialized database reaches `install` and exits 2 because it has no configuration table. With `PI_AUTO_UPDATE=true`, the upgrade still runs first. If it fails, the existing schema-upgrade diagnostic and exit 1 apply before the canary can run. After any successful upgrade, `install` still requires the configuration table. A failing bootstrap likewise stops startup before the canary and retains its existing exit status. To recover an uninitialized instance, initialize the intended database through normal bootstrap or point the deployment at its initialized database before restarting. [Bootstrap and upgrade](../../../rootfs/usr/local/bin/configure_privacyidea.sh)
 
 ## Migration and rollback

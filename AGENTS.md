@@ -30,7 +30,7 @@ container-structure-test test --image privacyidea:test --config structure-tests.
 docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
 docker compose --file docker-compose-test.yml down -v
 bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.19+)
-bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs the built privacyidea:test image)
+bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
 ```
 
 The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
@@ -40,7 +40,7 @@ bash tools/openspec/run.sh validate --all --strict        # checks: openspec-val
 bash tools/openspec/run.sh validate --archived            # checks: openspec-validate-archived
 bash tests/test-release-input.sh                          # checks: release-input-tests
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
-bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs a built image: make build first)
+bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
@@ -62,7 +62,7 @@ secrets/                   generated, git-ignored dev secret files (0700 directo
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions, bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build; IMAGE selects the image)
+tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41

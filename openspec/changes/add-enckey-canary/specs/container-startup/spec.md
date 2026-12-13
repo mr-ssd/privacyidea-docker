@@ -56,7 +56,7 @@ Before privacyIDEA serves requests, the container SHALL record a canary in the p
 
 #### Scenario: Recording failure refuses startup
 - **WHEN** the canary is absent and cannot be written, because the database is unreachable or holds no configuration table
-- **THEN** startup exits with status 2 and privacyIDEA does not serve
+- **THEN** startup refuses to serve: when the canary step fails, the container exits with status 2 before privacyIDEA starts, and when an enabled schema upgrade fails before the canary runs, that step's existing status 1 applies and privacyIDEA still does not start
 
 ### Requirement: Startup refuses to serve when the encryption key does not match the database
 Before starting privacyIDEA, the container SHALL decrypt the stored canary with the configured encryption key and SHALL serve only when the result is the known plaintext. It SHALL exit with status 2, starting no privacyIDEA process, when the canary does not decrypt to that plaintext or the check cannot complete. When no canary exists, the verification SHALL report status 1 with a warning and the container SHALL continue starting.
@@ -75,7 +75,7 @@ Before starting privacyIDEA, the container SHALL decrypt the stored canary with 
 
 #### Scenario: Check cannot complete
 - **WHEN** the database is unreachable, the encryption module fails, the configuration cannot be loaded, or the effective configuration file is missing or unreadable
-- **THEN** the container exits with status 2 before gunicorn starts, no readiness is served, and no fallback configuration is used
+- **THEN** the canary step refuses to serve: the container exits with status 2 before gunicorn starts, no readiness is served, and no fallback configuration is used; when an enabled schema upgrade reaches the unreachable database first, that step keeps its existing status 1 and privacyIDEA still does not start
 
 #### Scenario: Verification reads the workers' configuration
 - **WHEN** `PI_CFG_DIR` or `PI_CFG_FILE` select a non-default configuration file
