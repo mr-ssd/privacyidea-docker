@@ -83,6 +83,24 @@ jobs:
       - name: Test release input resolution
         run: bash tests/test-release-input.sh
 
+  # Render-only check: it needs no image, build or secret, so it stays out of
+  # the image matrix. `config --format json` requires Compose 2.19 or newer
+  # (verified on v5.6.0), which the runner image provides.
+  compose-secrets:
+    name: Compose secret contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check compose secret delivery
+        run: bash tests/test-compose-secrets.sh
+
   openspec:
     name: OpenSpec validation
     runs-on: ubuntu-24.04

@@ -2,15 +2,29 @@ services:
   postgresql:
     image: postgres:14
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     environment:
       - POSTGRES_DB=privacyidea
       - POSTGRES_USER=privacyidea
-      - POSTGRES_PASSWORD=privacyidea
+      - POSTGRES_PASSWORD_FILE=/run/secrets/pg_db_password
+    secrets:
+      - pg_db_password
     volumes:
       - postgresql_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'pg_isready'
+        - '--host=127.0.0.1'
+        - '--port=5432'
+        - '--username=privacyidea'
+        - '--dbname=privacyidea'
+      interval: 10s
+      timeout: 5s
+      retries: 10
   privacyidea:
-    image: 'docker.io/kheeklab/privacyidea:dev'
+    build: ..
+    image: ${PRIVACYIDEA_IMAGE:-privacyidea:example}
     ports:
       - '8080:8080'
     environment:
@@ -18,17 +32,32 @@ services:
       - PI_DB_NAME=privacyidea
       - PI_DB_HOST=postgresql
       - PI_DB_USER=privacyidea
-      - PI_DB_PASSWORD=privacyidea
-      - PI_SECRET_KEY=suppersecretkey_privacyidea_min32bytes_secret!
-      - PI_PEPPER=secretworduseforadminencrypt
+      - PI_DB_PASSWORD_FILE=/run/secrets/pg_db_password
+      - PI_SECRET_KEY_FILE=/run/secrets/pg_secret_key
+      - PI_PEPPER_FILE=/run/secrets/pg_pepper
       - PI_ADMIN_USER=admin
-      - PI_ADMIN_PASSWORD=privacyidea
+      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pg_admin_password
       - PI_PAGE_TITLE=pivacyIDEA
       - PI_SUPERUSER_REALM=administrator,api
-      - PI_DB_ARGS=ssl_check_hostname=false
       - PI_BASE_URL=http://localhost:8080
+    secrets:
+      - pg_db_password
+      - pg_secret_key
+      - pg_pepper
+      - pg_admin_password
     depends_on:
-      - postgresql
+      postgresql:
+        condition: service_healthy
+
+secrets:
+  pg_db_password:
+    file: ../secrets/pg_db_password
+  pg_secret_key:
+    file: ../secrets/pg_secret_key
+  pg_pepper:
+    file: ../secrets/pg_pepper
+  pg_admin_password:
+    file: ../secrets/pg_admin_password
 
 volumes:
   postgresql_data:

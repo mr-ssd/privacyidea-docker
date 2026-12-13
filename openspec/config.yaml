@@ -16,9 +16,11 @@ context: |
   Local commands, run from the repository root (source: Makefile):
     make build    # docker build -t $(IMAGE):$(IMAGE_TAG) .
     make test     # container-structure-test against the already built image
-    make run      # create volume and secrets, then docker run with -p 8080:8080
+    make run      # build and create secrets, then docker compose up --no-build pi
     make push     # docker push $(IMAGE):$(IMAGE_TAG)
-    make cleanup  # stop/remove the dev container and remove the data volume
+    make secrets  # create missing or empty files under the ignored secrets/
+    make cleanup  # stop the compose pi and pi-db containers, keeping volumes and secrets
+    make cleanup-secrets  # delete the seven secrets/ files
 
   Pull-request CI, all on GitHub-hosted ubuntu-24.04 or ubuntu-24.04-arm
   runners (source: .github/workflows/ci.yml):
@@ -26,6 +28,7 @@ context: |
     - ShellCheck with severity error over the tracked scripts
     - actionlint on the workflows
     - bash tests/test-release-input.sh (release input accept/reject cases)
+    - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.19 or newer)
     - docker build on amd64 and arm64
     - container-structure-test test --image privacyidea:test --config structure-tests.yaml
     - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
@@ -78,3 +81,5 @@ checks:
     run: bash tools/openspec/run.sh validate --archived
   - name: release-input-tests
     run: bash tests/test-release-input.sh
+  - name: compose-secrets
+    run: bash tests/test-compose-secrets.sh

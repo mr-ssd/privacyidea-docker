@@ -6,6 +6,9 @@ Makefile
 pipepper
 README
 secretkey
+secrets/
+.env
+.env.*
 structure-tests-report.xml
 .opencode
 tools/openspec/node_modules
