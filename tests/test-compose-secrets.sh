@@ -168,17 +168,17 @@ check_grants() {
     if ! expect_names "$file" "service '$service' secret grants" "$actual" "$expected"; then
       continue
     fi
-    for pair in $(jq -r --arg svc "$service" '.services[$svc].secrets[]? | "\(.source)=\(.target // "")"' "$rendered"); do
-      source="${pair%%=*}"
-      target="${pair#*=}"
+    for source in $expected; do
+      target="$(jq -r --arg svc "$service" --arg src "$source" '.services[$svc].secrets[]? | select(.source == $src) | .target // empty' "$rendered")"
       if [ "$target" != "/run/secrets/$source" ]; then
         fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
         continue
       fi
       pass
     done
-    if [ "$(jq -r --arg svc "$service" '[.services[$svc].secrets[]?.target] | unique | join(" ")' "$rendered")" != \
-         "$(jq -r --arg svc "$service" '[.services[$svc].environment // {} | to_entries[] | select(.value | type == "string" and startswith("/run/secrets/")) | .value] | unique | join(" ")' "$rendered")" ]; then
+    if ! jq -e --arg svc "$service" \
+      '([.services[$svc].secrets[]? | "/run/secrets/" + .source] | sort) == ([.services[$svc].environment // {} | to_entries[] | select(.value | type == "string" and startswith("/run/secrets/")) | .value] | sort)' \
+      "$rendered" >/dev/null 2>&1; then
       fail "$file: service '$service' mounts a different set of secret targets than its variables reference"
     else
       pass
@@ -247,14 +247,16 @@ check_stack() {
 }
 
 # Negative cases for the diagnostics themselves: a failure caused by an inline
-# value or a renamed mount target must name the file, service or key and the
-# expected form, and must never echo the value or the rendered path.
+# value, a renamed mount target or a whitespace-containing target must name the
+# file, service or key and the expected form, and must never echo the value or
+# any part of the rendered target.
 check_diagnostics() {
   local tmp="$work_dir/diagnostics"
   local marker="cst-synthetic-marker-51f0c8"
   local file="$tmp/docker-compose.yml"
   local rendered="$tmp/rendered.json"
   local output
+  local grants="pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password"
 
   rm -rf "$tmp"
   mkdir -p "$tmp/secrets"
@@ -280,7 +282,7 @@ check_diagnostics() {
     fail "diagnostics: the renamed-target compose file did not render"
     return
   fi
-  output="$( ( check_grants "$file" "$rendered" "pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" ) 2>&1 )"
+  output="$( ( check_grants "$file" "$rendered" "$grants" ) 2>&1 )"
   if ! printf '%s' "$output" | grep -q "does not mount at"; then
     fail "diagnostics: a renamed mount target was not reported"
   elif printf '%s' "$output" | grep -q "renamed_admin_password"; then
@@ -288,13 +290,32 @@ check_diagnostics() {
   else
     pass
   fi
+
+  sed "s|      - pi_admin_password$|      - source: pi_admin_password\n        target: 'SYNTHETIC-MARKER suffix'|" \
+    "$repo_root/docker-compose.yml" >"$file"
+  if ! render "$file" "$rendered"; then
+    fail "diagnostics: the whitespace-target compose file did not render"
+    return
+  fi
+  output="$( ( check_grants "$file" "$rendered" "$grants" ) 2>&1 )"
+  if ! printf '%s' "$output" | grep -q "does not mount at"; then
+    fail "diagnostics: a whitespace-containing target was not reported"
+  elif printf '%s' "$output" | grep -Eq "SYNTHETIC-MARKER|suffix"; then
+    fail "diagnostics: a whitespace-containing target leaked into the failure output"
+  else
+    pass
+  fi
 }
 
+# Generation and cleanup cases, including the single-lock rule: a live or
+# dead-PID lock is refused by both targets and left untouched, manual removal
+# lets the next run proceed, no recovery directory is created, and cleanup
+# removes exactly the seven files plus its own staging and lock temporaries.
 check_generation() {
   local work="$1"
   local snapshot="$2"
   local dir="$work/secrets"
-  local id remaining
+  local id recipe unchanged remaining
 
   mkdir -p "$snapshot"
 
@@ -350,44 +371,71 @@ check_generation() {
     pass
   fi
 
-  # A live owner makes the next run fail before it changes any file, and the
-  # refused contender leaves the live lock in place.
-  rm -f "$dir/pi_admin_password"
-  mkdir "$dir/.lock"
-  printf '%s\n' "$$" >"$dir/.lock/pid"
-  if ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
-    fail "make secrets: a live lock was not honoured"
-  elif [ ! -f "$dir/.lock/pid" ] || [ "$(cat "$dir/.lock/pid")" != "$$" ]; then
-    fail "make secrets: a refused contender removed the live lock"
-  elif [ -e "$dir/pi_admin_password" ]; then
-    fail "make secrets: a refused contender changed a file"
+  rm -rf "$snapshot"
+  mkdir -p "$snapshot"
+  for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+    cp -p "$dir/$id" "$snapshot/$id"
+  done
+
+  for recipe in secrets cleanup-secrets; do
+    mkdir "$dir/.lock"
+    printf '%s\n' "$$" >"$dir/.lock/pid"
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$work/lock-live.log" 2>&1; then
+      fail "make $recipe: a live lock was not refused"
+    elif ! grep -q 'rm -rf secrets/.lock' "$work/lock-live.log"; then
+      fail "make $recipe: the live-lock refusal does not name the manual removal"
+    elif [ ! -f "$dir/.lock/pid" ] || [ "$(cat "$dir/.lock/pid")" != "$$" ]; then
+      fail "make $recipe: a refused contender changed the live lock"
+    else
+      unchanged=1
+      for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+        cmp -s "$snapshot/$id" "$dir/$id" || unchanged=0
+      done
+      if [ "$unchanged" != "1" ]; then
+        fail "make $recipe: a refused contender changed a secret file"
+      else
+        pass
+      fi
+    fi
+    rm -rf "$dir/.lock"
+  done
+
+  for recipe in secrets cleanup-secrets; do
+    mkdir "$dir/.lock"
+    printf '%s\n' "999999" >"$dir/.lock/pid"
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$work/lock-dead.log" 2>&1; then
+      fail "make $recipe: a dead-PID lock was recovered automatically"
+    elif ! grep -q 'rm -rf secrets/.lock' "$work/lock-dead.log"; then
+      fail "make $recipe: the dead-PID refusal does not name the manual removal"
+    elif [ ! -f "$dir/.lock/pid" ] || [ "$(cat "$dir/.lock/pid")" != "999999" ]; then
+      fail "make $recipe: a refused contender changed the dead-PID lock"
+    else
+      unchanged=1
+      for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+        cmp -s "$snapshot/$id" "$dir/$id" || unchanged=0
+      done
+      if [ "$unchanged" != "1" ]; then
+        fail "make $recipe: a refused contender changed a secret file"
+      else
+        pass
+      fi
+    fi
+    rm -rf "$dir/.lock"
+  done
+
+  if [ -e "$dir/.lock.recover" ]; then
+    fail "make secrets: a .lock.recover directory was created"
   else
     pass
   fi
-  rm -rf "$dir/.lock"
 
-  # cleanup-secrets takes the same lock and refuses while a generation holds it.
-  printf 'x' >"$dir/pi_pepper"
-  mkdir "$dir/.lock"
-  printf '%s\n' "$$" >"$dir/.lock/pid"
-  if ( cd "$work" && make --no-print-directory -s cleanup-secrets ) >/dev/null 2>&1; then
-    fail "make cleanup-secrets: a live lock was not honoured"
-  elif [ ! -f "$dir/pi_pepper" ]; then
-    fail "make cleanup-secrets: a refused cleanup deleted a file"
-  elif [ ! -f "$dir/.lock/pid" ]; then
-    fail "make cleanup-secrets: a refused cleanup removed the live lock"
-  else
-    pass
-  fi
-  rm -rf "$dir/.lock"
-
-  # A stale lock is recovered once and removed by the run that recovered it.
   mkdir "$dir/.lock"
   printf '%s\n' "999999" >"$dir/.lock/pid"
+  rm -rf "$dir/.lock"
   if ! ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
-    fail "make secrets: a stale lock was not recovered"
+    fail "make secrets: manual lock removal did not let the next run proceed"
   elif [ -e "$dir/.lock" ]; then
-    fail "make secrets: a recovered stale lock was not removed"
+    fail "make secrets: the lock was not released after a successful run"
   else
     pass
   fi
@@ -411,17 +459,18 @@ check_generation() {
   fi
   chmod 700 "$dir"
 
-  # cleanup removes the seven files plus the staging file and stale lock an
-  # interrupted generation can leave behind.
   printf 'x' >"$dir/.pi_pepper.ABC123"
-  mkdir "$dir/.lock"
-  printf '%s\n' "999999" >"$dir/.lock/pid"
+  mkdir "$dir/.lock.ABC123"
+  mkdir "$dir/.lock.recover"
+  printf 'keep me\n' >"$dir/operator-note"
   if ! ( cd "$work" && make --no-print-directory -s cleanup-secrets ) >/dev/null 2>&1; then
     fail "make cleanup-secrets: failed"
   else
-    remaining="$(find "$dir" -mindepth 1 | wc -l)"
+    remaining="$(find "$dir" -mindepth 1 -not -name operator-note | wc -l)"
     if [ "$remaining" != "0" ]; then
       fail "make cleanup-secrets: $remaining artifact(s) remain under secrets/"
+    elif [ ! -f "$dir/operator-note" ]; then
+      fail "make cleanup-secrets: an unrelated file was deleted"
     else
       pass
     fi
