@@ -51,7 +51,7 @@ Before privacyIDEA serves requests, the container SHALL record a canary in the p
 - **THEN** a canary is recorded on that start even though bootstrap does not run, and later starts are verified against it
 
 #### Scenario: Canary row is not exported or imported
-- **WHEN** `pi-manage config export` runs on a database that holds the canary, or that export is imported into another instance
+- **WHEN** `pi-manage config export` runs on a database that holds the canary, or an export that explicitly supplies the reserved key is imported, on a privacyIDEA version that filters instance-internal `__` keys
 - **THEN** the reserved key is absent from the export and the importing instance neither gains nor replaces a canary row
 
 #### Scenario: Recording failure refuses startup
@@ -59,7 +59,7 @@ Before privacyIDEA serves requests, the container SHALL record a canary in the p
 - **THEN** startup exits with status 2 and privacyIDEA does not serve
 
 ### Requirement: Startup refuses to serve when the encryption key does not match the database
-Before starting privacyIDEA, the container SHALL decrypt the stored canary with the configured encryption key and SHALL serve only when the result is the known plaintext. It SHALL exit with status 2, starting no privacyIDEA process, when the canary does not decrypt to that plaintext or the check cannot complete. It SHALL exit with status 1, log a warning and continue starting when no canary exists.
+Before starting privacyIDEA, the container SHALL decrypt the stored canary with the configured encryption key and SHALL serve only when the result is the known plaintext. It SHALL exit with status 2, starting no privacyIDEA process, when the canary does not decrypt to that plaintext or the check cannot complete. When no canary exists, the verification SHALL report status 1 with a warning and the container SHALL continue starting.
 
 #### Scenario: Key matches the database
 - **WHEN** the canary decrypts to the known plaintext with the configured key
@@ -71,11 +71,11 @@ Before starting privacyIDEA, the container SHALL decrypt the stored canary with 
 
 #### Scenario: No canary exists
 - **WHEN** no canary row exists when the check runs
-- **THEN** the container logs a warning, reports status 1 and continues starting privacyIDEA
+- **THEN** `verify` reports status 1 with a warning and the container continues starting privacyIDEA
 
 #### Scenario: Check cannot complete
-- **WHEN** the database is unreachable, the encryption module fails, or the configuration cannot be loaded
-- **THEN** the container exits with status 2 before gunicorn starts and no readiness is served
+- **WHEN** the database is unreachable, the encryption module fails, the configuration cannot be loaded, or the effective configuration file is missing or unreadable
+- **THEN** the container exits with status 2 before gunicorn starts, no readiness is served, and no fallback configuration is used
 
 #### Scenario: Verification reads the workers' configuration
 - **WHEN** `PI_CFG_DIR` or `PI_CFG_FILE` select a non-default configuration file

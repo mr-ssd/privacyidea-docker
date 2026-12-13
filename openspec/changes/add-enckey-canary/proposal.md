@@ -74,6 +74,7 @@ Every path that reads the startup rule or the new canary behaviour, with the req
 - `run-tests.sh`, `tests/integration-provisioned-api.sh` — they assert a successful startup and provisioning; that path is unchanged and is still asserted by the existing integration test.
 - `docs/project-profile.md` — a dated snapshot of `main` at a fixed commit, refreshed separately from workflow changes.
 - `docs/release-runbook.md` — publication, promotion and approval rules; this change edits no release automation.
+- `.github/workflows/release.yml` — the workflow a merge fires and the gate on the digest `publish-edge` promotes. Excluded because pull-request CI already runs `tests/test-enckey-canary.sh` on both architectures against the same Dockerfile-built image, so a merge-time rerun of identical code adds no coverage; `release.yml`'s `test` job keeps running the structure test and the integration test on the exact digest before `publish-edge`. If the maintainer prefers inclusion instead, it becomes a task adding the same step to that `test` job with `publish-edge` waiting on it.
 - `Dockerfile` — `rootfs/` is copied wholesale, and no package, user, port, volume or entrypoint line changes.
 - `docker-compose.yml`, `example/docker-compose-posgresql.yml`, `Makefile` — no compose, secret-delivery or local-target change; `make test` and `make run` keep working unchanged.
 - `prebuildfs/**` — no base-image scripts are touched.

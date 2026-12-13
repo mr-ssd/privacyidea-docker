@@ -10,7 +10,9 @@ Add a startup check between `. configure_privacyidea.sh` and the first startup a
 
 Run `/usr/local/bin/enckey-canary.py install` and then `/usr/local/bin/enckey-canary.py verify`. The executable uses `/opt/privacyidea/bin/python`. Both commands call `create_app(config_name="production", config_file="$PI_CFG_DIR/$PI_CFG_FILE")` with the shell variables expanded to the same path Gunicorn receives. Preserve the factory's `PRIVACYIDEA_CONFIGFILE` precedence. `create_docker_app()` has a fixed default config path and different precedence, so it can check a different database or key.
 
-Each command's exception boundary starts before app creation and includes context entry, the database lookup, crypto and any commit. App creation can raise on a database connection before the canary query. It can also catch a config file `OSError` and proceed with defaults. Capture the factory's stderr, detect `WARNING: Unable to load additional configuration` and return the command's failure status before the canary query. Discard the captured text. Suppress library logging within the canary process and emit only the fixed diagnostics below. [privacyIDEA app factory](https://github.com/privacyidea/privacyidea/blob/v3.14.1/privacyidea/app.py#L544-L609)
+Each command's exception boundary starts before app creation and includes context entry, the database lookup, crypto and any commit. App creation can raise on a database connection before the canary query.
+
+The effective configuration path is resolved and read directly before app creation: `PRIVACYIDEA_CONFIGFILE` when it is set, otherwise `$PI_CFG_DIR/$PI_CFG_FILE` with the image defaults, which is the same precedence the workers get. A path that is missing, unreadable or not a regular file is a status-2 refusal before any canary query, and no fallback configuration is used. The factory calls `from_pyfile(config_file, silent=False)` and swallows the resulting `OSError`, writing an English warning and continuing with defaults, so that warning is not parsed: a future PyPI release this image installs may change its text, stream or capture, and a direct readability test is the smallest mechanism that cannot fail open. Bypass the factory's default-file branch entirely by passing the resolved path as `config_file`. Suppress library logging within the canary process and emit only the fixed diagnostics below. [privacyIDEA app factory](https://github.com/privacyidea/privacyidea/blob/v3.14.1/privacyidea/app.py#L630-L655)
 
 ### Insert once and verify the stored value
 
@@ -26,6 +28,7 @@ Capture both command statuses explicitly under `set -e`. The table gives the exa
 | --- | --- | --- | --- |
 | `install` committed a new row | 0 | Run `verify` | `[enckey-canary] Installed __enckey_canary_v1.` |
 | `install` found a row | 0 | Run `verify` | `[enckey-canary] __enckey_canary_v1 already exists.` |
+| Either command cannot read the effective configuration file (missing, unreadable or not a regular file) | 2 | Exit before app creation | `[enckey-canary] ERROR: Could not read the effective configuration file. Check the configuration. Refusing to start.` |
 | `install` failed during configuration, app creation, lookup, encryption or write | 2 | Exit before `verify` | `[enckey-canary] ERROR: Could not install __enckey_canary_v1. Check the configuration, database and encryption module. Refusing to start.` |
 | `verify` matched the plaintext | 0 | Start Gunicorn | `[enckey-canary] __enckey_canary_v1 verified. The encryption key matches the database.` |
 | `verify` found no row | 1 | Start Gunicorn | `[enckey-canary] WARNING: __enckey_canary_v1 is missing. The encryption key is unverified.` |
