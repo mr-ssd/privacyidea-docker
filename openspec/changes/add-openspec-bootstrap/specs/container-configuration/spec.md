@@ -59,11 +59,15 @@ The container SHALL send application logs to standard output unless `PI_LOGFILE`
 - **THEN** application logs are written to that rotating file
 
 ### Requirement: The SQLite data directory must be writable
-When SQLite is the database vendor, the container SHALL refuse to start and name the path when `PI_DATA_DIR` does not exist or is not writable by the runtime user; no such check runs for an external database vendor.
+When SQLite is the database vendor and `SQLALCHEMY_DATABASE_URI` is not supplied, the container SHALL refuse to start and name the path when `PI_DATA_DIR` does not exist or is not writable by the runtime user; an explicit `SQLALCHEMY_DATABASE_URI` or an external database vendor bypasses that check.
 
 #### Scenario: SQLite data directory is missing or read-only
-- **WHEN** `PI_DB_VENDOR` is `sqlite` or unset and `PI_DATA_DIR` does not exist or is not writable by `nobody`
+- **WHEN** `PI_DB_VENDOR` is `sqlite` or unset, no explicit `SQLALCHEMY_DATABASE_URI` is supplied, and `PI_DATA_DIR` does not exist or is not writable by `nobody`
 - **THEN** startup fails with an error naming `PI_DATA_DIR`
+
+#### Scenario: Explicit URI bypasses the check
+- **WHEN** `SQLALCHEMY_DATABASE_URI` is supplied with a `sqlite` or unset `PI_DB_VENDOR`
+- **THEN** the data-directory writability check does not run and the supplied URI is used
 
 #### Scenario: External database is selected
 - **WHEN** `PI_DB_VENDOR` is `mariadb`, `mysql` or `postgresql`

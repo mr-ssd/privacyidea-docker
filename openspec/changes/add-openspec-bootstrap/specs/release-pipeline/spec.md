@@ -37,7 +37,7 @@ The release pipeline SHALL write upstream `v<version>` tags only after the appro
 - **THEN** `latest` stays on the highest numeric release
 
 ### Requirement: Vulnerability gate blocks promotion
-The release pipeline SHALL test the staged digest and SHALL block promotion on fixable CRITICAL OS or library findings while `ignore-unfixed` keeps unfixed findings out of the gate and `.trivyignore` exceptions are honoured; unfixed findings are reported without blocking.
+The release pipeline SHALL test the staged digest and SHALL block promotion on fixable CRITICAL OS or library findings, and both of its Trivy invocations SHALL filter unfixed findings with `ignore-unfixed`, with `.trivyignore` exceptions honoured.
 
 #### Scenario: Fixable critical finding
 - **WHEN** the promotion-time Trivy scan reports a fixable CRITICAL finding
@@ -45,7 +45,7 @@ The release pipeline SHALL test the staged digest and SHALL block promotion on f
 
 #### Scenario: Finding has no fix
 - **WHEN** a CRITICAL finding has no fix available
-- **THEN** `ignore-unfixed` keeps it out of the blocking gate and it is still reported
+- **THEN** both Trivy invocations filter it with `ignore-unfixed` and neither reports it
 
 #### Scenario: Finding is excepted
 - **WHEN** a reported finding matches an entry in `.trivyignore`
