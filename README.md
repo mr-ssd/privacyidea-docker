@@ -227,42 +227,61 @@ Changes come in three sizes:
 | **Standard** | New or changed behaviour with a clear shape: one or a few capabilities, no new architecture. | Proposal → Proposal Review → Apply → Verify → In Review → Archive. |
 | **Large** | Cross-cutting work, new architecture, an unclear problem, or an infra/security surface across several capabilities. | Explore first, then one artifact at a time (proposal, specs, design, tasks) → Proposal Review → Apply → Verify → In Review → Archive. |
 
-Every Standard or Large change follows the same order:
+Every Standard or Large change follows the same order, on one branch (`openspec/<ISSUE-KEY>-<change-id>`) and one **draft** pull request:
 
-1. **Proposal** — the change folder is created on branch `openspec/<ISSUE-KEY>-<change-id>` and opened as a **draft pull request**.
-2. **Proposal Review** — the maintainer approves the proposal or sends it back.
-3. **Apply** — the implementation lands on the same branch; each finished task is ticked in `tasks.md`. The pull request stays a **draft**.
-4. **Verify** — QA maps every scenario to its evidence, the change is code-reviewed, and the triggered Security/DevOps reviews run.
-5. **In Review** — the maintainer accepts, then Archive merges the delta specs into `openspec/specs/` in the same pull request.
-6. The maintainer merges. Only the maintainer merges, and only the maintainer marks a pull request ready for review.
+| Stage | What happens | Commands and entry points |
+| --- | --- | --- |
+| **Proposal** | The change folder and its artifacts are created. | `/openspec-propose "<idea>"` for Standard; `/openspec-new-change` then `/openspec-continue-change` for Large. Validate with `bash tools/openspec/run.sh validate --all --strict`. |
+| **Proposal Review** | The maintainer approves the proposal or sends it back. | — |
+| **Apply** | The implementation lands; each finished task is ticked in `tasks.md`, and the declared checks are recorded. | `/openspec-apply-change <change-id>`, then the checks below. |
+| **Verify** | Every scenario is mapped to its evidence; code review and the triggered Security/DevOps reviews run. | `/openspec-verify-change <change-id>`. |
+| **In Review** | The Coordinator marks the pull request ready for review; the maintainer accepts or sends it back. | — |
+| **Archive** | The delta specs are merged into `openspec/specs/` and the change folder moves to `openspec/changes/archive/`, in the same pull request. | `bash tools/openspec/run.sh archive <change-id> --yes`, then both validation commands below. |
 
-One change means one branch and one pull request: proposal, apply, verify fixes and archive all land there.
+One change means one branch and one pull request: proposal, apply, verify fixes and archive all land there. Only the Coordinator marks a pull request ready for review, and only the maintainer merges.
+
+The stage commands are the committed OpenSpec skills in `.agents/skills/` (exposed at `.claude/skills/`). They call `openspec` from `PATH`, so put the pinned binary first instead of letting a host-global copy win:
+
+```sh
+export PATH="$PWD/tools/openspec/node_modules/.bin:$PATH"
+```
 
 ### Provisioning and validation
 
-The OpenSpec CLI is pinned through a committed lockfile. Install it from the repository root (Node 22.12.0 is what CI uses; any version at or above the package floor works locally):
+The CLI is pinned through the committed lockfile (`tools/openspec/package.json` and `package-lock.json`) and CI runs it on Node 22.24.0 — the smallest exact release that meets the lockfile's `>= 22.20.0` engine floor. Install it from the repository root:
 
 ```sh
 npm ci --prefix tools/openspec
 ```
 
-The CLI is then `tools/openspec/node_modules/.bin/openspec`. The same two commands gate every pull request in the `OpenSpec validation` CI job:
+`bash tools/openspec/run.sh <arguments>` is the shortcut used by the declared checks: it resolves the pinned binary relative to the script, provisions it from the lockfile only when `tools/openspec/node_modules` is absent, then runs it. No manual preparation is needed, and later runs reuse the install:
 
 ```sh
-tools/openspec/node_modules/.bin/openspec validate --all --strict
+bash tools/openspec/run.sh --version
+```
+
+The `OpenSpec validation` CI job installs the lockfile with engine enforcement, audits it, and runs:
+
+```sh
+npm ci --engine-strict --prefix tools/openspec
+npm audit --omit=dev --prefix tools/openspec
+tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-Both commands run from the repository root after `npm ci`; `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set. The `checks:` entries in `openspec/config.yaml` also include `bash tests/test-release-input.sh`, so the full evidence set for a change is:
+The three declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation:
 
 ```sh
-npm ci --prefix tools/openspec
-tools/openspec/node_modules/.bin/openspec validate --all --strict
-tools/openspec/node_modules/.bin/openspec validate --archived
+bash tools/openspec/run.sh validate --all --strict
+bash tools/openspec/run.sh validate --archived
 bash tests/test-release-input.sh
 ```
 
-Upgrading the CLI is its own change: bump the version in `tools/openspec/package.json`, regenerate `tools/openspec/package-lock.json` with `npm install --prefix tools/openspec`, and commit both files together.
+`openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.
+
+After a merge, the declared `post_merge:` step runs the same wrapper from fetched `origin/main` before the issue is closed. It resolves the pinned CLI into the git-ignored `tools/openspec/node_modules` on first use, reuses it on later runs, and is read-only and idempotent; a first run without network fails and is reported as not run, never as passing.
+
+Upgrading the CLI is its own change: bump the version in `tools/openspec/package.json`, regenerate `tools/openspec/package-lock.json` with `npm install --prefix tools/openspec`, commit both files together, and re-check the engine floor against the Node pin.
 
 ## Persistence
 

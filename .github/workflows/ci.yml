@@ -98,12 +98,16 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22.12.0'
+          node-version: '22.24.0'
 
       # The CLI comes from the committed lockfile, so the version that gates
       # this pull request is the same one the close-out runs after a merge.
+      # engine-strict turns the lockfile's engine floor into a real gate.
       - name: Install pinned OpenSpec CLI
-        run: npm ci --prefix tools/openspec
+        run: npm ci --engine-strict --prefix tools/openspec
+
+      - name: Audit the pinned toolchain
+        run: npm audit --omit=dev --prefix tools/openspec
 
       - name: Validate change set
         run: |
