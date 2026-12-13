@@ -7,11 +7,11 @@ Defines how pull requests are gated and how images reach registries, so consumer
 ## ADDED Requirements
 
 ### Requirement: Pull requests run secret-free CI gates
-Every pull request SHALL run hadolint at error level, shellcheck at error level, actionlint, the release-input tests, and amd64 and arm64 build, structure, integration and installed-version tests with a read-only token and no secrets.
+Every pull request SHALL run hadolint at error level, shellcheck at error level, actionlint, the release-input tests, the OpenSpec validation job, and amd64 and arm64 build, structure, integration and installed-version tests with a read-only token and no secrets.
 
 #### Scenario: Pull request gates run
 - **WHEN** a pull request is opened or updated
-- **THEN** every gate runs on both architectures and a failing gate blocks merge
+- **THEN** every gate runs, the OpenSpec validation job included, on the architecture each declares, and a failing gate fails the pull request
 
 #### Scenario: Fork pull request
 - **WHEN** the pull request comes from a fork

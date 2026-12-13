@@ -17,12 +17,20 @@ The repository SHALL keep `openspec/config.yaml` declaring the workflow schema, 
 - **WHEN** the `checks:` list is read
 - **THEN** every entry has a unique kebab-case name and one command without a shell metacharacter, and the entries run in list order from the repository root
 
-### Requirement: OpenSpec CLI is pinned and its skills committed
-The repository SHALL pin one exact OpenSpec 2.x CLI version and SHALL use the expanded profile so the propose, explore, new, continue, ff, apply, update, sync, archive and verify skills exist; the generated skills SHALL be committed.
+#### Scenario: Post-merge steps are safe to run unattended
+- **WHEN** a `post_merge:` entry is reviewed
+- **THEN** it is checked against the team protocol's unattended-step rules — read-only, idempotent, one command without a shell, no deploy and no permission, secret or host change — and the protocol section that owns those rules is cited
 
-#### Scenario: Documented install command
-- **WHEN** a contributor runs the install command documented in `README.md`
-- **THEN** `openspec --version` prints the pinned version
+### Requirement: OpenSpec CLI is pinned and its skills committed
+The repository SHALL pin one exact OpenSpec 2.x CLI version with a committed lockfile that fixes its transitive dependency tree, SHALL provision the CLI with `npm ci` on every runner and in CI, and SHALL use the expanded profile so the propose, explore, new, continue, ff, apply, update, sync, archive and verify skills exist; the generated skills SHALL be committed.
+
+#### Scenario: Reproducible install
+- **WHEN** the documented provisioning command runs on a clean machine
+- **THEN** the lockfile's exact dependency tree is installed and `openspec --version` prints the pinned version
+
+#### Scenario: Lockfile drift is rejected
+- **WHEN** the declared dependency version no longer matches the committed lockfile
+- **THEN** `npm ci` fails instead of resolving a different dependency tree
 
 #### Scenario: Expanded-profile skills are committed
 - **WHEN** the committed skill directory is inspected
@@ -31,9 +39,9 @@ The repository SHALL pin one exact OpenSpec 2.x CLI version and SHALL use the ex
 ### Requirement: Pull requests validate the change set
 Every pull request SHALL run `openspec validate --all --strict` and `openspec validate --archived` in CI, and SHALL fail when either command reports an invalid change or spec.
 
-#### Scenario: Invalid change blocks merge
+#### Scenario: Invalid change fails the validation job
 - **WHEN** a pull request contains a change whose delta spec is invalid
-- **THEN** the validation job exits non-zero and merge is blocked
+- **THEN** the validation job exits non-zero and the failure is reported on the pull request
 
 #### Scenario: Nothing to validate
 - **WHEN** the repository has no active change

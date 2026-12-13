@@ -7,7 +7,7 @@ This repository has no spec layer and no agreed change process: every rule about
 ## What Changes
 
 - Add `openspec/config.yaml` declaring the workflow schema, the project context (stack, build/run/test commands, deployment notes), per-artifact rules, archive guidance, the ordered `checks:` that provide evidence and the `post_merge:` steps.
-- Pin the OpenSpec CLI to an exact 2.x version, run `openspec init --tools claude`, switch to the expanded profile and commit the generated skills.
+- Pin the OpenSpec CLI to an exact 2.x version with a committed `tools/openspec/package.json` and `package-lock.json`, provision it with `npm ci` locally and in CI, run `openspec init --tools claude`, switch to the expanded profile and commit the generated skills.
 - Capture the repository's current behaviour as baseline capability specs — `container-build`, `container-startup`, `container-configuration`, `release-pipeline` — delivered as this change's delta specs so archive creates `openspec/specs/`.
 - Introduce the `spec-workflow` capability covering the OpenSpec configuration, the pinned tooling and profile, the pull-request validation gate and the documented change flow.
 - Add an `openspec` job to `.github/workflows/ci.yml` that runs `openspec validate --all --strict` and `openspec validate --archived` on every pull request.
@@ -28,9 +28,10 @@ None. There is no existing `openspec/specs/` content, so no requirement is chang
 
 ## Impact
 
-- New: `openspec/config.yaml`, `openspec/specs/<capability>/spec.md` (at archive), the expanded-profile skills under `.claude/skills/`.
+- New: `openspec/config.yaml`, `openspec/specs/<capability>/spec.md` (at archive), the expanded-profile skills under `.claude/skills/`, and the committed toolchain pin `tools/openspec/package.json` + `tools/openspec/package-lock.json`.
 - Changed: `.github/workflows/ci.yml` (one new job), `README.md` (change-flow section), `AGENTS.md` (flow and gate pointers).
-- Tooling: the OpenSpec CLI pinned to `@fission-ai/openspec@2.3.0` (needs Node ≥ 22.12) on the runner and on pull-request CI.
+- Tooling: the OpenSpec CLI pinned to `@fission-ai/openspec@2.3.0` with its transitive dependency tree fixed by the committed lockfile, provisioned with `npm ci --prefix tools/openspec` on Node 22.12.0 on the runner and in pull-request CI. The declared `checks:` and `post_merge:` commands address the provisioned binary at its repository-relative path, so the command that runs unattended is the one the lockfile installs.
+- Review decision: the new `OpenSpec validation` job is advisory unless the maintainer adds it to the repository's required status checks. Task 3.3 records the outcome; if it stays advisory, the gate reports a failure on the pull request rather than blocking merge.
 - Security surface: the change adds the `checks:` and `post_merge:` declarations that decide what runs unattended after a merge, and adds a new tooling dependency (the pinned CLI). It parses no untrusted input, so the Security trigger fires on the declaration and the dependency only.
 - DevOps surface: one new job in the pull-request workflow. No Dockerfile, Kubernetes, Ansible or runtime-version change, and no release-workflow change.
 - Rollback: this is a config, CI and documentation change. Reverting the merge removes the CI job and the declarations; the committed specs are documentation only and no runtime behaviour depends on them.
@@ -47,6 +48,7 @@ Every path that reads the change process, the evidence rule or the spec layer, w
 - `README.md` — the change-flow section: `spec-workflow` "The change flow is documented".
 - `AGENTS.md` — the agent-side pointer to the flow and the evidence commands: `spec-workflow` "The change flow is documented".
 - `.claude/skills/openspec-*/SKILL.md` (new, generated and committed) — the expanded-profile skills that read the config and drive each stage: `spec-workflow` "OpenSpec CLI is pinned and its skills committed".
+- `tools/openspec/package.json` and `tools/openspec/package-lock.json` (new, committed) — the pinned CLI and its fixed transitive dependency tree, provisioned with `npm ci` by the runner and by the CI job: `spec-workflow` "OpenSpec CLI is pinned and its skills committed".
 
 ### Excluded
 - `CLAUDE.md` — Claude-Code-specific guide; it states no change-process or evidence rule today, so the new flow introduces no contradiction, and the flow is documented once, in `README.md` and `AGENTS.md`.
