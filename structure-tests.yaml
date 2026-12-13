@@ -39,6 +39,10 @@ fileExistenceTests:
     path: "/usr/local/bin/_privacyidea_common.sh"
     shouldExist: true
     permissions: "-rwxr-xr-x"
+  - name: "Enckey canary script"
+    path: "/usr/local/bin/enckey-canary.py"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
   - name: "Gunicorn binary in venv"
     path: "/opt/privacyidea/bin/gunicorn"
     shouldExist: true
@@ -67,6 +71,36 @@ commandTests:
   - name: "Common script has valid bash syntax"
     command: "bash"
     args: ["-n", "/usr/local/bin/_privacyidea_common.sh"]
+    exitCode: 0
+  - name: "Enckey canary script compiles"
+    command: "/opt/privacyidea/bin/python"
+    args: ["-m", "py_compile", "/usr/local/bin/enckey-canary.py"]
+    exitCode: 0
+  - name: "Enckey canary script refuses a missing subcommand"
+    command: "/usr/local/bin/enckey-canary.py"
+    args: []
+    exitCode: 2
+    expectedError:
+      - "Usage: enckey-canary\\.py \\{install\\|verify\\}"
+  - name: "Entrypoint verifies the canary before gunicorn starts"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        set -eu
+        python3 - <<'PY'
+        from pathlib import Path
+
+        lines = Path("/usr/local/bin/privacyidea_entrypoint.sh").read_text().splitlines()
+        install = next(i for i, line in enumerate(lines) if "enckey-canary.py install" in line)
+        verify = next(i for i, line in enumerate(lines) if "enckey-canary.py verify" in line)
+        execs = [i for i, line in enumerate(lines)
+                 if line.lstrip().startswith("exec /opt/privacyidea/bin/gunicorn")]
+        assert install < verify, "install must run before verify"
+        assert len(execs) == 2, f"expected two gunicorn exec lines, found {len(execs)}"
+        assert verify < min(execs), "verify must run before both gunicorn exec lines"
+        print("enckey canary runs before gunicorn")
+        PY
     exitCode: 0
   - name: "Gunicorn binary is executable"
     command: "bash"
