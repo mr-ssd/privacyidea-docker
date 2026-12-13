@@ -30,6 +30,7 @@ container-structure-test test --image privacyidea:test --config structure-tests.
 docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
 docker compose --file docker-compose-test.yml down -v
 bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.19+)
+bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs the built privacyidea:test image)
 ```
 
 The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
@@ -39,6 +40,7 @@ bash tools/openspec/run.sh validate --all --strict        # checks: openspec-val
 bash tools/openspec/run.sh validate --archived            # checks: openspec-validate-archived
 bash tests/test-release-input.sh                          # checks: release-input-tests
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
+bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs a built image: make build first)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
@@ -60,11 +62,11 @@ secrets/                   generated, git-ignored dev secret files (0700 directo
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions, bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation
+tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build; IMAGE selects the image)
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41
-rootfs/usr/local/bin/      privacyidea_entrypoint.sh, configure_privacyidea.sh, _privacyidea_common.sh
+rootfs/usr/local/bin/      privacyidea_entrypoint.sh, configure_privacyidea.sh, enckey-canary.py, _privacyidea_common.sh
 rootfs/opt/privacyidea/    gunicorn_conf.py, pi-logging.yml
 rootfs/opt/templates/      pi-config.template
 example/                   docker-compose-posgresql.yml
@@ -85,10 +87,11 @@ tini (Dockerfile:50 ENTRYPOINT)
       ├─ source configure_privacyidea.sh                                  (line 31)
       │    ├─ generate_pi_config: build SQLALCHEMY_DATABASE_URI from PI_DB_*, envsubst template → /etc/privacyidea/pi.cfg, rewrite log level/file in pi-logging.yml
       │    └─ prestart_privacyidea: copy ${PI_MOUNT_DIR}/files into PI_HOME, run ${PI_MOUNT_DIR}/scripts, then bootstrap tables/keys/admin once (marker in PI_DATA_DIR), unless PI_SKIP_BOOTSTRAP is true; PI_AUTO_UPDATE upgrades schema when initialized
-      └─ exec gunicorn -c /opt/privacyidea/gunicorn_conf.py "privacyidea.app:create_app(...)"    (lines 39–50; with --certfile/--keyfile if /etc/privacyidea/server.{key,crt} exist)
+      ├─ /usr/local/bin/enckey-canary.py install, then verify                (lines 38 and 47; records __enckey_canary_v1 when absent, exits 2 on a key mismatch or incomplete check, continues on the status-1 warning)
+      └─ exec gunicorn -c /opt/privacyidea/gunicorn_conf.py "privacyidea.app:create_app(...)"    (lines 66–75; with --certfile/--keyfile if /etc/privacyidea/server.{key,crt} exist)
 ```
 
-The `exec` (privacyidea_entrypoint.sh:39–50) replaces the shell, making gunicorn a direct child of tini (PID 1), so Docker's SIGTERM reaches gunicorn and shuts it down gracefully. Do not replace this handoff with a foreground child shell.
+The `exec` (privacyidea_entrypoint.sh:61–75) replaces the shell, making gunicorn a direct child of tini (PID 1), so Docker's SIGTERM reaches gunicorn and shuts it down gracefully. Do not replace this handoff with a foreground child shell.
 
 Mount scripts under `${PI_MOUNT_DIR}/scripts/*.sh` are sourced into the entrypoint shell by `_privacyidea_common.sh:3`, not run in a subshell. A hook that calls `exit` terminates container startup; a failing command aborts startup via `set -e`; exported variables are available to later stages.
 
@@ -135,8 +138,8 @@ None currently. The former `PI_DB_PASSWORD` double-encoding note was a contract,
 - Read the code, not the README, to determine behaviour; treat README/CLAUDE.md claims as needing verification (see drift above).
 - Configuration/data-plane changes go through environment variables and `pi-config.template` (or new `PI_*` keys read there) — not edits to generated runtime files.
 - Do not add a HEALTHCHECK-motivated change alone: `curl` was installed into the image (Dockerfile:41) for a healthcheck that does not exist; if you introduce one, wire it in the same change and update structure-tests.yaml.
-- There is no unit-test framework. Regression gates are container-structure-test (`make test`, structure-tests.yaml), the integration test via docker-compose-test.yml + run-tests.sh, and `bash tests/test-db-uri-encoding.sh` (needs a built image, `IMAGE` env selects it); run or extend those for any behaviour change.
-- Keep the image non-root (`USER nobody`, Dockerfile:44) and keep the `exec`-based handoff to gunicorn (privacyidea_entrypoint.sh:40,47) so SIGTERM shuts down gunicorn, not a shell wrapper.
+- There is no unit-test framework. Regression gates are container-structure-test (`make test`, structure-tests.yaml), the integration test via docker-compose-test.yml + run-tests.sh, `bash tests/test-db-uri-encoding.sh` (needs a built image, `IMAGE` env selects it) and `bash tests/test-enckey-canary.sh` (needs a built image, `IMAGE` env selects it); run or extend those for any behaviour change.
+- Keep the image non-root (`USER nobody`, Dockerfile:44) and keep the `exec`-based handoff to gunicorn (privacyidea_entrypoint.sh:66,73) so SIGTERM shuts down gunicorn, not a shell wrapper.
 
 ## Pointers
 

@@ -35,7 +35,8 @@ docker build --build-arg PI_VERSION=3.14 -t privacyidea:test .
 1. **pre-configure** (`/usr/local/privacyidea/scripts/pre-configure`): Scripts run before configuration
 2. **configure**: Generates `pi.cfg` from template using environment variables
 3. **pre-startup** (`/usr/local/privacyidea/scripts/pre-startup`): Scripts run before privacyIDEA starts
-4. **privacyIDEA startup**: Launches gunicorn with privacyIDEA
+4. **encryption key verification**: `enckey-canary.py install` records `__enckey_canary_v1` when it is absent and `enckey-canary.py verify` refuses startup (exit 2) when the configured key does not match the database
+5. **privacyIDEA startup**: Launches gunicorn with privacyIDEA
 
 ### Key Directories (in container)
 - `/opt/privacyidea` - Python virtual environment and application code
@@ -47,6 +48,7 @@ docker build --build-arg PI_VERSION=3.14 -t privacyidea:test .
 ### Entry Point Scripts
 - `rootfs/usr/local/bin/privacyidea_entrypoint.sh` - Main entry point, orchestrates lifecycle
 - `rootfs/usr/local/bin/configure_privacyidea.sh` - Generates config, creates DB tables, admin user, encryption keys
+- `rootfs/usr/local/bin/enckey-canary.py` - Records and verifies the `__enckey_canary_v1` canary: exit 0 the key matches, 1 no canary (warn and serve), 2 mismatch or an incomplete check (refuse to start)
 - `rootfs/usr/local/bin/_privacyidea_common.sh` - Shared functions for script execution
 
 ### Configuration Template
@@ -75,8 +77,11 @@ The compose secret contract is checked without an image or secret files: `bash t
 ### Integration Tests
 `docker-compose-test.yml` spins up the container and a test script (`run-tests.sh`) that waits for privacyIDEA to be ready and verifies the page title.
 
+### Canary Runtime Test
+`bash tests/test-enckey-canary.sh` asserts the encryption-key canary exit-status contract against a built image: a fresh start serves and records the canary, a swapped key exits 2 without serving, a missing canary warns and is re-recorded, an unreadable effective configuration and an unreachable database refuse without leaking their paths or URI, a skipped bootstrap over an empty database refuses, and a `3.14.1` configuration import skips a supplied canary row. It reads `IMAGE` (default `privacyidea:test`) and does not build the image, so run `make build` first. It is the declared `checks:` entry `enckey-canary` and a step in the `Test amd64`/`Test arm64` CI jobs.
+
 ### CI/CD Workflow
-`.github/workflows/ci.yml` runs on pull requests only: hadolint, shellcheck, actionlint, then builds and tests amd64 and arm64 natively with no secrets or write token.
+`.github/workflows/ci.yml` runs on pull requests only: hadolint, shellcheck, actionlint, then builds and tests amd64 and arm64 natively with no secrets or write token. The test job runs the structure test, the compose integration test, `tests/test-enckey-canary.sh`, and the installed-version assertion.
 
 `.github/workflows/release.yml` runs on pushes to `main`, `v*` tags, and validated manual dispatches:
 1. Validates the ref/version and supported floor before any credential exists

@@ -226,7 +226,34 @@ After you create a container in an environment, the container entry point execut
       1. Set Python's runtime environment.
       2. Run user-provided scripts.
   3. Pre-startup: Runs user-provided scripts before starting privacyIDEA.
-  4. PrivacyIDEA startup: Launches privacyIDEA.
+  4. Encryption key verification: Records the encryption-key canary when it is absent and verifies it against the configured key (see below).
+  5. PrivacyIDEA startup: Launches privacyIDEA.
+
+### Encryption key verification
+
+Before gunicorn starts, the entrypoint records and verifies an encryption-key canary: a fixed known plaintext encrypted with the configured encryption key and stored in the privacyIDEA configuration table under the reserved key `__enckey_canary_v1`. The canary is written once, when it is absent, and an existing row is never replaced.
+
+| Canary outcome | Exit status | Container |
+| :-- | :-- | :-- |
+| The stored canary decrypts to the known plaintext | 0 | privacyIDEA starts and serves |
+| No canary exists | 1 | It logs a warning, privacyIDEA starts, and the next start records the canary |
+| The canary does not decrypt, or the check cannot complete | 2 | The container exits before gunicorn starts and never serves readiness |
+
+A refusal that says `The encryption key does not match the database canary` means the key file (`PI_ENCFILE`, by default `/data/privacyidea/keys/encfile`) is not the key this database was built with, so the tokens in that database cannot be decrypted. The container refuses to serve instead of running a system that silently fails to decrypt tokens. You can run the check by hand inside an initialized container with `/usr/local/bin/enckey-canary.py verify` (or `install` to record a missing canary).
+
+A deployment upgraded from an image that recorded no canary records one on its first restart with this image, and later starts are verified against it. A key that was swapped *before* that first canary-enabled start becomes the recorded reference and is not detected; the canary can only attest to the key present when it was written.
+
+Startup behaviour around the check:
+
+- A database that was never initialized cannot hold a canary, so a container with `PI_SKIP_BOOTSTRAP=true` over an empty database refuses to start. `PI_SKIP_BOOTSTRAP` skips bootstrap only; it does not skip the canary check.
+- An unreachable database, an unreadable or missing effective configuration file (`PRIVACYIDEA_CONFIGFILE`, else `${PI_CFG_DIR}/${PI_CFG_FILE}`), or a failing encryption module also refuses startup with status 2. The container's restart policy retries it, so a temporary database outage delays startup rather than serving a system that cannot decrypt tokens.
+- privacyIDEA filters instance-internal `__` keys in `pi-manage config export` and `pi-manage config import` on the versions this image installs (3.14.1 and later), so one instance's canary is neither exported nor imported. Images built from privacyIDEA `3.14` exactly lack that filter: prefer 3.14.1 or later for configuration transfers.
+
+Recovery:
+
+- A refusal after restoring a key volume from another backup is fixed by restoring the key volume that belongs to this database. Do not delete the canary to get past the refusal: the next start would record the wrong key as the baseline.
+- A missing canary (status 1) is recorded on the next start, or immediately with `/usr/local/bin/enckey-canary.py install`.
+- If a configuration import from a privacyIDEA `3.14`-exact instance inserted or replaced this instance's canary, stop the container, back up the database, and restore the original canary row from that backup when it is available. Only delete the imported row after confirming its provenance and independently confirming that the mounted keys belong to this database; deleting it against an unverified key makes the next start record that key as the baseline.
 
 ### API
 
