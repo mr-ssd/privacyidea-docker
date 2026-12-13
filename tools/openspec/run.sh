@@ -29,7 +29,7 @@ if [ ! -x "$cli" ] || [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$current" ]; 
     echo "[openspec] Installing the pinned CLI from tools/openspec/package-lock.json" >&2
     NPM_CONFIG_CACHE="${script_dir}/.npm-cache" \
     NPM_CONFIG_LOGS_DIR="${script_dir}/.npm-logs" \
-        npm ci --engine-strict --prefix "$script_dir"
+        npm ci --engine-strict --prefix "$script_dir" 1>&2
     printf '%s\n' "$current" > "$stamp"
 fi
 
