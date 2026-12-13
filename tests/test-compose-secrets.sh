@@ -6,16 +6,18 @@
 # Every operator-facing compose file is rendered with a scrubbed environment and
 # must deliver each secret as a file-backed compose secret referenced through a
 # `*_FILE` variable: no credential key, no URI override, no environment-based
-# secret source, no unrelated grant and no database port published beyond
-# loopback. The dev generation path is then exercised in a throwaway copy.
+# secret source, no unrelated grant, no renamed mount target and no database
+# port published beyond loopback. The dev generation path is then exercised in a
+# throwaway copy, including its lock protocol and cleanup.
 #
 # Requires Docker Compose 2.19 or newer: `config --format json` arrived in 2.19
 # and this check asserts that JSON shape (verified on v5.6.0). Rendering does
 # not open the secret files, and the generation cases run only in a temporary
 # copy, so the repository never gains a secret file.
 #
-# Output names the compose file, the service and the failed assertion, never a
-# rendered value.
+# Output names the compose file, the service or key and the failed assertion,
+# the expected form or render status. It never prints a rendered value, a
+# rendered secret path or raw renderer output.
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,6 +38,16 @@ pass() {
 
 sorted_words() {
   tr ' ' '\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+# Portable mode query: GNU stat first, BSD/macOS stat as the fallback.
+mode_of() {
+  local mode
+  if mode=$(stat -c %a "$1" 2>/dev/null); then
+    printf '%s' "$mode"
+    return 0
+  fi
+  stat -f %Lp "$1"
 }
 
 compose_supports_json() {
@@ -59,18 +71,23 @@ compose_supports_json() {
 render() {
   local file="$1"
   local output="$2"
+  local status=0
 
-  if ! ( cd "$repo_root" && env -i PATH="$PATH" docker compose --env-file /dev/null -f "$file" config --format json ) >"$output" 2>"$output.error"; then
-    fail "$file: rendering failed: $(head -n 1 "$output.error" 2>/dev/null)"
+  ( cd "$repo_root" && env -i PATH="$PATH" docker compose --env-file /dev/null -f "$file" config --format json ) >"$output" 2>"$output.stderr" || status=$?
+  if [ "$status" -ne 0 ]; then
+    fail "$file: rendering failed with status $status"
     return 1
   fi
   if ! jq -e . "$output" >/dev/null 2>&1; then
     fail "$file: rendering did not produce JSON"
     return 1
   fi
+  pass
   return 0
 }
 
+# Compare a rendered set against the literal expectation. Only the expected
+# form is printed; the observed values stay out of the diagnostic.
 expect_names() {
   local file="$1"
   local subject="$2"
@@ -78,7 +95,7 @@ expect_names() {
   local expected="$4"
 
   if [ "$(printf '%s' "$actual" | sorted_words)" != "$(printf '%s' "$expected" | sorted_words)" ]; then
-    fail "$file: $subject is '$(printf '%s' "$actual" | sorted_words)', expected '$(printf '%s' "$expected" | sorted_words)'"
+    fail "$file: $subject does not match the expected set '$(printf '%s' "$expected" | sorted_words)'"
     return 1
   fi
   pass
@@ -117,11 +134,11 @@ check_secret_files() {
     parent="${source%/*}"
     parent="${parent##*/}"
     if [ "$base" != "$id" ]; then
-      fail "$file: secret '$id' file source basename is '$base', expected '$id'"
+      fail "$file: secret '$id' does not come from a file named '$id' under secrets/"
       continue
     fi
     if [ "$parent" != "secrets" ]; then
-      fail "$file: secret '$id' file source parent is '$parent', expected 'secrets'"
+      fail "$file: secret '$id' does not come from a 'secrets/' directory"
       continue
     fi
     pass
@@ -138,7 +155,7 @@ check_grants() {
   local file="$1"
   local rendered="$2"
   local expected_grants="$3"
-  local service expected actual pair target
+  local service expected actual pair source target
 
   for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
     expected=""
@@ -151,11 +168,21 @@ check_grants() {
     if ! expect_names "$file" "service '$service' secret grants" "$actual" "$expected"; then
       continue
     fi
-    for target in $(jq -r --arg svc "$service" '.services[$svc].secrets[]?.target // empty' "$rendered"); do
-      if [ "$target" != "/run/secrets/${target##*/}" ]; then
-        fail "$file: service '$service' secret target '$target' is not under /run/secrets"
+    for pair in $(jq -r --arg svc "$service" '.services[$svc].secrets[]? | "\(.source)=\(.target // "")"' "$rendered"); do
+      source="${pair%%=*}"
+      target="${pair#*=}"
+      if [ "$target" != "/run/secrets/$source" ]; then
+        fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
+        continue
       fi
+      pass
     done
+    if [ "$(jq -r --arg svc "$service" '[.services[$svc].secrets[]?.target] | unique | join(" ")' "$rendered")" != \
+         "$(jq -r --arg svc "$service" '[.services[$svc].environment // {} | to_entries[] | select(.value | type == "string" and startswith("/run/secrets/")) | .value] | unique | join(" ")' "$rendered")" ]; then
+      fail "$file: service '$service' mounts a different set of secret targets than its variables reference"
+    else
+      pass
+    fi
   done
 }
 
@@ -219,11 +246,55 @@ check_stack() {
   done
 }
 
+# Negative cases for the diagnostics themselves: a failure caused by an inline
+# value or a renamed mount target must name the file, service or key and the
+# expected form, and must never echo the value or the rendered path.
+check_diagnostics() {
+  local tmp="$work_dir/diagnostics"
+  local marker="cst-synthetic-marker-51f0c8"
+  local file="$tmp/docker-compose.yml"
+  local rendered="$tmp/rendered.json"
+  local output
+
+  rm -rf "$tmp"
+  mkdir -p "$tmp/secrets"
+
+  sed "s|      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password|      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password\n      - PI_ADMIN_PASSWORD=$marker|" \
+    "$repo_root/docker-compose.yml" >"$file"
+  if ! render "$file" "$rendered"; then
+    fail "diagnostics: the synthetic inline-value compose file did not render"
+    return
+  fi
+  output="$( ( check_no_direct_credentials "$file" "$rendered" ) 2>&1 )"
+  if printf '%s' "$output" | grep -q "$marker"; then
+    fail "diagnostics: a failure printed a synthetic secret value"
+  elif ! printf '%s' "$output" | grep -q "PI_ADMIN_PASSWORD"; then
+    fail "diagnostics: an inline credential failure did not name the key"
+  else
+    pass
+  fi
+
+  sed "s|      - pi_admin_password$|      - source: pi_admin_password\n        target: renamed_admin_password|" \
+    "$repo_root/docker-compose.yml" >"$file"
+  if ! render "$file" "$rendered"; then
+    fail "diagnostics: the renamed-target compose file did not render"
+    return
+  fi
+  output="$( ( check_grants "$file" "$rendered" "pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" ) 2>&1 )"
+  if ! printf '%s' "$output" | grep -q "does not mount at"; then
+    fail "diagnostics: a renamed mount target was not reported"
+  elif printf '%s' "$output" | grep -q "renamed_admin_password"; then
+    fail "diagnostics: a failure printed the rendered mount target"
+  else
+    pass
+  fi
+}
+
 check_generation() {
   local work="$1"
   local snapshot="$2"
   local dir="$work/secrets"
-  local id before_count
+  local id remaining
 
   mkdir -p "$snapshot"
 
@@ -232,7 +303,7 @@ check_generation() {
     return
   fi
 
-  if [ "$(stat -c %a "$dir")" != "700" ]; then
+  if [ "$(mode_of "$dir")" != "700" ]; then
     fail "make secrets: secrets directory mode is not 700"
   else
     pass
@@ -248,7 +319,7 @@ check_generation() {
     else
       pass
     fi
-    if [ "$(stat -c %a "$dir/$id")" != "644" ]; then
+    if [ "$(mode_of "$dir/$id")" != "644" ]; then
       fail "make secrets: '$id' mode is not 644"
     else
       pass
@@ -263,14 +334,14 @@ check_generation() {
   for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
     if ! cmp -s "$snapshot/$id" "$dir/$id"; then
       fail "make secrets: re-run changed '$id'"
-    elif [ "$(stat -c %a "$dir/$id")" != "$(stat -c %a "$snapshot/$id")" ]; then
+    elif [ "$(mode_of "$dir/$id")" != "$(mode_of "$snapshot/$id")" ]; then
       fail "make secrets: re-run changed the mode of '$id'"
     else
       pass
     fi
   done
 
-  : > "$dir/pi_pepper"
+  : >"$dir/pi_pepper"
   if ! ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
     fail "make secrets: re-run over an empty file failed"
   elif ! grep -Eqx '[0-9a-f]{64}' "$dir/pi_pepper"; then
@@ -279,25 +350,44 @@ check_generation() {
     pass
   fi
 
+  # A live owner makes the next run fail before it changes any file, and the
+  # refused contender leaves the live lock in place.
   rm -f "$dir/pi_admin_password"
   mkdir "$dir/.lock"
-  printf '%s\n' "$$" > "$dir/.lock/pid"
+  printf '%s\n' "$$" >"$dir/.lock/pid"
   if ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
     fail "make secrets: a live lock was not honoured"
+  elif [ ! -f "$dir/.lock/pid" ] || [ "$(cat "$dir/.lock/pid")" != "$$" ]; then
+    fail "make secrets: a refused contender removed the live lock"
   elif [ -e "$dir/pi_admin_password" ]; then
-    fail "make secrets: a live lock did not stop writes"
+    fail "make secrets: a refused contender changed a file"
   else
     pass
   fi
   rm -rf "$dir/.lock"
 
-  printf '%s\n' "999999" > "$dir/.lock-pid"
+  # cleanup-secrets takes the same lock and refuses while a generation holds it.
+  printf 'x' >"$dir/pi_pepper"
   mkdir "$dir/.lock"
-  mv "$dir/.lock-pid" "$dir/.lock/pid"
+  printf '%s\n' "$$" >"$dir/.lock/pid"
+  if ( cd "$work" && make --no-print-directory -s cleanup-secrets ) >/dev/null 2>&1; then
+    fail "make cleanup-secrets: a live lock was not honoured"
+  elif [ ! -f "$dir/pi_pepper" ]; then
+    fail "make cleanup-secrets: a refused cleanup deleted a file"
+  elif [ ! -f "$dir/.lock/pid" ]; then
+    fail "make cleanup-secrets: a refused cleanup removed the live lock"
+  else
+    pass
+  fi
+  rm -rf "$dir/.lock"
+
+  # A stale lock is recovered once and removed by the run that recovered it.
+  mkdir "$dir/.lock"
+  printf '%s\n' "999999" >"$dir/.lock/pid"
   if ! ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
     fail "make secrets: a stale lock was not recovered"
   elif [ -e "$dir/.lock" ]; then
-    fail "make secrets: a stale lock was not removed"
+    fail "make secrets: a recovered stale lock was not removed"
   else
     pass
   fi
@@ -311,8 +401,8 @@ check_generation() {
   else
     pass
   fi
-
   rm -f "$dir/pi_secret_key"
+
   chmod 755 "$dir"
   if ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
     fail "make secrets: a non-private directory was accepted"
@@ -321,13 +411,20 @@ check_generation() {
   fi
   chmod 700 "$dir"
 
-  before_count="$(find "$dir" -maxdepth 1 -type f | wc -l)"
+  # cleanup removes the seven files plus the staging file and stale lock an
+  # interrupted generation can leave behind.
+  printf 'x' >"$dir/.pi_pepper.ABC123"
+  mkdir "$dir/.lock"
+  printf '%s\n' "999999" >"$dir/.lock/pid"
   if ! ( cd "$work" && make --no-print-directory -s cleanup-secrets ) >/dev/null 2>&1; then
     fail "make cleanup-secrets: failed"
-  elif [ "$(find "$dir" -maxdepth 1 -type f | wc -l)" != "0" ]; then
-    fail "make cleanup-secrets: files remain (before: $before_count)"
   else
-    pass
+    remaining="$(find "$dir" -mindepth 1 | wc -l)"
+    if [ "$remaining" != "0" ]; then
+      fail "make cleanup-secrets: $remaining artifact(s) remain under secrets/"
+    else
+      pass
+    fi
   fi
 }
 
@@ -386,6 +483,8 @@ main() {
   else
     pass
   fi
+
+  check_diagnostics
 
   mkdir -p "$tmp/generation"
   cp "$repo_root/Makefile" "$tmp/generation/Makefile"
