@@ -37,11 +37,11 @@ The entrypoint SHALL replace itself with gunicorn through `exec`, so gunicorn is
 - **THEN** gunicorn serves plain HTTP on its configured bind and no TLS port is bound
 
 ### Requirement: Bootstrap runs once per data directory
-The container SHALL run privacyIDEA bootstrap — tables, keys and the admin user — only when `${PI_DATA_DIR}/.privacyidea_initialized` is absent, SHALL skip it when `PI_SKIP_BOOTSTRAP=true`, and SHALL upgrade the schema instead when `PI_AUTO_UPDATE=true` and the container is already initialized.
+The container SHALL run privacyIDEA bootstrap — tables, keys and the admin user — only when the bootstrap marker is absent and `PI_SKIP_BOOTSTRAP` is not true; it SHALL treat itself as initialized after a first bootstrap or when bootstrap is skipped, and SHALL run the schema upgrade when `PI_AUTO_UPDATE=true` and it is initialized.
 
 #### Scenario: First start
-- **WHEN** the bootstrap marker is absent in `${PI_DATA_DIR}`
-- **THEN** tables, keys and the admin user are created and the marker is written
+- **WHEN** the bootstrap marker is absent in `${PI_DATA_DIR}` and `PI_SKIP_BOOTSTRAP` is not true
+- **THEN** tables, keys and the admin user are created, the marker is written, and the container is treated as initialized for the rest of that start
 
 #### Scenario: Restart of an initialized container
 - **WHEN** the bootstrap marker is present
@@ -49,8 +49,16 @@ The container SHALL run privacyIDEA bootstrap — tables, keys and the admin use
 
 #### Scenario: Bootstrap is forced off
 - **WHEN** `PI_SKIP_BOOTSTRAP=true`
-- **THEN** bootstrap does not run, including on the first start
+- **THEN** bootstrap does not run, including on the first start, and the container is treated as initialized
 
-#### Scenario: Schema upgrade is requested
+#### Scenario: Schema upgrade after a first bootstrap
+- **WHEN** `PI_AUTO_UPDATE=true` and bootstrap just ran in this start because the marker was absent
+- **THEN** the schema upgrade runs even though no marker existed when the container started
+
+#### Scenario: Schema upgrade when bootstrap is skipped
+- **WHEN** `PI_AUTO_UPDATE=true` and `PI_SKIP_BOOTSTRAP=true`
+- **THEN** the schema upgrade runs without a pre-existing marker
+
+#### Scenario: Schema upgrade on restart
 - **WHEN** `PI_AUTO_UPDATE=true` and the bootstrap marker is present
-- **THEN** the privacyIDEA schema is upgraded before gunicorn starts
+- **THEN** the schema upgrade runs before gunicorn starts

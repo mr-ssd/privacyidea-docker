@@ -9,20 +9,28 @@ Defines the environment-variable configuration contract the image exposes, inclu
 ### Requirement: Configuration is entirely environment-driven
 The container SHALL take all runtime configuration from environment variables and render `/etc/privacyidea/pi.cfg` from the bundled template before startup; there SHALL be no dotenv loader in the image.
 
-#### Scenario: Environment value reaches the rendered config
-- **WHEN** `PI_LOGLEVEL`, `PI_BASE_URL` or a `PI_DB_*` variable is set
-- **THEN** the generated `pi.cfg` carries that value
+#### Scenario: Database values reach the rendered config
+- **WHEN** the `PI_DB_*` variables or `SQLALCHEMY_DATABASE_URI` are set
+- **THEN** the generated `pi.cfg` carries the assembled database URI
+
+#### Scenario: Values the application reads at load time
+- **WHEN** `PI_LOGLEVEL` or `PI_BASE_URL` is set
+- **THEN** the template keeps an `os.environ` lookup for it and the running application reads the value when its configuration loads, so no substituted literal appears in `pi.cfg` for those two
 
 #### Scenario: Optional variable is unset
 - **WHEN** an optional variable such as `PI_LOGLEVEL` or `PI_DB_VENDOR` is unset
 - **THEN** the documented default applies without failing startup
 
 ### Requirement: Database URI is assembled from PI_DB_ variables
-The container SHALL build `SQLALCHEMY_DATABASE_URI` from the `PI_DB_*` variables unless `SQLALCHEMY_DATABASE_URI` is supplied, SHALL percent-encode `PI_DB_PASSWORD` exactly once, and SHALL insert `PI_DB_ARGS` values verbatim.
+The container SHALL build `SQLALCHEMY_DATABASE_URI` from the `PI_DB_*` variables unless `SQLALCHEMY_DATABASE_URI` is supplied, SHALL percent-encode `PI_DB_PASSWORD` exactly once, and SHALL normalize `PI_DB_ARGS` by converting commas to `&` and stripping spaces and quotes.
 
 #### Scenario: Password contains URL-reserved characters
 - **WHEN** `PI_DB_PASSWORD` contains characters such as `@`, `:` or `/`
 - **THEN** the generated URI carries the password percent-encoded exactly once and the connection string parses
+
+#### Scenario: PI_DB_ARGS normalization
+- **WHEN** `PI_DB_ARGS` contains commas, spaces or single or double quotes
+- **THEN** commas become `&`, the spaces and quotes are removed, and the remaining `key=value` text is inserted without further encoding
 
 #### Scenario: Full URI overrides the component variables
 - **WHEN** `SQLALCHEMY_DATABASE_URI` is set
@@ -50,9 +58,13 @@ The container SHALL send application logs to standard output unless `PI_LOGFILE`
 - **WHEN** `PI_LOGFILE` names a writable file path
 - **THEN** application logs are written to that rotating file
 
-### Requirement: The data directory must be writable
-The container SHALL refuse to start and name the path when `PI_DATA_DIR` is not writable by the runtime user.
+### Requirement: The SQLite data directory must be writable
+When SQLite is the database vendor, the container SHALL refuse to start and name the path when `PI_DATA_DIR` does not exist or is not writable by the runtime user; no such check runs for an external database vendor.
 
-#### Scenario: Data directory is owned by another UID
-- **WHEN** a mounted `PI_DATA_DIR` is not writable by `nobody`
+#### Scenario: SQLite data directory is missing or read-only
+- **WHEN** `PI_DB_VENDOR` is `sqlite` or unset and `PI_DATA_DIR` does not exist or is not writable by `nobody`
 - **THEN** startup fails with an error naming `PI_DATA_DIR`
+
+#### Scenario: External database is selected
+- **WHEN** `PI_DB_VENDOR` is `mariadb`, `mysql` or `postgresql`
+- **THEN** the SQLite data-directory check does not run and the assembled external connection settings are used

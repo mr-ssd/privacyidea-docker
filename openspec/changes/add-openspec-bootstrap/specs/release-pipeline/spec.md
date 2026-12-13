@@ -7,11 +7,15 @@ Defines how pull requests are gated and how images reach registries, so consumer
 ## ADDED Requirements
 
 ### Requirement: Pull requests run secret-free CI gates
-Every pull request SHALL run hadolint at error level, shellcheck at error level, actionlint, the release-input tests, the OpenSpec validation job, and amd64 and arm64 build, structure, integration and installed-version tests with a read-only token and no secrets.
+Every pull request SHALL run hadolint at error level with its SARIF upload, shellcheck at error level, actionlint, the release-input tests, the OpenSpec validation job, and amd64 and arm64 build, structure, integration and installed-version tests with no secrets.
 
 #### Scenario: Pull request gates run
 - **WHEN** a pull request is opened or updated
-- **THEN** every gate runs, the OpenSpec validation job included, on the architecture each declares, and a failing gate fails the pull request
+- **THEN** every gate runs, the OpenSpec validation job included, on the architecture each declares, and a failed check is reported on the pull request
+
+#### Scenario: Lint job holds only the permission it needs
+- **WHEN** the lint job uploads the hadolint SARIF result
+- **THEN** that job holds `security-events: write` for the upload, and every other job runs with `contents: read`
 
 #### Scenario: Fork pull request
 - **WHEN** the pull request comes from a fork
@@ -33,11 +37,15 @@ The release pipeline SHALL write upstream `v<version>` tags only after the appro
 - **THEN** `latest` stays on the highest numeric release
 
 ### Requirement: Vulnerability gate blocks promotion
-The release pipeline SHALL test the staged digest and SHALL block promotion on fixable CRITICAL OS or library findings, applying `.trivyignore` exceptions and reporting unfixed findings without blocking.
+The release pipeline SHALL test the staged digest and SHALL block promotion on fixable CRITICAL OS or library findings while `ignore-unfixed` keeps unfixed findings out of the gate and `.trivyignore` exceptions are honoured; unfixed findings are reported without blocking.
 
 #### Scenario: Fixable critical finding
 - **WHEN** the promotion-time Trivy scan reports a fixable CRITICAL finding
 - **THEN** promotion stops and the tested digest is not published under a release tag
+
+#### Scenario: Finding has no fix
+- **WHEN** a CRITICAL finding has no fix available
+- **THEN** `ignore-unfixed` keeps it out of the blocking gate and it is still reported
 
 #### Scenario: Finding is excepted
 - **WHEN** a reported finding matches an entry in `.trivyignore`
