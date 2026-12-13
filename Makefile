@@ -23,12 +23,12 @@ secret_mode() {
 }
 endef
 
-# One ownership-safe lock protocol, shared by `secrets` and `cleanup-secrets`.
-# The lock directory exists only after its owner PID is inside it: the owner
-# stages the directory under a temporary name, writes the PID, then renames it
-# into place, so no contender can observe an ownerless lock. Only the owner
-# releases the lock, and stale recovery is serialized by a recover-only
-# directory so two contenders cannot delete a lock a third one just acquired.
+# Exactly one lock protocol, shared by `secrets` and `cleanup-secrets`. The lock
+# directory exists only after its owner PID is inside it: the owner stages the
+# directory, writes the PID, then renames it into place. A run refuses whenever
+# the lock exists, live or dead, and only its owner or the operator removes it.
+# There is no automatic staleness test and no separate recovery directory, so no
+# code path exists beside acquisition for a lock to race.
 define SECRET_LOCK_HELPERS
 $(SECRET_MODE_HELPER)
 
@@ -40,6 +40,9 @@ release_secret_lock() {
 
 acquire_secret_lock() {
   local stage
+  if [ -e "$$lockdir" ] || [ -L "$$lockdir" ]; then
+    return 1
+  fi
   stage=$$(mktemp -d "$$dir/.lock.XXXXXX") || {
     echo "[ERROR] could not create a lock staging directory under $$dir" >&2
     exit 1
@@ -47,13 +50,13 @@ acquire_secret_lock() {
   printf '%s\n' "$$$$" > "$$stage/pid"
   if ! mv "$$stage" "$$lockdir" 2>/dev/null; then
     rm -rf "$$stage"
-    return 2
+    return 1
   fi
   if [ "$$(cat "$$lockdir/pid" 2>/dev/null)" = "$$$$" ]; then
     return 0
   fi
   rm -rf "$$lockdir/$$(basename "$$stage")"
-  return 2
+  return 1
 }
 
 take_secret_lock() {
@@ -63,34 +66,12 @@ take_secret_lock() {
     return 0
   fi
   owner=$$(cat "$$lockdir/pid" 2>/dev/null || true)
-  if [ -z "$$owner" ]; then
-    echo "[ERROR] $$lockdir exists without an owner PID. Remove it by hand: rm -rf $$lockdir" >&2
-    exit 1
+  if [ -n "$$owner" ]; then
+    echo "[ERROR] another run holds $$lockdir (pid $$owner). Refusing to change any file. If no run is active, remove it by hand: rm -rf $$lockdir" >&2
+  else
+    echo "[ERROR] $$lockdir is present without a readable owner PID. Refusing to change any file. If no run is active, remove it by hand: rm -rf $$lockdir" >&2
   fi
-  if kill -0 "$$owner" 2>/dev/null; then
-    echo "[ERROR] another run holds $$lockdir (pid $$owner). Refusing to change any file." >&2
-    exit 1
-  fi
-  if ! mkdir "$$recover" 2>/dev/null; then
-    echo "[ERROR] another run is recovering $$lockdir. Refusing to change any file." >&2
-    exit 1
-  fi
-  owner=$$(cat "$$lockdir/pid" 2>/dev/null || true)
-  if [ -n "$$owner" ] && kill -0 "$$owner" 2>/dev/null; then
-    rmdir "$$recover" 2>/dev/null || true
-    echo "[ERROR] another run holds $$lockdir (pid $$owner). Refusing to change any file." >&2
-    exit 1
-  fi
-  echo "[WARN] Removing stale lock $$lockdir (pid $${owner:-unknown})" >&2
-  rm -rf "$$lockdir"
-  if ! acquire_secret_lock; then
-    rmdir "$$recover" 2>/dev/null || true
-    echo "[ERROR] another run acquired $$lockdir while the stale lock was recovered. Refusing to change any file." >&2
-    exit 1
-  fi
-  rmdir "$$recover" 2>/dev/null || true
-  trap release_secret_lock EXIT
-  return 0
+  exit 1
 }
 endef
 
@@ -110,7 +91,6 @@ secrets: ## Create missing or empty secret files under secrets/ (never overwrite
 	@set -euo pipefail
 	dir=secrets
 	lockdir="$$dir/.lock"
-	recover="$$dir/.lock.recover"
 	$(SECRET_LOCK_HELPERS)
 
 	if [ -L "$$dir" ] || { [ -e "$$dir" ] && [ ! -d "$$dir" ]; }; then
@@ -169,7 +149,6 @@ cleanup-secrets: ## Delete the generated secret files, including operator-provid
 	@set -euo pipefail
 	dir=secrets
 	lockdir="$$dir/.lock"
-	recover="$$dir/.lock.recover"
 	$(SECRET_LOCK_HELPERS)
 
 	if [ ! -d "$$dir" ]; then
@@ -183,7 +162,7 @@ cleanup-secrets: ## Delete the generated secret files, including operator-provid
 	  rm -f "$$dir/.$$id".*
 	done
 	rm -rf "$$dir"/.lock.*
-	echo "cleanup-secrets: removed the seven $$dir files and any leftover staging or stale lock"
+	echo "cleanup-secrets: removed the seven $$dir files and its own staging and lock temporaries"
 
 cleanup: ## Stop the dev stack, keeping containers, volumes and secret files
 	@docker compose -f docker-compose.yml stop pi pi-db
