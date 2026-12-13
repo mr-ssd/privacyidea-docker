@@ -32,7 +32,7 @@ docker compose --file docker-compose-test.yml down -v
 The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
 
 ```bash
-bash tools/openspec/run.sh validate --all --strict        # checks: openspec-validate; post_merge: openspec-validate-main
+bash tools/openspec/run.sh validate --all --strict        # checks: openspec-validate
 bash tools/openspec/run.sh validate --archived            # checks: openspec-validate-archived
 bash tests/test-release-input.sh                          # checks: release-input-tests
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
@@ -126,7 +126,7 @@ None currently. The former `PI_DB_PASSWORD` double-encoding note was a contract,
 ## Working rules for agents
 
 - Follow the change flow in `README.md` → "Change flow": Direct, Standard or Large, then Proposal Review → Apply → Verify → Archive, on one branch and one draft pull request. Behaviour changes go through the OpenSpec specs, and the `OpenSpec validation` job (`npm ci --engine-strict --prefix tools/openspec`, `npm audit --omit=dev`, then the two `openspec validate` commands above) must pass before a pull request is ready; only the Coordinator marks it ready, and only the maintainer merges.
-- Close-out after a merge runs the declared `post_merge:` command `bash tools/openspec/run.sh validate --all --strict` from fetched `origin/main`: the wrapper provisions the pinned CLI into the git-ignored `tools/openspec/node_modules` when it is absent, reuses it afterwards, and a first run without network is reported as not run, never as passing.
+- The declared checks resolve their own toolchain: `bash tools/openspec/run.sh …` installs the pinned CLI from the committed lockfile into the git-ignored `tools/openspec/` paths when the tree is absent or stale, and reinstalls when either manifest changes. No `post_merge:` step is declared, so the close-out after a merge is merge confirmation.
 - Read the code, not the README, to determine behaviour; treat README/CLAUDE.md claims as needing verification (see drift above).
 - Configuration/data-plane changes go through environment variables and `pi-config.template` (or new `PI_*` keys read there) — not edits to generated runtime files.
 - Do not add a HEALTHCHECK-motivated change alone: `curl` was installed into the image (Dockerfile:41) for a healthcheck that does not exist; if you introduce one, wire it in the same change and update structure-tests.yaml.

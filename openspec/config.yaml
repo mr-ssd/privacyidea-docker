@@ -67,9 +67,10 @@ operations:
       - Re-run `bash tools/openspec/run.sh validate --all --strict` and `bash tools/openspec/run.sh validate --archived` after archiving and report both results.
 
 # Evidence this repository provides for a change, run from the repository root
-# in this order on Node 22.24.0. No manual pre-installation is needed: the
-# first command below provisions the pinned CLI from the committed lockfile
-# through tools/openspec/run.sh, and later runs reuse it.
+# in this order on Node 22.24.0. The declared checks resolve their own toolchain
+# from the committed lockfile through tools/openspec/run.sh, so they need no
+# manual pre-installation. No post_merge step is declared: nothing runs
+# unattended after a merge, and the close-out is merge confirmation.
 checks:
   - name: openspec-validate
     run: bash tools/openspec/run.sh validate --all --strict
@@ -77,13 +78,3 @@ checks:
     run: bash tools/openspec/run.sh validate --archived
   - name: release-input-tests
     run: bash tests/test-release-input.sh
-
-# Steps that run after a merge, from fetched origin/main, before the issue closes.
-post_merge:
-  - name: openspec-validate-main
-    run: bash tools/openspec/run.sh validate --all --strict
-    notes: >-
-      Resolves the pinned CLI from the committed lockfile into the git-ignored
-      tools/openspec/node_modules on first use and reuses it afterwards, so no
-      manual pre-installation is required. Read-only and idempotent; reported
-      as not run when the resolution fails, never as passing.

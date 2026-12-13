@@ -254,7 +254,7 @@ The CLI is pinned through the committed lockfile (`tools/openspec/package.json` 
 npm ci --prefix tools/openspec
 ```
 
-`bash tools/openspec/run.sh <arguments>` is the shortcut used by the declared checks: it resolves the pinned binary relative to the script, provisions it from the lockfile only when `tools/openspec/node_modules` is absent, then runs it. No manual preparation is needed, and later runs reuse the install:
+`bash tools/openspec/run.sh <arguments>` is the shortcut used by the declared checks: it resolves the pinned binary relative to the script, installs it from the lockfile with engine enforcement when `tools/openspec/node_modules` is absent or stale, then runs it. The install, its npm cache and its logs stay inside the git-ignored `tools/openspec/` paths, and a failed install exits non-zero:
 
 ```sh
 bash tools/openspec/run.sh --version
@@ -279,7 +279,7 @@ bash tests/test-release-input.sh
 
 `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.
 
-After a merge, the declared `post_merge:` step runs the same wrapper from fetched `origin/main` before the issue is closed. It resolves the pinned CLI into the git-ignored `tools/openspec/node_modules` on first use, reuses it on later runs, and is read-only and idempotent; a first run without network fails and is reported as not run, never as passing.
+The wrapper keeps the install only while it matches the committed `package.json` and `package-lock.json`; when either changes it reinstalls, so a tree from an older lockfile is never executed. This repository declares no `post_merge:` step, so nothing runs unattended after a merge and the close-out is merge confirmation.
 
 Upgrading the CLI is its own change: bump the version in `tools/openspec/package.json`, regenerate `tools/openspec/package-lock.json` with `npm install --prefix tools/openspec`, commit both files together, and re-check the engine floor against the Node pin.
 

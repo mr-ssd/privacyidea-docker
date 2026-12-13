@@ -2,17 +2,30 @@
 # Resolve the pinned OpenSpec CLI for this checkout and exec it.
 #
 # The CLI is installed from the committed lockfile on first use, so a fresh
-# clone (or a close-out after a merge) needs no manual preparation.
-# The install writes only to the git-ignored tools/openspec/node_modules and is
-# reused by later runs.
+# clone needs no manual preparation. The install writes only inside
+# tools/openspec/ (the git-ignored node_modules, npm cache and log directory),
+# is skipped only while the installed tree matches the committed manifests, and
+# is repeated when either manifest changes so a stale tree is never executed.
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cli="${script_dir}/node_modules/.bin/openspec"
+stamp="${script_dir}/node_modules/.openspec-manifest.sha256"
 
-if [ ! -x "$cli" ]; then
+manifest_hash() {
+    cat "${script_dir}/package.json" "${script_dir}/package-lock.json" |
+        { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } |
+        awk '{print $1}'
+}
+
+current=$(manifest_hash)
+
+if [ ! -x "$cli" ] || [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$current" ]; then
     echo "[openspec] Installing the pinned CLI from tools/openspec/package-lock.json" >&2
-    npm ci --prefix "$script_dir"
+    NPM_CONFIG_CACHE="${script_dir}/.npm-cache" \
+    NPM_CONFIG_LOGS_DIR="${script_dir}/.npm-logs" \
+        npm ci --engine-strict --prefix "$script_dir"
+    printf '%s\n' "$current" > "$stamp"
 fi
 
 exec "$cli" "$@"

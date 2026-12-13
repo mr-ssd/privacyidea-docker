@@ -114,6 +114,19 @@ jobs:
           tools/openspec/node_modules/.bin/openspec validate --all --strict --json
           tools/openspec/node_modules/.bin/openspec validate --archived
 
+      # The wrapper is what the declared checks run, so its fresh-install
+      # branch needs coverage: copy the tracked toolchain to a tree with no
+      # node_modules and let the wrapper provision itself.
+      - name: Exercise the wrapper on a fresh tree
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/tools/openspec"
+          cp tools/openspec/package.json tools/openspec/package-lock.json \
+            tools/openspec/run.sh "$tmp/tools/openspec/"
+          bash "$tmp/tools/openspec/run.sh" --version
+
   test:
     name: Test ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
