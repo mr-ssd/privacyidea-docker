@@ -8,17 +8,19 @@ A Docker image that packages privacyIDEA (installed from PyPI) on `python:3.14-s
 
 ## Commands that matter
 
-From `Makefile` (default target is `help`, Makefile:40):
+From `Makefile` (default target is `help`, Makefile:125):
 
 ```bash
-make build    # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:12)
-make run      # cleanup + create_volume + secretkey + pipepper, then docker run -p 8080:8080 with --env-file=secretkey --env-file=pipepper (Makefile:18)
-make test     # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:38)
-make push     # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:16)
-make cleanup  # stop/remove privacyidea-dev container, sudo rm -rf /tmp/privacyidea-data (Makefile:32)
+make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:23)
+make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:110)
+make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:28)
+make cleanup-secrets # delete exactly the seven secrets/ files (Makefile:112)
+make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:120)
+make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:123)
+make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:26)
 ```
 
-`make run` requires the generated files `secretkey` (PI_SECRET_KEY) and `pipepper` (PI_PEPPER) in the repo root; `make` creates them. Requires container-structure-test on PATH.
+`make run` needs `make secrets` for a direct `docker compose up` and requires container-structure-test on PATH for `make test`. The compose stack has no inline defaults: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` and passes `*_FILE` variables. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`, because retained database volumes keep their first-initialization passwords.
 
 CI pipeline in `.github/workflows/ci.yml` (pull requests only, no secrets):
 
@@ -27,6 +29,7 @@ docker build --build-arg PI_VERSION=${PI_VERSION} -t privacyidea:test .        #
 container-structure-test test --image privacyidea:test --config structure-tests.yaml   # CST v1.22.1 installed in CI
 docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
 docker compose --file docker-compose-test.yml down -v
+bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.19+)
 ```
 
 The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
@@ -35,6 +38,7 @@ The spec-driven change flow (`README.md` → "Change flow") adds one more gate. 
 bash tools/openspec/run.sh validate --all --strict        # checks: openspec-validate
 bash tools/openspec/run.sh validate --archived            # checks: openspec-validate-archived
 bash tests/test-release-input.sh                          # checks: release-input-tests
+bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
@@ -49,13 +53,14 @@ Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, 
 
 ```text
 Dockerfile                 multi-stage build; venv at /opt/privacyidea, nobody, tini, VOLUME /data/privacyidea (Dockerfile:1–50)
-docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); publishes 8080, 3306, 3307, 8081
-docker-compose-test.yml    test stack: pi-app (build with PI_VERSION=main) + sut running ./run-tests.sh (docker-compose-test.yml:1–19)
-Makefile                   build/push/run/test/cleanup/help targets
+docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); secrets come from seven files under secrets/ through *_FILE variables; publishes 8080, 8081 and loopback-only 3306/3307
+docker-compose-test.yml    test stack: pi-app (build with PI_VERSION=main) + sut running ./run-tests.sh (docker-compose-test.yml:1–19); keeps inline values as the CI fixture
+Makefile                   build/push/run/secrets/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs
+secrets/                   generated, git-ignored dev secret files (0700 directory, 0644 files); never committed or built into the image
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions, bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network)
+tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41
@@ -95,7 +100,7 @@ Only environment variables; there is no dotenv loader in the image. Families:
 | :-- | :-- | :-- |
 | Bootstrap | `PI_SKIP_BOOTSTRAP`, `PI_AUTO_UPDATE` | configure_privacyidea.sh:205–223 (marker tracks first bootstrap; skip=true forces skipping); :292–299 (auto-update upgrades schema when initialized, including skip=true); Dockerfile ENV defaults |
 | Database | `PI_DB_VENDOR`, `PI_DB_NAME`, `PI_DB_HOST`, `PI_DB_USER`, `PI_DB_PASSWORD`, `PI_DB_ARGS` (+ `PI_DB_PORT`, `SQLALCHEMY_DATABASE_URI` override) | configure_privacyidea.sh:51–103 builds SQLAlchemy URI; `PI_DB_PASSWORD` is the plain password, percent-encoded exactly once with jq at :28–31; `PI_DB_ARGS` is comma-separated `key=value` pairs, commas become `&`, and values are inserted verbatim without URL-encoding (avoid `&`, `=`, `%`, `,`, and spaces inside values); template renders URI at pi-config.template:18 |
-| Secrets | `PI_SECRET_KEY`, `PI_PEPPER` | read at runtime by pi-config.template:5–13; refuses to start if unset or empty; created by Makefile `secretkey`/`pipepper` |
+| Secrets | `PI_SECRET_KEY`, `PI_PEPPER` (+ `PI_SECRET_KEY_FILE`, `PI_PEPPER_FILE`; the `_FILE` companions also exist for `PI_DB_PASSWORD` and `PI_ADMIN_PASSWORD`) | `resolve_secret_file` in _privacyidea_common.sh resolves a file into its variable before configure_privacyidea.sh:308–315 resolves and checks required values before :318 renders the config; pi-config.template:5–13 keeps the application-level guard; startup refuses on both routes set, an empty path, a missing/unreadable/non-regular file, an empty value or a NUL byte; generated under secrets/ by `make secrets` |
 | Admin | `PI_ADMIN_USER`, `PI_ADMIN_PASSWORD` | configure_privacyidea.sh:272–290; admin is created only on first bootstrap; required for non-SQLite, defaults admin/privacyidea for SQLite |
 | Paths | `PI_DATA_DIR`, `PI_CFG_DIR`, `PI_CFG_FILE`, `PI_HOME`, `PI_MOUNT_DIR` | Dockerfile ENV (31–37); PI_MOUNT_DIR set to /etc/privacyidea/mount or /mnt/privacyidea at privacyidea_entrypoint.sh:15–21; used for file copy/script hooks (configure_privacyidea.sh:169–196) |
 | Logging | `PI_LOGLEVEL`, `PI_LOGFILE`, `PI_LOGCONFIG` | app logs go to stdout via the `console` handler by default; `PI_LOGFILE` set to a real path switches the logger to the rotating `file` handler (configure_privacyidea.sh:120–164); template reads the values at pi-config.template:31–33 |

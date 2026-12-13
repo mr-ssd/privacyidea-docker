@@ -50,23 +50,22 @@ make build
 
 ## Running
 
-Run it with
+Generate the development secrets and start the stack:
 
 ```console
-
 make run
 ```
 
-Login to <http://localhost:8080> with **admin/privacyidea**
+`make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the privacyIDEA stack with Compose. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
 
 > [!CAUTION]
-> The default configuration provide in this reposotory contains fixed credentials and encryption keys for testing and demo purposes. It should not be used in a production environment.Please refer to the [configuration](#configuration) section below for more details.
+> The compose stack in this repository is a development and demo environment. Every credential it uses now comes from a local secret file that `make secrets` generates, but a deployment must supply its own files or use an external secret manager, never inline compose values. The credentials committed to this repository before this change are public: rotate them in your deployment.
 >
 > **Additional notes:**
 >
-> - Production environments should use environment variables or other secure methods to store sensitive information.
-> - Fixed credentials and encryption keys can be easily compromised if exposed, leading to security breaches.
-> - It is important to take all necessary precautions to protect sensitive data in production environments.
+> - Production environments must deliver `PI_SECRET_KEY`, `PI_PEPPER`, `PI_DB_PASSWORD` and `PI_ADMIN_PASSWORD` through secret files mounted for the runtime user, or through an external secret manager.
+> - Generated development files stay local: `secrets/` is git-ignored and excluded from the image build context.
+> - The admin password is random per checkout and survives `make run`; read it from `secrets/pi_admin_password`.
 
 ## Configuration
 
@@ -75,7 +74,8 @@ Login to <http://localhost:8080> with **admin/privacyidea**
 The kheeklab privacyIDEA container can create a default admin user by setting the following environment variables:
 
 - `PI_ADMIN_USER`: Administrator default user. Default: **admin**.
-- `PI_ADMIN_PASSWORD`:  Administrator default password. Default: **privacyidea**
+- `PI_ADMIN_PASSWORD`: Administrator default password. Default: **privacyidea** for a SQLite database with no `PI_ADMIN_PASSWORD` and no `PI_ADMIN_PASSWORD_FILE`.
+- `PI_ADMIN_PASSWORD_FILE`: Path to a file that supplies `PI_ADMIN_PASSWORD`; the compose stack in this repository uses a generated file.
 
 ## Environment variables
 
@@ -85,9 +85,11 @@ The kheeklab privacyIDEA container can create a default admin user by setting th
 | :------------------- | :---------- | :------ |
 | `PI_ADMIN_USER` | Initial admin user for privacyIDEA login | admin |
 | `PI_ADMIN_PASSWORD` | Initial admin password | privacyidea |
+| `PI_ADMIN_PASSWORD_FILE` | Path to a file that supplies `PI_ADMIN_PASSWORD`; the file content is the single value | |
 | `PI_DB_VENDOR` | Database vendor | sqlite |
 | `PI_DB_USER` | Database user | |
 | `PI_DB_PASSWORD` | Database password (plain text; must not be URL-encoded) | |
+| `PI_DB_PASSWORD_FILE` | Path to a file that supplies `PI_DB_PASSWORD`; the file content is the single value | |
 | `PI_DB_NAME` | Database name | |
 | `PI_DB_HOST` | Database host. For on postgres use it support multiple hosts with comma separated | |
 | `PI_DB_PORT` | Database port. For on postgres use it support multiple hosts with comma separated | depnds on PI_DB_VENDOR default for each type |
@@ -95,6 +97,7 @@ The kheeklab privacyIDEA container can create a default admin user by setting th
 | `SQLALCHEMY_DATABASE_URI` | Full SQL connection string. If set it will override all PI_DB_* settings | |
 | `PI_CACHE_TYPE` | privacyIDEA cache type | simple |
 | `PI_PEPPER` | This is used to encrypt the admin passwords | |
+| `PI_PEPPER_FILE` | Path to a file that supplies `PI_PEPPER`; the file content is the single value | |
 | `PI_AUDIT_NO_SIGN` | If you by any reason want to avoid signing audit entries set it true | false |
 | `PI_AUDIT_KEY_PRIVATE_PATH` | This is used to sign the audit log | |
 | `PI_AUDIT_KEY_PUBLIC_PATH` | This is used to sign the audit log | |
@@ -104,6 +107,7 @@ The kheeklab privacyIDEA container can create a default admin user by setting th
 | `PI_LOGLEVEL` | privacyIDEA log level | INFO |
 | `PI_LOGCONFIG` | privacyIDEA logging configuration file (YAML, loaded via `logging.config.dictConfig`) | /opt/privacyidea/pi-logging.yml |
 | `PI_SECRET_KEY` | This is used to encrypt the auth_token | |
+| `PI_SECRET_KEY_FILE` | Path to a file that supplies `PI_SECRET_KEY`; the file content is the single value | |
 | `PI_SUPERUSER_REALM` | The realm, where users are allowed to login as administrators in comma separated value | administrator |
 | `PI_SKIP_BOOTSTRAP` | Set this to true to force skipping bootstrap. Bootstrap runs only on first start, tracked by a marker file in `PI_DATA_DIR` | false |
 | `PI_AUTO_UPDATE` | Set this to true to upgrade the privacyIDEA schema when the system is initialized (including when `PI_SKIP_BOOTSTRAP` is true) | false |
@@ -112,6 +116,28 @@ The kheeklab privacyIDEA container can create a default admin user by setting th
 > [!WARNING]
 > Bootstrap runs only once, on first start, and records initialization in `PI_DATA_DIR`. Setting `PI_SKIP_BOOTSTRAP` to **true** forces bootstrap to be skipped; it does not overwrite admin credentials or keys. For non-SQLite databases, startup refuses to generate new keys if privacyIDEA data exists but key files are missing.
 > `PI_AUTO_UPDATE` set to **true** will update privacyIDEA to the latest version. Make sure you have backup your data before setting `PI_AUTO_UPDATE` to **true**.
+
+### Secret files
+
+The four secrets the image consumes can be supplied through a file instead of a value: `PI_SECRET_KEY_FILE`, `PI_PEPPER_FILE`, `PI_DB_PASSWORD_FILE` and `PI_ADMIN_PASSWORD_FILE`. Each file holds exactly one value; trailing newlines are removed and the rest, including embedded newlines, spaces and `=` signs, is used verbatim. A file is never parsed as a dotenv store. Startup refuses to run, naming the variable and the path, when a value and its companion are both set, when the companion path is empty, missing, unreadable, not a regular file or empty after trailing newlines are removed, or when a required value is still absent. `PI_SECRET_KEY` and `PI_PEPPER` have no default.
+
+The compose stacks in this repository deliver every credential this way:
+
+- `docker-compose.yml` mounts the seven files under `secrets/`.
+- `example/docker-compose-posgresql.yml` uses four operator-provisioned files under the same `secrets/` directory and builds the image from this checkout under the tag `privacyidea:example`, because the published image has no `_FILE` resolver. Create those four files by hand; `make secrets` generates only the root stack's seven.
+
+`make secrets` creates the files the root stack needs and never overwrites an existing non-empty file, so a restart keeps the same credentials:
+
+```console
+make secrets           # create missing or empty files under secrets/
+make cleanup-secrets   # delete exactly the seven generated files
+```
+
+The directory is created with mode `0700` and each file with mode `0644`, so the container's `nobody` user and the WordPress PHP user can read their own mount without privileges; Compose cannot remap a file secret's mode or ownership. An existing directory must be owned by you and private (`chmod 700 secrets`). Generation is serialized by a lock directory, `secrets/.lock`, that records the owning PID: a live owner makes the next run fail before it changes any file, and a stale lock left by a killed run is removed automatically. Remove `secrets/.lock` by hand if a run was interrupted in a way that left it behind. A symlink or other non-regular destination is refused.
+
+A direct `docker compose up` needs `make secrets` first, because the stack has no inline defaults. `make cleanup` stops the `pi` and `pi-db` containers but keeps the containers, volumes and secret files. After `make cleanup-secrets` or deleting `secrets/`, the retained database volumes still hold the passwords from their first initialization, so reset with `docker compose down -v` and then `make run`; regenerated files cannot authenticate against the old volumes.
+
+Production deployments must supply the files from a secret manager, or from an orchestrator that mounts each secret for the runtime identity; never commit them and never fall back to inline compose values. Rotating the credentials that were committed to this repository before this change is an operator action for each deployment, and this repository does not rewrite its git history. After replacing a secret file, recreate its consumers (for example `docker compose up -d --force-recreate pi`) so the mount points at the new file, and keep the data volumes.
 
 ### gunicorn environment variables
 
@@ -269,12 +295,13 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The three declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation:
+The four declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation:
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
 bash tools/openspec/run.sh validate --archived
 bash tests/test-release-input.sh
+bash tests/test-compose-secrets.sh
 ```
 
 `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.
