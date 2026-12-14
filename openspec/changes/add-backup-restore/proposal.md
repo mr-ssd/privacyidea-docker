@@ -13,7 +13,7 @@ An operator who cannot recover a deployment has to reconstruct it by hand from a
 - Add `--encrypt` to the backup and transparent `.age` decryption to the restore, for unattended cron runs, with `age` as an operator-provided host tool. An encrypted run stages its inputs in memory-backed storage, so plaintext never reaches disk, and both scripts create their output owner-only from the first byte and acquire `backups/.lock` atomically.
 - Add `make backup` / `make restore FILE=<archive>` targets and document the whole operation.
 - Exclude `backups/` in `.gitignore` and `.dockerignore`, because an archive holding a database and its keys must never enter version control or the image build context.
-- Add `docker-compose-backup-test.yml`, a round-trip override that declares the named application data volume and the MariaDB service, because neither shipped stack declares `/data/privacyidea` (it is only the image's anonymous `VOLUME`) and the check needs a volume the tooling can name.
+- Add `docker-compose-backup-test.yml`, a round-trip override that declares the named application data volume and the MariaDB service, because neither shipped stack declares `/data/privacyidea` (it is only the image's anonymous `VOLUME`) and the check needs a volume the tooling can name. That new file is a compose-named YAML, so the hardening inventory must classify it as a CI fixture — see `## Amendment: compose hardening inventory`.
 - Add `tests/test-backup-restore.sh` and run it from the existing `Test amd64` / `Test arm64` matrix job, declared as a `checks:` entry.
 
 ## Decisions the proposal takes
@@ -41,6 +41,16 @@ The maintainer chose **narrow the scope** over re-sizing to Large or accepting t
 - **Kept and fixed (round-3 H3):** the three-state key probe. A key file is absent only when its absence is verified; a metadata lookup that fails inside the helper is **indeterminate and refused**, never "absent". This is SQLite-path work and it ships here.
 - **Consequence stated rather than hidden:** after this change an external-database deployment can be backed up and can have its archived secrets seeded with `--secrets-only`, but its database and keys cannot be restored until the follow-up change lands. The runbook and `README.md` say exactly that; no sentence promises an external restore.
 
+## Amendment: compose hardening inventory (after the SMIT-93 merge)
+
+`main` now carries SMIT-93's `compose-deployment` requirement that the hardening inventory "SHALL classify only `docker-compose-test.yml` as the CI fixture". This change adds a second compose-named YAML, `docker-compose-backup-test.yml`, so `tests/test-compose-hardening.sh` refuses it as unclassified and the merged tree fails that declared check closed. The Developer stopped rather than patch around it, correctly: the conflict is between two requirements, not inside the code.
+
+- **The amendment is one MODIFIED requirement** in `specs/compose-deployment/spec.md`, header copied exactly from `openspec/specs/compose-deployment/spec.md` (line 222 as merged), with the full updated text, both scenarios it keeps, and one new scenario: the backup and restore fixture is classified rather than refused.
+- **The one code change it implies** is extending the classified-fixture list in `tests/test-compose-hardening.sh` to `docker-compose-test.yml` and `docker-compose-backup-test.yml`. A fixture is inventoried and accepted; it is never rendered as an operator stack, so no capability, logging or readiness policy attaches to it.
+- **Renaming, relocating or reclassifying the fixture is refused.** The check exists to force a naming decision for every compose-named file; moving the file to a name that skirts the inventory, or calling a test-only stack an operator file, would hollow out the rule the maintainer just approved.
+- **The check count is eight after the merge** — `openspec-validate`, `openspec-validate-archived`, `release-input-tests`, `compose-secrets`, `compose-hardening`, `healthcheck-probe`, `enckey-canary`, and this change's `backup-restore`. `openspec/config.yaml`'s `context:` read, `README.md`, `AGENTS.md` and `CLAUDE.md` must all state eight and list the same names.
+- **Scope, size and the rest of the artifacts are unchanged:** the `backup-restore` delta, the tasks and the narrowed scope stand, and this is a one-requirement amendment, not a re-proposal.
+
 ## Capabilities
 
 ### New Capabilities
@@ -49,7 +59,9 @@ The maintainer chose **narrow the scope** over re-sizing to Large or accepting t
 
 ### Modified Capabilities
 
-None. `compose-deployment` keeps owning secret delivery; `container-startup` keeps owning the canary, which this change reuses without changing.
+- `compose-deployment`: the compose hardening inventory gains `docker-compose-backup-test.yml` as a classified CI fixture. The capability keeps owning secret delivery, and the rest of its hardening requirements are unchanged; `container-startup` keeps owning the canary, which this change reuses without changing.
+
+The delta for it lives in `specs/compose-deployment/spec.md` and reproduces the full requirement (hard rule 2) with its two kept scenarios plus one for the new fixture.
 
 ## Impact
 
@@ -85,8 +97,10 @@ Every path that reads the rule this change introduces, covered by a requirement 
 - `Makefile` — the two operator entry points: "make targets expose backup and restore", all scenarios.
 - `.gitignore`, `.dockerignore` — "Backup artifacts stay out of version control and the image build", scenario "Archive directory is ignored by git and by the build context".
 - `tests/test-backup-restore.sh` (new) — runtime evidence for the round trip, the restored deployment's readiness, the vendor refusal and the external-database **backup-only** scenario: "SQLite deployment is backed up", "External-database deployment is backed up", "Restore installs the archived state..." (including "Installed state is owned by the application user" and "Archive was built for another database vendor"), "Restore verifies the archive before writing anything" (including containment and the private snapshot), "A restored deployment serves with the archived data and keys" (the observed `status=200` with `"status": "ready"`), "Encryption requested without age fails closed". It runs as the unprivileged host user, needs no `sudo`, keeps `git diff --check` clean, and uses the round-trip override below rather than either shipped stack.
-- `openspec/config.yaml` — the `checks:` entry `backup-restore` and the refreshed `context:` read: "The backup and restore round trip is checked in pull-request CI".
+- `openspec/config.yaml` — the `checks:` entry `backup-restore` (the eighth after the SMIT-93 merge, which added `compose-hardening` and `healthcheck-probe`) and the refreshed `context:` read, which must match all eight names: "The backup and restore round trip is checked in pull-request CI" and the amended compose-deployment inventory requirement.
 - `.github/workflows/ci.yml` — the step in the existing matrix job: same requirement.
+- `openspec/specs/compose-deployment/spec.md` — the capability whose inventory requirement this change modifies (the delta is `specs/compose-deployment/spec.md`): the amended requirement at its exact header, with its two kept scenarios and the new "The backup and restore fixture is classified rather than refused".
+- `tests/test-compose-hardening.sh` — the classified-fixture list gains `docker-compose-backup-test.yml`, so the inventory accepts the round-trip fixture instead of refusing it: the amended inventory requirement, scenario "The backup and restore fixture is classified rather than refused". The fixture is never rendered, so no escalation, capability, logging or readiness policy applies to it.
 - `docker-compose-backup-test.yml` (new) — the round-trip stack: a named application data volume mounted at `/data/privacyidea`, the application service, and the MariaDB service the backup-only scenario starts, so the check can address the data volume on a stack whose app volume would otherwise be anonymous and can dump an external database: "SQLite deployment is backed up", "External-database deployment is backed up", "Restore into a fresh data volume", "Restored deployment answers readiness", "The backup and restore round trip is checked in pull-request CI", "External-database backup is checked in CI".
 - `README.md` — operator runbook: prerequisites, the two commands, the archive contents, the vendor matrix, the refusal paths, the recovery relationship with the canary runbook, and the encryption prerequisite.
 - `AGENTS.md`, `CLAUDE.md` — repository map, command list and test list gain the scripts and the check: the same requirements, checked so the contributor descriptions do not drift.
