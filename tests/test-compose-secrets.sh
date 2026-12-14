@@ -599,8 +599,8 @@ check_simultaneous_acquisition() {
   local barrier="$work/barrier"
   local log="$work/evidence.log"
   local real_mkdir real_mv
-  local i winners=0 refusals=0
-  local -a pids=()
+  local i rc winners=0 refusals=0
+  local -a pids=() rcs=()
 
   rm -rf "$shims" "$barrier" "$work/secrets" "$work/contender-"*.log
   mkdir -p "$shims" "$barrier/mkdir" "$barrier/mv" "$work/secrets"
@@ -611,17 +611,25 @@ check_simultaneous_acquisition() {
 
   cat >"$shims/mkdir" <<'SHIM'
 #!/usr/bin/env bash
-# Hold the lock creation until both contenders are at it, so both creations
-# race on the same destination instead of one arriving after the other.
+# Record the attempt, run the creation, and hold the winning run inside the
+# acquisition until the other contender's creation has finished. The winner
+# therefore cannot release the lock before the loser has tried it, so the two
+# creations provably overlap and exactly one can succeed; no timing is relied on.
 last="${!#}"
 if [ "${last##*/}" = ".lock" ] && [ -n "${CONTEND_BARRIER:-}" ]; then
   : >"$CONTEND_BARRIER/mkdir/$$"
-  i=0
-  while [ "$(find "$CONTEND_BARRIER/mkdir" -mindepth 1 -maxdepth 1 | wc -l)" -lt 2 ] && [ "$i" -lt 200 ]; do
-    sleep 0.05
-    i=$((i + 1))
-  done
-  printf 'mkdir_simultaneous\n' >>"$CONTEND_LOG"
+  "$CONTEND_REAL_MKDIR" "$@"
+  status=$?
+  printf 'mkdir_simultaneous status=%s\n' "$status" >>"$CONTEND_LOG"
+  : >"$CONTEND_BARRIER/mkdir/done.$$"
+  if [ "$status" -eq 0 ]; then
+    i=0
+    while [ "$(find "$CONTEND_BARRIER/mkdir" -mindepth 1 -maxdepth 1 -name 'done.*' | wc -l)" -lt 2 ] && [ "$i" -lt 400 ]; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+  fi
+  exit "$status"
 fi
 exec "$CONTEND_REAL_MKDIR" "$@"
 SHIM
@@ -660,18 +668,21 @@ SHIM
   done
 
   for i in 1 2; do
+    rc=0
     if wait "${pids[$((i - 1))]}"; then
       winners=$((winners + 1))
     else
+      rc=$?
       refusals=$((refusals + 1))
       if ! grep -q 'rm -rf secrets/.lock' "$work/contender-$i.log"; then
         fail "make secrets: a simultaneous contender was refused without naming the manual removal"
       fi
     fi
+    rcs+=("$rc")
   done
 
   if [ "$winners" != "1" ]; then
-    fail "make secrets: simultaneous acquisition produced $winners winner(s) instead of exactly one"
+    fail "make secrets: simultaneous acquisition produced $winners winner(s) instead of exactly one (contender exits: ${rcs[*]})"
   elif [ "$refusals" -lt 1 ]; then
     fail "make secrets: simultaneous acquisition produced no refusal"
   elif grep -q 'nested=[1-9]' "$log"; then
