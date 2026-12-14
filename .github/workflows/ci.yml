@@ -275,6 +275,16 @@ jobs:
           IMAGE: privacyidea:test
         run: bash tests/test-pi-cron.sh
 
+      # The SQLite round trip starts, stops and restarts the image, so it
+      # carries its own budget of roughly 2-4 min (the starts alone are ~35-42 s)
+      # and must not be folded into the 120 s compose integration timeout. It
+      # starts the application alone (`--no-deps`); the MariaDB step is the
+      # backup-only external-database scenario.
+      - name: Backup and restore round trip (SQLite)
+        env:
+          IMAGE: privacyidea:test
+        run: bash tests/test-backup-restore.sh
+
       - name: Assert installed privacyIDEA version
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}

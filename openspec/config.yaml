@@ -29,6 +29,8 @@ context: |
     make run      # build and create secrets, then docker compose up --no-build pi
     make push     # docker push $(IMAGE):$(IMAGE_TAG)
     make secrets  # create missing or empty files under the ignored secrets/
+    make backup   # write a verified backup archive under backups/ (ARGS="--encrypt" to encrypt)
+    make restore  # restore from an archive: make restore FILE=backups/<archive>
     make cleanup  # stop the compose pi, pi-cron and pi-db containers, keeping volumes and secrets
     make cleanup-secrets  # delete the seven secrets/ files
 
@@ -39,6 +41,10 @@ context: |
     - actionlint on the workflows
     - bash tests/test-release-input.sh (release input accept/reject cases)
     - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.19 or newer)
+    - bash tests/test-compose-hardening.sh --no-image (compose hardening contract,
+      render-only) and bash tests/test-compose-hardening.sh against the built image
+    - bash tests/test-healthcheck-probe.sh (the shipped readiness probe against
+      local listeners)
     - docker build on amd64 and arm64
     - container-structure-test test --image privacyidea:test --config structure-tests.yaml
     - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
@@ -46,8 +52,12 @@ context: |
       containers from the already-built privacyidea:test image)
     - bash tests/test-pi-cron.sh (scheduler runtime contract: startup,
       single-instance refusal and takeover, timeout, both stop outcomes,
-      readiness refusals, audit rotation and the scheduler's render/secret
-      refusals; starts containers from the already-built privacyidea:test image)
+      readiness refusals, audit rotation, parity and the scheduler's
+      render/secret refusals; starts containers from the already-built
+      privacyidea:test image)
+    - bash tests/test-backup-restore.sh (SQLite backup and restore round trip
+      on the already-built image, plus an unconditional amd64 backup-only
+      MariaDB run)
     - an installed privacyIDEA version assertion
 
   Image metadata, users, files, permissions and selected runtime configuration
@@ -60,9 +70,11 @@ context: |
   the entrypoint's `PI_CRON_MODE` role selection before mount selection and the
   hooks (with the web role still keeping both gunicorn exec lines and the
   default empty value), the virtualenv binaries, a writable data directory,
-  stdout logging and the audit module override. The canary and scheduler
-  checks read IMAGE (default privacyidea:test) and do not build the image, so
-  `make build IMAGE=privacyidea IMAGE_TAG=test` must run first.
+  stdout logging and the audit module override. The canary, scheduler and
+  backup/restore checks read IMAGE (default privacyidea:test) and do not build
+  the image, so `make build IMAGE=privacyidea IMAGE_TAG=test` must run first;
+  the backup/restore scripts also need `jq` on the host (it parses
+  `docker compose config --format json`).
 
   Deployment: the container persists state in /data/privacyidea (SQLite by
   default, configurable through PI_DB_* or SQLALCHEMY_DATABASE_URI), requires
@@ -114,3 +126,5 @@ checks:
     run: bash tests/test-pi-cron.sh
   - name: enckey-canary
     run: bash tests/test-enckey-canary.sh
+  - name: backup-restore
+    run: bash tests/test-backup-restore.sh
