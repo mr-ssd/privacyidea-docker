@@ -27,10 +27,11 @@ endef
 # directory is created by one indivisible `mkdir`, so a run either owns the lock
 # or fails because a contender owns it: nothing is ever renamed into a live lock
 # and a losing contender writes nothing inside one. The owner records its PID
-# immediately after the creation. A run refuses whenever the lock exists, live
-# or dead, and only its owner or the operator removes it. There is no automatic
-# staleness test and no separate recovery directory, so no code path exists
-# beside acquisition for a lock to race.
+# immediately after the creation, but a contender never reads it: the refusal
+# names the lock path only. A run refuses whenever the lock exists, live or dead,
+# and only its owner or the operator removes it. There is no automatic staleness
+# test and no separate recovery directory, so no code path exists beside
+# acquisition for a lock to race.
 define SECRET_LOCK_HELPERS
 $(SECRET_MODE_HELPER)
 
@@ -52,9 +53,29 @@ require_secret_directory() {
   done
 }
 
+# The reserved staging location belongs to make only when it carries the marker
+# generation writes when it creates it. Called with the lock held, before any
+# secret file is written or deleted: an unmarked directory is left untouched.
+require_make_staging_location() {
+  local marker
+  if [ -L "$$staging_dir" ] || [ ! -d "$$staging_dir" ]; then
+    echo "[ERROR] $$staging_dir exists and is not a directory. Refusing to change any file." >&2
+    exit 1
+  fi
+  marker=$$(cat "$$staging_dir/owner" 2>/dev/null || true)
+  if [ "$$marker" != "make-owned" ]; then
+    echo "[ERROR] $$staging_dir is not owned by make secrets. Refusing to change any file." >&2
+    exit 1
+  fi
+}
+
 acquire_secret_lock() {
   if ! mkdir -m 700 "$$lockdir" 2>/dev/null; then
-    return 1
+    if [ -e "$$lockdir" ] || [ -L "$$lockdir" ]; then
+      return 1
+    fi
+    echo "[ERROR] could not create $$lockdir. Refusing to change any file." >&2
+    exit 1
   fi
   if ! printf '%s\n' "$$$$" > "$$lockdir/pid"; then
     rm -rf "$$lockdir"
@@ -65,17 +86,11 @@ acquire_secret_lock() {
 }
 
 take_secret_lock() {
-  local owner
   if acquire_secret_lock; then
     trap release_secret_lock EXIT
     return 0
   fi
-  owner=$$(cat "$$lockdir/pid" 2>/dev/null || true)
-  if [ -n "$$owner" ]; then
-    echo "[ERROR] another run holds $$lockdir (pid $$owner). Refusing to change any file. If no run is active, remove it by hand: rm -rf $$lockdir" >&2
-  else
-    echo "[ERROR] $$lockdir is present without a readable owner PID. Refusing to change any file. If no run is active, remove it by hand: rm -rf $$lockdir" >&2
-  fi
+  echo "[ERROR] another run holds $$lockdir. Refusing to change any file. If no run is active, remove it by hand: rm -rf $$lockdir" >&2
   exit 1
 }
 endef
@@ -114,8 +129,16 @@ secrets: ## Create missing or empty secret files under secrets/ (never overwrite
 	fi
 
 	take_secret_lock
-	if [ ! -d "$$staging_dir" ]; then
+	if [ -e "$$staging_dir" ] || [ -L "$$staging_dir" ]; then
+	  require_make_staging_location
+	else
 	  mkdir -m 700 "$$staging_dir"
+	  if ! printf '%s\n' make-owned > "$$staging_dir/owner"; then
+	    rm -rf "$$staging_dir"
+	    echo "[ERROR] could not record staging ownership in $$staging_dir. Refusing to change any file." >&2
+	    exit 1
+	  fi
+	  chmod 600 "$$staging_dir/owner"
 	fi
 	created=0
 
@@ -164,11 +187,14 @@ cleanup-secrets: ## Delete the generated secret files, including operator-provid
 	fi
 
 	take_secret_lock
+	if [ -e "$$staging_dir" ] || [ -L "$$staging_dir" ]; then
+	  require_make_staging_location
+	fi
 	for id in $(SECRET_IDS); do
 	  rm -f "$$dir/$$id"
 	done
 	rm -rf "$$staging_dir"
-	echo "cleanup-secrets: removed the seven $$dir files and the $$staging_dir staging directory"
+	echo "cleanup-secrets: removed the seven $$dir files and make-owned staging"
 
 cleanup: ## Stop the dev stack, keeping containers, volumes and secret files
 	@docker compose -f docker-compose.yml stop pi pi-db
