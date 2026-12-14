@@ -13,6 +13,7 @@ From `Makefile` (default target is `help`, Makefile:205):
 ```bash
 make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:114)
 make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:183)
+make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:117)
 make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:120)
 make cleanup-secrets # delete the seven secrets/ files and the make-owned secrets/.make staging under the same lock (Makefile:197)
 make backup          # scripts/backup.sh: one verified archive under backups/ (ARGS="--encrypt" to encrypt)
@@ -44,7 +45,7 @@ bash tools/openspec/run.sh validate --archived            # checks: openspec-val
 bash tests/test-release-input.sh                          # checks: release-input-tests
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
-bash tests/test-backup-restore.sh                         # checks: backup-restore (needs make build IMAGE=privacyidea IMAGE_TAG=test and jq; BACKUP_RESTORE_VENDOR=mariadb for the external-database path)
+bash tests/test-backup-restore.sh                         # checks: backup-restore (needs make build IMAGE=privacyidea IMAGE_TAG=test and jq; BACKUP_RESTORE_VENDOR=mariadb runs the backup-only external-database scenario)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
@@ -61,7 +62,7 @@ Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, 
 Dockerfile                 multi-stage build; venv at /opt/privacyidea, nobody, tini, VOLUME /data/privacyidea (Dockerfile:1–50)
 docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); secrets come from seven files under secrets/ through *_FILE variables; publishes 8080, 8081 and loopback-only 3306/3307
 docker-compose-test.yml    test stack: pi-app (build with PI_VERSION=main) + sut running ./run-tests.sh (docker-compose-test.yml:1–19); keeps inline values as the CI fixture
-docker-compose-backup-test.yml  round-trip fixture: named /data/privacyidea volume plus a profiled MariaDB service, so the backup/restore check can address the data volume and the external-database path; not a supported deployment
+docker-compose-backup-test.yml  round-trip fixture: named /data/privacyidea volume plus a MariaDB service, so the backup/restore check can address the data volume and run a backup-only external-database scenario; not a supported deployment
 Makefile                   build/push/run/secrets/backup/restore/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs, staged in secrets/.make/ under the shared lock
 scripts/                   backup.sh: verified archive of the database, keys, marker and required secrets; restore.sh: verify-then-install restore with force gates; both read the stack from PI_COMPOSE_FILE
 backups/                   git-ignored archives written by make backup (0700 directory, 0600 files); never committed or built into the image
@@ -125,7 +126,7 @@ gunicorn tuning uses the `GUNICORN_*` variables that `rootfs/opt/privacyidea/gun
 - `/etc/privacyidea` — runtime config `pi.cfg` and TLS material; chowned to nobody (Dockerfile:42–43) but not a declared volume.
 - The image chowns `/data/privacyidea` and `/etc/privacyidea` to `nobody` at build time; bind mounts and reused named volumes do not inherit this ownership. If another UID owns a mount, `nobody` cannot write: SQLite startup fails with `PI_DATA_DIR ... is not writable`, and external-DB key/config writes fail. Use a fresh named volume (which copies ownership on first use) or pre-chown a bind mount to the `nobody` UID.
 - External DB — MariaDB/PostgreSQL via `PI_DB_VENDOR` + the `PI_DB_*` variables; reference stacks use official images (`mariadb:10.11`, `postgres:14`) with their standard env vars (docker-compose.yml:4–30).
-- Recovery lives in `scripts/backup.sh` and `scripts/restore.sh` (`make backup` / `make restore FILE=<archive>`, or `ARGS="--secrets-only"` to seed the archived secrets before a fresh external database initializes); the runbook is `README.md` → "Backup and restore" and "Recovering a rebuilt host". Both scripts need `jq` on the host. The archive holds the database and its keys together, the bootstrap marker and the application secret files. `/data/privacyidea` is the image's anonymous volume on the shipped stacks, so `docker compose stop` (not `down`) is how a deployment is stopped without detaching the volume the archive names, and a stack with no container gets one with `docker compose create <app>`, which creates the empty volume without running bootstrap.
+- Recovery lives in `scripts/backup.sh` and `scripts/restore.sh` (`make backup` for any supported vendor and `make restore FILE=<archive>` for SQLite; `ARGS="--secrets-only"` seeds the archived secrets for any archive vendor before a fresh external database initializes, but external-database restore is a separate change); the runbook is `README.md` → "Backup and restore" and "Recovering a rebuilt host". Both scripts need `jq` on the host. The archive holds the database and its keys together, the bootstrap marker and the application secret files. `/data/privacyidea` is the image's anonymous volume on the shipped stacks, so `docker compose stop` (not `down`) is how a deployment is stopped without detaching the volume the archive names, and a stack with no container gets one with `docker compose create <app>`, which creates the empty volume without running bootstrap.
 
 ## Conventions in force
 

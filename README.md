@@ -269,14 +269,16 @@ The key folders above have subfolders that are designated for specific actions. 
 
 ## Backup and restore
 
-`make backup` and `make restore` capture a deployment's database, its keys and the secret files a restore needs into one archive, and install that archive again. The keys live under `/data/privacyidea/keys/` (`encfile`, `private.pem`, `public.pem`) on the same volume as the SQLite database, or beside an external database; a database and its keys are useless apart, so the archive always holds both.
+`make backup` captures a deployment's database, its keys and the secret files a restore needs into one verified archive, and `make restore` installs a SQLite archive again. The keys live under `/data/privacyidea/keys/` (`encfile`, `private.pem`, `public.pem`) on the same volume as the SQLite database, or beside an external database; a database and its keys are useless apart, so the archive always holds both.
+
+**Restore is SQLite only.** An archive built for `mariadb`, `mysql` or `postgresql` is verified and then refused by name, and `--force` does not clear that: writing a live external database needs an import path whose command boundary is a design decision of its own, and external-database restore is a separate change. An external-database deployment can still be **backed up** (the logical dump), and its archived secrets can be seeded with `--secrets-only`; its database and keys cannot be restored until that change lands.
 
 The tooling runs on the host and needs `docker` with the compose plugin, `jq`, `tar` and `sha256sum`. `age` is needed only for `--encrypt` and for restoring a `.age` archive; it is not installed in the image.
 
 ### Prerequisites
 
 - The application service is **stopped**. On the shipped stack that is `docker compose stop pi`; `PI_COMPOSE_FILE` selects another compose file, for example `PI_COMPOSE_FILE=example/docker-compose-posgresql.yml`.
-- An external database service is running; the scripts refuse and name the `docker compose up -d` command when it is not.
+- An external database service is running **for a backup**; the script refuses and names the `docker compose up -d` command when it is not.
 - The data volume is fresh or operator-owned. A volume owned by another UID fails startup, so restore refuses to write one that the application user cannot write.
 - `secrets/` is populated by `make secrets` (or the equivalent) before the first backup, because the archive reads the host secret files.
 - `backups/` is owned by the invoking user and readable by none else; a directory group or others can read is refused.
@@ -290,23 +292,23 @@ make backup                                  # write backups/privacyidea-backup-
 make backup ARGS="--encrypt"                 # the same, encrypted with age (needs AGE_RECIPIENT)
 make restore FILE=backups/privacyidea-backup-20260101T000000Z.tar.gz
 make restore FILE=backups/<archive>.age ARGS="--identity /path/to/age.key"
-make restore FILE=backups/<archive> ARGS="--force"   # replace a differing key/secret, drop a populated external database
+make restore FILE=backups/<archive> ARGS="--force"   # replace a differing key or secret file
 make restore FILE=backups/<archive> ARGS="--secrets-only"   # install only the verified archived secrets
 ```
 
-`--secrets-only` verifies the whole archive and installs only `pi_secret_key`, `pi_pepper` and, for an external database, `pi_db_password`, without needing an application container. It exists so a rebuilt host can seed the archived database credential before a fresh database initializes.
+`--secrets-only` verifies the whole archive and installs only `pi_secret_key`, `pi_pepper` and, when the archive carries one, `pi_db_password`, without needing an application container or a database. It works for any archive vendor, so a rebuilt external-database host can seed the archived credential before a fresh database initializes — even though this change does not restore that database.
 
 `AGE_RECIPIENT` is an `age` recipient (`age1...`) and `AGE_IDENTITY` (or `--identity`) the matching identity file; both are operator values and never repository credentials. `make backup` prints the archive it wrote.
 
 The archive holds `privacyidea.db` for SQLite or `database.sql` (a logical dump) for an external database, `keys/encfile`, `keys/private.pem`, `keys/public.pem`, `data/.privacyidea_initialized` (the bootstrap marker) and `MANIFEST`. It also holds `secrets/pi_secret_key` and `secrets/pi_pepper` and, for an external database, `secrets/pi_db_password`: a database restored without the application secret and pepper cannot be decrypted or logged into, so they travel with it. `secrets/pi_admin_password` is deliberately **not** archived, because the restored database already holds the admin and its pepper-bound password. Restore writes the archived secret files back to the host paths the rendered stack maps, recreates a lost `secrets/` as `0700`, and keeps each file at the `0644` mode `make secrets` produces.
 
-The `MANIFEST` records the format version, the database vendor, the creation time, the privacyIDEA version and one SHA-256 per member. Those checksums prove **integrity, not authenticity**: they catch corruption and a tampered member, but they do not prove who produced the archive. Take an archive only from custody you trust, or authenticate it independently, before restoring it: `age` provides confidentiality, not authorship, and a substituted archive with a valid manifest would otherwise pass every guard. The archive's SQL dump is streamed to the stack's database client, which runs with the database account's own privileges; no archive member is ever executed as a command or passed as a client argument.
+The `MANIFEST` records the format version, the database vendor, the creation time, the privacyIDEA version and one SHA-256 per member. Those checksums prove **integrity, not authenticity**: they catch corruption and a tampered member, but they do not prove who produced the archive. Take an archive only from custody you trust, or authenticate it independently, before restoring it: `age` provides confidentiality, not authorship, and a substituted archive with a valid manifest would otherwise pass every guard. No archive member is ever executed as a command or passed as a client argument: this change loads no dump at all. The logical dump in an external-database archive is evidence for the separate change that will restore it.
 
 Restore does **not** upgrade the schema. The image defaults `PI_AUTO_UPDATE` to `false`, so an older archive is installed unchanged; enable `PI_AUTO_UPDATE` for the first start when the image is newer than the archive, and the upgrade runs there.
 
 ### Supported databases
 
-`sqlite`, `mariadb`, `mysql` and `postgresql`. The vendor, the database service and the password file are read from the rendered stack, so `PI_COMPOSE_FILE` makes the PostgreSQL example usable without editing it. Dumps and loads run through the database server's own client inside the database container, so no client is added to the image and the password never reaches a command line.
+**Backup:** `sqlite`, `mariadb`, `mysql` and `postgresql`. **Restore:** `sqlite` only. The vendor, the database service and the password file are read from the rendered stack, so `PI_COMPOSE_FILE` makes the PostgreSQL example usable for backups without editing it. The dump runs through the database server's own client inside the database container, so no client is added to the image and the password never reaches a command line. Nothing here loads a dump.
 
 ### Refusals
 
@@ -322,34 +324,36 @@ Every one of these writes nothing and exits non-zero, naming what to do:
 | `absolute path` / `parent-directory segment` / `symbolic-link` / `hard-link` | The archive is crafted or damaged; it is refused before anything is extracted. |
 | `differing key file` | The target deployment uses a different encryption key. `--force` replaces it only when you intend to; a differing key means the archived tokens and the installed one disagree. |
 | `differing secret file` | An existing secret file differs from the archived one; `--force` replaces it. |
-| `already holds ... table(s)` | The external database is populated; a plain run would drop it. `--force` replaces it. |
 | `requires age` / `requires AGE_RECIPIENT` / `requires an age identity` | Encryption was requested without its tool, recipient or identity. |
 | `another run holds backups/.lock` | A backup or restore is running, or an interrupted one left the lock. If no run is active, remove it by hand: `rm -rf backups/.lock` (there is no staleness test). |
 | `is accessible by group or others` / `is not owned by the invoking user` | `backups/` is not private; run `chmod 700 backups` and own it as the invoking user. |
 | `cannot be read as the application user` | The installed key files exist but the application user cannot read them, so a differing key cannot be compared; fix the volume ownership before restoring. |
 | `must run as the unprivileged operator` | Do not run restore with host root; the only privileged step is a `--user 0` helper container. |
-| `does not decrypt the archived database` | The archive's key does not match its database. Nothing is replaced: the SQLite pair is proven in a throwaway volume before the write, and an external database is rolled back after the check fails. |
+| `this change restores SQLite archives only` | The archive was built for an external database. Use `ARGS="--secrets-only"` for its secret members; external-database restore is a separate change, and `--force` does not bypass this. |
+| `does not decrypt the archived database` | The archive's key does not match its database. Nothing is written: the pair is proven in a throwaway volume before the restore commits. |
+| `could not determine whether the data volume holds key files` / `the key metadata lookup failed inside the helper` | The probe could not establish whether keys exist (a denied or failing lookup, e.g. a root-squashed mount). That is never treated as an empty volume; fix the mount or restore into a fresh volume. |
 
 ### Recovering a rebuilt host
 
-When both the data volume and the host's secret files are gone, restore the deployment in this order. It needs no `--force`, because nothing conflicting exists yet:
+When both the data volume and the host's secret files are gone, recover a **SQLite** deployment in this order. It needs no `--force`, because nothing conflicting exists yet:
 
 ```bash
 make restore FILE=backups/<archive> ARGS="--secrets-only"   # 1. seed the archived credential
 make secrets                                               # 2. the files the archive does not carry
 docker compose create pi                                   # 3. an empty data volume, no bootstrap
-docker compose up -d pi-db                                 # 4. a fresh database initializes with the archived password
-make restore FILE=backups/<archive>                        # 5. the plain restore
-docker compose up -d pi                                    # 6. start and check /healthz/readyz
+make restore FILE=backups/<archive>                        # 4. the plain restore
+docker compose up -d pi                                    # 5. start and check /healthz/readyz
 ```
 
-Step 1 must come before step 4 for an external database: a fresh MariaDB or PostgreSQL initializes its user with whatever password the secret file holds at first start, and restore authenticates with the archived one. Step 2 recreates `secrets/` entries the archive does not carry (the admin password, the database root password, the WordPress secrets); the regenerated `pi_admin_password` is unused, because the restored bootstrap marker makes the start skip bootstrap. Step 3 creates the container and its volume **without** running bootstrap, so the volume is genuinely empty and the differing-key gate does not fire.
+Step 2 recreates `secrets/` entries the archive does not carry (the admin password, the database root password, the WordPress secrets); the regenerated `pi_admin_password` is unused, because the restored bootstrap marker makes the start skip bootstrap. Step 3 creates the container and its volume **without** running bootstrap, so the volume is genuinely empty and the differing-key gate does not fire.
 
-`--force` is for the other case: a deployment that already holds different keys, secrets or a populated external database. It replaces them. Restore is destructive, so take a backup before running it.
+An **external-database** host can take steps 1 and 2 (its archived secrets, so a fresh database initializes with the right credential), but this change does not restore its database and keys; the runbook says so rather than promising a recovery it does not perform.
+
+`--force` is for the other case: a deployment that already holds different keys or secrets. It replaces them. Restore is destructive, so take a backup before running it.
 
 The restored tree is owned by the deployment's runtime user (`nobody:nogroup`), and the three key files are installed owner-read-only (`0400`); an ownership mismatch is the one cause of a startup refusal after an otherwise clean restore. Deleting the tooling later leaves an already-restored deployment working: the image and its startup path are unchanged.
 
-Restore validates the archived key against the archived database before writing (SQLite, in a throwaway volume) and rolls the secret files and volume back if a load or the canary check fails, so a refused or failed run never leaves a partly replaced deployment. The external database's own contents are the exception: a failed forced load can leave that database incomplete, which is why the runbook asks for a backup first.
+Restore validates the archived key against the archived database in a throwaway volume before writing anything, records which components it actually wrote, and rolls the secret files and volume back if a later step fails. Each recovery step is verified: a rollback that cannot be confirmed is reported as failed, and the saved originals are named (`backups/privacyidea-rollback-<UTC>/` and the volume snapshot) instead of claiming nothing was replaced.
 
 ### Relation to the encryption-key canary
 
