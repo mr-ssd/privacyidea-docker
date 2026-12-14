@@ -7,7 +7,7 @@ IMAGE_TAG ?= dev
 SHELL := /bin/bash
 .ONESHELL:
 
-.PHONY: help build push secrets run cleanup-secrets cleanup test
+.PHONY: help build push secrets run backup restore cleanup-secrets cleanup test
 
 SECRET_IDS := pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password
 
@@ -144,6 +144,17 @@ secrets: ## Create missing or empty secret files under secrets/ (never overwrite
 
 run: build secrets ## Build the image, generate secrets, and run the privacyIDEA stack
 	PRIVACYIDEA_IMAGE=$(IMAGE):$(IMAGE_TAG) docker compose -f docker-compose.yml up --no-build pi
+
+backup: ## Write a verified backup archive of the deployment under backups/
+	@bash scripts/backup.sh $(ARGS)
+
+restore: ## Restore a deployment from an archive: make restore FILE=backups/<archive>
+	@set -euo pipefail
+	if [ -z "$(FILE)" ]; then
+	  echo "Usage: make restore FILE=backups/<archive> [ARGS=\"--force\"]" >&2
+	  exit 1
+	fi
+	bash scripts/restore.sh "$(FILE)" $(ARGS)
 
 cleanup-secrets: ## Delete the generated secret files, including operator-provided values
 	@set -euo pipefail

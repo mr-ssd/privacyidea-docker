@@ -6,5 +6,6 @@ pipepper
 README.md
 secretkey
 secrets/
+backups/
 CODE_OF_CONDUCT.md
 example/

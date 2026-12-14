@@ -15,6 +15,8 @@ make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:85)
 make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:146)
 make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:90)
 make cleanup-secrets # delete the seven secrets/ files and leftover staging under the same lock (Makefile:148)
+make backup          # scripts/backup.sh: one verified archive under backups/ (ARGS="--encrypt" to encrypt)
+make restore         # scripts/restore.sh FILE=<archive>: install a verified archive (ARGS="--force")
 make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:168)
 make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:171)
 make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:88)
@@ -31,6 +33,8 @@ docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut
 docker compose --file docker-compose-test.yml down -v
 bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.19+)
 bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
+bash tests/test-backup-restore.sh                                              # ci.yml round-trip step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
+BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh                # ci.yml amd64 MariaDB step
 ```
 
 The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
@@ -41,6 +45,7 @@ bash tools/openspec/run.sh validate --archived            # checks: openspec-val
 bash tests/test-release-input.sh                          # checks: release-input-tests
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
+bash tests/test-backup-restore.sh                         # checks: backup-restore (needs make build IMAGE=privacyidea IMAGE_TAG=test first; BACKUP_RESTORE_VENDOR=mariadb for the external-database path)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
@@ -57,12 +62,15 @@ Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, 
 Dockerfile                 multi-stage build; venv at /opt/privacyidea, nobody, tini, VOLUME /data/privacyidea (Dockerfile:1–50)
 docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); secrets come from seven files under secrets/ through *_FILE variables; publishes 8080, 8081 and loopback-only 3306/3307
 docker-compose-test.yml    test stack: pi-app (build with PI_VERSION=main) + sut running ./run-tests.sh (docker-compose-test.yml:1–19); keeps inline values as the CI fixture
-Makefile                   build/push/run/secrets/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs
+docker-compose-backup-test.yml  round-trip fixture: named /data/privacyidea volume plus a profiled MariaDB service, so the backup/restore check can address the data volume and the external-database path; not a supported deployment
+Makefile                   build/push/run/secrets/backup/restore/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs
+scripts/                   backup.sh: verified archive of the database, keys, marker and required secrets; restore.sh: verify-then-install restore with force gates; both read the stack from PI_COMPOSE_FILE
+backups/                   git-ignored archives written by make backup (0700 directory, 0600 files); never committed or built into the image
 secrets/                   generated, git-ignored dev secret files (0700 directory, 0644 files); never committed or built into the image
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions, bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
+tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-enckey-canary.sh: the canary exit-status contract against the built image; test-backup-restore.sh: the backup/restore round trip, restored readiness and every refusal (both need make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41
@@ -118,7 +126,7 @@ gunicorn tuning uses the `GUNICORN_*` variables that `rootfs/opt/privacyidea/gun
 - `/etc/privacyidea` — runtime config `pi.cfg` and TLS material; chowned to nobody (Dockerfile:42–43) but not a declared volume.
 - The image chowns `/data/privacyidea` and `/etc/privacyidea` to `nobody` at build time; bind mounts and reused named volumes do not inherit this ownership. If another UID owns a mount, `nobody` cannot write: SQLite startup fails with `PI_DATA_DIR ... is not writable`, and external-DB key/config writes fail. Use a fresh named volume (which copies ownership on first use) or pre-chown a bind mount to the `nobody` UID.
 - External DB — MariaDB/PostgreSQL via `PI_DB_VENDOR` + the `PI_DB_*` variables; reference stacks use official images (`mariadb:10.11`, `postgres:14`) with their standard env vars (docker-compose.yml:4–30).
-- There is no backup or restore tooling anywhere in the repo; volume deletion destroys the database and keys with no recovery path in-repo.
+- Recovery lives in `scripts/backup.sh` and `scripts/restore.sh` (`make backup` / `make restore FILE=<archive>`); the runbook is `README.md` → "Backup and restore". The archive holds the database and its keys together, the bootstrap marker and the application secret files. `/data/privacyidea` is the image's anonymous volume on the shipped stacks, so `docker compose stop` (not `down`) is how a deployment is stopped without detaching the volume the archive names, and a stack with no container must be started once and stopped again.
 
 ## Conventions in force
 

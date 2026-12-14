@@ -265,6 +265,70 @@ The container entry point scans the following container folders for files and us
 
 The key folders above have subfolders that are designated for specific actions. The subfolders, the actions taken on their files, and associated use cases are listed in lifecycle phase order in the following sections.
 
+## Backup and restore
+
+`make backup` and `make restore` capture a deployment's database, its keys and the secret files a restore needs into one archive, and install that archive again. The keys live under `/data/privacyidea/keys/` (`encfile`, `private.pem`, `public.pem`) on the same volume as the SQLite database, or beside an external database; a database and its keys are useless apart, so the archive always holds both.
+
+The tooling runs on the host and needs `docker` with the compose plugin, `jq`, `tar` and `sha256sum`. `age` is needed only for `--encrypt` and for restoring a `.age` archive; it is not installed in the image.
+
+### Prerequisites
+
+- The application service is **stopped**. On the shipped stack that is `docker compose stop pi`; `PI_COMPOSE_FILE` selects another compose file, for example `PI_COMPOSE_FILE=example/docker-compose-posgresql.yml`.
+- An external database service is running; the scripts refuse and name the `docker compose up -d` command when it is not.
+- The data volume is fresh or operator-owned. A volume owned by another UID fails startup, so restore refuses to write one that the application user cannot write.
+- `secrets/` is populated by `make secrets` (or the equivalent) before the first backup, because the archive reads the host secret files.
+
+**`docker compose stop`, not `docker compose down`.** The shipped stacks do not declare `/data/privacyidea`; it is the image's anonymous volume, so its name is only discoverable through the application container. `docker compose down` removes that container and leaves the volume unattached, and the scripts then refuse with the command that recreates one: `docker compose up -d pi` followed by `docker compose stop pi` (a stack that was never started needs the same one start and stop).
+
+### Commands
+
+```bash
+make backup                                  # write backups/privacyidea-backup-<UTC timestamp>.tar.gz
+make backup ARGS="--encrypt"                 # the same, encrypted with age (needs AGE_RECIPIENT)
+make restore FILE=backups/privacyidea-backup-20260101T000000Z.tar.gz
+make restore FILE=backups/<archive>.age ARGS="--identity /path/to/age.key"
+make restore FILE=backups/<archive> ARGS="--force"   # replace a differing key/secret, drop a populated external database
+```
+
+`AGE_RECIPIENT` is an `age` recipient (`age1...`) and `AGE_IDENTITY` (or `--identity`) the matching identity file; both are operator values and never repository credentials. `make backup` prints the archive it wrote.
+
+The archive holds `privacyidea.db` for SQLite or `database.sql` (a logical dump) for an external database, `keys/encfile`, `keys/private.pem`, `keys/public.pem`, `data/.privacyidea_initialized` (the bootstrap marker) and `MANIFEST`. It also holds `secrets/pi_secret_key` and `secrets/pi_pepper` and, for an external database, `secrets/pi_db_password`: a database restored without the application secret and pepper cannot be decrypted or logged into, so they travel with it. `secrets/pi_admin_password` is deliberately **not** archived, because the restored database already holds the admin and its pepper-bound password. Restore writes the archived secret files back to the host paths the rendered stack maps, recreates a lost `secrets/` as `0700`, and keeps each file at the `0644` mode `make secrets` produces.
+
+The `MANIFEST` records the format version, the database vendor, the creation time, the privacyIDEA version and one SHA-256 per member. Those checksums prove **integrity, not authenticity**: they catch corruption and a tampered member, but they do not prove who produced the archive.
+
+### Supported databases
+
+`sqlite`, `mariadb`, `mysql` and `postgresql`. The vendor, the database service and the password file are read from the rendered stack, so `PI_COMPOSE_FILE` makes the PostgreSQL example usable without editing it. Dumps and loads run through the database server's own client inside the database container, so no client is added to the image and the password never reaches a command line.
+
+### Refusals
+
+Every one of these writes nothing and exits non-zero, naming what to do:
+
+| Refusal | What it means |
+| :-- | :-- |
+| `service ... is running; stop it first` | Stop the application service before backing up or restoring. |
+| `no application container exists` | The stack has no container, so the data volume cannot be named. Start it once and stop it again. |
+| `several services ... define PI_DB_VENDOR` / `no service ... defines PI_DB_VENDOR` | The rendered stack does not identify exactly one application service. |
+| `the external database service ... is not running` | Start the database service. |
+| `archive verification failed` / `is missing its required member` / `format version ... is not supported` | The archive is corrupt, incomplete or from a newer format. |
+| `absolute path` / `parent-directory segment` / `symbolic-link` / `hard-link` | The archive is crafted or damaged; it is refused before anything is extracted. |
+| `differing key file` | The target deployment uses a different encryption key. `--force` replaces it only when you intend to; a differing key means the archived tokens and the installed one disagree. |
+| `differing secret file` | An existing secret file differs from the archived one; `--force` replaces it. |
+| `already holds ... table(s)` | The external database is populated; a plain run would drop it. `--force` replaces it. |
+| `requires age` / `requires AGE_RECIPIENT` / `requires an age identity` | Encryption was requested without its tool, recipient or identity. |
+
+### After a restore
+
+Start the deployment with the same secret values the archive was taken with and check `/healthz/readyz` for `200` with `"status": "ready"`. On a rebuilt host, run `make secrets` before starting: the archive carries the application secret, pepper and database password, but not the compose stack's other secret files, and the stack mounts every declared secret. The regenerated `pi_admin_password` is unused, because the restored bootstrap marker makes the start skip bootstrap.
+
+The restored tree is owned by the deployment's runtime user (`nobody:nogroup`); restore installs it that way, and an ownership mismatch is the one cause of a startup refusal after an otherwise clean restore. Deleting the tooling later leaves an already-restored deployment working: the image and its startup path are unchanged.
+
+Restore is destructive: take a backup before running it. It verifies the archive before writing, but `--force` is one flag away.
+
+### Relation to the encryption-key canary
+
+The canary detects a key that does not match the database; it cannot undo the loss. Restore is the recovery that makes the canary's refusal actionable: restore the archive that holds both the database and its keys, and never delete the canary row. Restore runs the image's own `enckey-canary.py verify` against the restored state and fails if the archived key does not decrypt the archived database.
+
 ## Contributing
 
 We'd love for you to contribute to this container. You can request new features by creating an issue, or submitting a pull request with your contribution.

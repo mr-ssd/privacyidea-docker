@@ -12,6 +12,8 @@ This repository builds a Docker image for [privacyIDEA](https://github.com/priva
 make build           # Build Docker image locally (tag: mr-ssd/privacyidea:dev)
 make run             # Build, create secrets, and run the privacyIDEA compose stack
 make secrets         # Create missing or empty files under the git-ignored secrets/
+make backup          # Write a verified archive under backups/ (ARGS="--encrypt" to encrypt)
+make restore         # Restore from an archive: make restore FILE=backups/<archive>
 make cleanup-secrets # Delete the seven generated files and leftover staging files
 make test            # Run container-structure-test against the dev image
 make push            # Push dev image to registry
@@ -80,8 +82,11 @@ The compose secret contract is checked without an image or secret files: `bash t
 ### Canary Runtime Test
 `bash tests/test-enckey-canary.sh` asserts the encryption-key canary exit-status contract against a built image: a fresh start serves and records the canary, a swapped key exits 2 without serving, a missing canary warns and is re-recorded, an unreadable effective configuration and an unreachable database refuse without leaking their paths or URI, a skipped bootstrap over an empty database refuses, and a `3.14.1` configuration import skips a supplied canary row. It reads `IMAGE` (default `privacyidea:test`) and does not build the image, so run `make build IMAGE=privacyidea IMAGE_TAG=test` first. It is the declared `checks:` entry `enckey-canary` and a step in the `Test amd64`/`Test arm64` CI jobs.
 
+### Backup and Restore Round Trip
+`bash tests/test-backup-restore.sh` backs up a stopped deployment, restores it into a fresh volume after deleting the host secret directory, and requires the restored deployment to answer `/healthz/readyz` with `"status": "ready"` while skipping bootstrap and verifying the archived key. It also asserts the refusal paths: a running application, a held `backups/.lock`, `--encrypt` without its inputs, a crafted or tampered archive, a differing key or secret file, and (with `BACKUP_RESTORE_VENDOR=mariadb`) a populated external database. It reads `IMAGE` (default `privacyidea:test`) and does not build, so run `make build IMAGE=privacyidea IMAGE_TAG=test` first. It is the declared `checks:` entry `backup-restore`, uses `docker-compose-backup-test.yml` under its own project name, and never reads or writes the operator's `secrets/`. The operator runbook is `README.md` → "Backup and restore": `make backup`, `make backup ARGS="--encrypt"`, `make restore FILE=<archive>`, `PI_COMPOSE_FILE` and `AGE_RECIPIENT`. The data volume is resolved from the stopped application container, because `/data/privacyidea` is the image's anonymous volume on the shipped stacks.
+
 ### CI/CD Workflow
-`.github/workflows/ci.yml` runs on pull requests only: hadolint, shellcheck, actionlint, then builds and tests amd64 and arm64 natively with no secrets or write token. The test job runs the structure test, the compose integration test, `tests/test-enckey-canary.sh`, and the installed-version assertion.
+`.github/workflows/ci.yml` runs on pull requests only: hadolint, shellcheck, actionlint, then builds and tests amd64 and arm64 natively with no secrets or write token. The test job runs the structure test, the compose integration test, `tests/test-enckey-canary.sh`, `tests/test-backup-restore.sh` (the MariaDB variant on amd64 only), and the installed-version assertion.
 
 `.github/workflows/release.yml` runs on pushes to `main`, `v*` tags, and validated manual dispatches:
 1. Validates the ref/version and supported floor before any credential exists
