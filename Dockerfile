@@ -68,3 +68,4 @@ COPY --chown=nobody:nogroup rootfs /
 EXPOSE 8080/tcp
 VOLUME [ "$PI_DATA_DIR" ]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/privacyidea_entrypoint.sh"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD ["/usr/local/bin/privacyidea_healthcheck.sh"]

@@ -13,6 +13,13 @@ services:
       - pi_db_password
     volumes:
       - pi_db_data:/var/lib/mysql
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     healthcheck:
       test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
       interval: 10s
@@ -44,6 +51,21 @@ services:
     depends_on:
       pi-db:
         condition: service_healthy
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/privacyidea_healthcheck.sh']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
   wp-db:
     image: mariadb:10.11
     ports:
@@ -58,6 +80,13 @@ services:
       - wp_db_password
     volumes:
       - wp_db_data:/var/lib/mysql
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     healthcheck:
       test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
       interval: 10s
@@ -77,6 +106,13 @@ services:
       - WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password
     secrets:
       - wp_db_password
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 secrets:
   pi_db_root_password:
