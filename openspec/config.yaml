@@ -32,7 +32,7 @@ context: |
     - ShellCheck with severity error over the tracked scripts
     - actionlint on the workflows
     - bash tests/test-release-input.sh (release input accept/reject cases)
-    - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.19 or newer)
+    - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.24 or newer, because the proxy declares the optional env_file long form)
     - docker build on amd64 and arm64
     - container-structure-test test --image privacyidea:test --config structure-tests.yaml
     - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120

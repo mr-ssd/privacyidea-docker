@@ -84,8 +84,11 @@ jobs:
         run: bash tests/test-release-input.sh
 
   # Render-only check: it needs no image, build or secret, so it stays out of
-  # the image matrix. `config --format json` requires Compose 2.19 or newer
-  # (verified on v5.6.0), which the runner image provides.
+  # the image matrix. Rendering requires Compose 2.24 or newer, because the
+  # proxy declares the optional `env_file` long form and 2.19/2.23 reject it with
+  # `services.caddy.env_file.0 must be a string`. The ubuntu-24.04 runner image
+  # ships Compose 2.38.2 (checked 2026-12-14), and the check refuses an older
+  # version with the floor rather than an unexplained render failure.
   compose-secrets:
     name: Compose secret contract
     runs-on: ubuntu-24.04
@@ -102,9 +105,11 @@ jobs:
         run: bash tests/test-compose-secrets.sh
 
   # Render-only check: it needs no image, build or secret, so it stays out of
-  # the image matrix. `config --format json` and the `--profile '*'` wildcard
-  # used to find profile-gated services both work on Compose 2.19 (verified on
-  # the v2.19.0 release), which the runner image far exceeds.
+  # the image matrix. Rendering requires Compose 2.24 or newer, because the
+  # proxy declares the optional `env_file` long form and 2.19/2.23 reject it with
+  # `services.caddy.env_file.0 must be a string`; `config --format json` and the
+  # `--profile '*'` wildcard are older still (2.19). The ubuntu-24.04 runner
+  # image ships Compose 2.38.2 (checked 2026-12-14).
   compose-hardening:
     name: Compose hardening contract
     runs-on: ubuntu-24.04

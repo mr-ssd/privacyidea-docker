@@ -281,6 +281,105 @@ PY
 expect_result "a missing expected service is refused" 1 "expected service 'wp' is missing" --no-image
 reset_fixtures
 
+# 6. Exposure and declaration assertions, and the proxy's own port pair.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "      - '127.0.0.1:8080:8080'\n"
+assert needle in text
+path.write_text(text.replace(needle, "      - '8080:8080'\n", 1))
+PY
+expect_result "a broad privacyIDEA publish is refused" 1 \
+  "service 'pi' publishes privacyIDEA on a non-loopback host address (0.0.0.0)" --no-image
+reset_fixtures
+
+python3 - "$scratch/example/docker-compose-posgresql.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "      - '127.0.0.1:8080:8080'\n"
+assert needle in text
+path.write_text(text.replace(needle, "      - '8080:8080'\n", 1))
+PY
+expect_result "the example stack's broad publish is refused" 1 \
+  "service 'privacyidea' publishes privacyIDEA on a non-loopback host address (0.0.0.0)" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "      - '443:8443'\n"
+assert needle in text
+path.write_text(text.replace(needle, "      - '8443:8443'\n", 1))
+PY
+expect_result "a proxy port outside its client-facing pair is refused" 1 \
+  "service 'caddy' publishes host port(s) '80,8443' instead of only 80 and 443" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "    ports:\n      - '80:8080'\n      - '443:8443'\n"
+assert needle in text
+path.write_text(text.replace(needle, "", 1))
+PY
+expect_result "a proxy that publishes no host port is refused" 1 \
+  "service 'caddy' publishes host port(s) 'none' instead of only 80 and 443" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "    env_file:\n      - path: ./caddy.env\n        required: false\n"
+assert needle in text
+path.write_text(text.replace(needle, "", 1))
+PY
+expect_result "an absent caddy.env reference is refused" 1 \
+  "service 'caddy' does not declare the optional env_file for caddy.env" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "        required: false\n"
+assert needle in text
+path.write_text(text.replace(needle, "        required: true\n", 1))
+PY
+expect_result "a mandatory caddy.env reference is refused" 1 \
+  "service 'caddy' does not declare the optional env_file for caddy.env" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\n"
+assert needle in text
+path.write_text(text.replace(needle, "    image: caddy:2.11.9-alpine\n", 1))
+PY
+expect_result "an unpinned proxy image is refused" 1 \
+  "service 'caddy' does not pin its image by digest (@sha256:)" --no-image
+reset_fixtures
+
 # 6. The suite must never stage into a caller-supplied git repository.
 caller="$work_dir/caller"
 mkdir -p "$caller"
@@ -313,9 +412,18 @@ if [ "\$1" = "image" ] && [ "\$2" = "inspect" ] && [ -n "\${FAKE_INSPECT:-}" ]; 
   cat "\$FAKE_INSPECT"
   exit 0
 fi
+if [ "\$1" = "compose" ] && [ "\$2" = "version" ] && [ -n "\${FAKE_COMPOSE_VERSION:-}" ]; then
+  printf '%s\n' "\$FAKE_COMPOSE_VERSION"
+  exit 0
+fi
 exec "$real_docker" "\$@"
 EOF
 chmod 755 "$work_dir/bin/docker"
+
+# The floor gate fires before any render, so the version shim needs no legacy
+# binary and no image.
+expect_env_result "an older Compose is refused before rendering" 1 \
+  "older than the required 2.24" "PATH=$work_dir/bin:$PATH" "FAKE_COMPOSE_VERSION=2.23.0"
 
 healthcheck_probe='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
 make_inspect() {

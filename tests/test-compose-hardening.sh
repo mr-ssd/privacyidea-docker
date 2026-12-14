@@ -8,8 +8,13 @@
 # environment and must give every service the escalation refusal and the bounded
 # json-file log rotation, every service outside the named measured exceptions the
 # capability drop with no capability addition, and the privacyIDEA service the
-# same readiness probe as the image. The image's HEALTHCHECK metadata is then
-# compared with the rendered compose probe after normalising inspect durations.
+# same readiness probe as the image. It also keeps every published port of the
+# privacyIDEA service on loopback, limits the proxy to its client-facing host
+# ports 80 and 443, and asserts from the compose source that the proxy declares
+# the optional caddy.env file and a digest-pinned image, because a render
+# resolves a service env_file into environment values. The image's HEALTHCHECK
+# metadata is then compared with the rendered compose probe after normalising
+# inspect durations.
 #
 # A candidate it cannot classify, an inventory error, a render error, a missing
 # expected service and every policy violation exit non-zero. Output names the
@@ -17,9 +22,13 @@
 # or raw renderer output.
 #
 # --no-image runs the render-only half, which is what the image-free CI job and
-# a checkout without a built image use. Rendering needs Docker Compose 2.19 or
-# newer: `config --format json` and the `--profile '*'` wildcard both work on the
-# v2.19.0 release (verified 2026-12-14, and on v5.6.0).
+# a checkout without a built image use. Rendering needs Docker Compose 2.24 or
+# newer: the proxy declares the optional `env_file` long form
+# (`required: false`), which 2.19 and 2.23 reject at load with
+# `services.caddy.env_file.0 must be a string` (measured at exit 15), so an
+# older host is refused up front with that reason instead of an unexplained
+# render failure. The floor gate also covers `config --format json` and the
+# `--profile '*'` wildcard, which are older still (2.19).
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,6 +50,8 @@ expected_services="docker-compose.yml:pi,pi-db,wp,wp-db example/docker-compose-p
 probe_command="CMD /usr/local/bin/privacyidea_healthcheck.sh"
 probe_command_array='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
 probe_services="docker-compose.yml:pi example/docker-compose-posgresql.yml:privacyidea"
+privacyidea_services="docker-compose.yml:pi example/docker-compose-posgresql.yml:privacyidea"
+proxy_file="docker-compose.yml"
 
 image="${IMAGE:-privacyidea:test}"
 check_image_half=1
@@ -105,6 +116,46 @@ is_probe_service() {
   done
   return 1
 }
+
+is_privacyidea_service() {
+  local entry
+
+  for entry in $privacyidea_services; do
+    if [ "${entry%%:*}" = "$1" ] && [ "${entry#*:}" = "$2" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The stack refuses to render below Compose 2.24, where the proxy's optional
+# `env_file` long form became valid. Refuse before any render, so an older host
+# gets the reason instead of a bare render status.
+compose_version_at_least() {
+  local version="$1"
+  local want_major="$2"
+  local want_minor="$3"
+  local major minor
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  if [[ ! "$major" =~ ^[0-9]+$ || ! "$minor" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  if [ "$major" -gt "$want_major" ]; then
+    return 0
+  fi
+  if [ "$major" -eq "$want_major" ] && [ "$minor" -ge "$want_minor" ]; then
+    return 0
+  fi
+  return 1
+}
+
+compose_version="$(docker compose version --short 2>/dev/null || true)"
+if ! compose_version_at_least "$compose_version" 2 24; then
+  printf '[FAIL] docker compose: version %s is older than the required 2.24, which the proxy'"'"'s optional env_file form needs\n' "${compose_version:-unknown}" >&2
+  exit 1
+fi
 
 render() {
   local file="$1"
@@ -291,6 +342,90 @@ check_readiness() {
   done
 }
 
+# Exposure: every published port of the privacyIDEA service must bind loopback.
+# Keyed by service, not by container port: `caddy` publishes 80:8080 in the same
+# render, so a container-port-keyed rule would flag the proxy or let a broad
+# privacyIDEA publish through.
+check_exposure() {
+  local file="$1"
+  local rendered="$2"
+  local service offenders
+
+  for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
+    is_privacyidea_service "$file" "$service" || continue
+    offenders="$(jq -r --arg svc "$service" '
+      (.services[$svc].ports // [])
+      | map(select((.host_ip // "0.0.0.0") != "127.0.0.1"))
+      | map(.host_ip // "0.0.0.0")
+      | join(",")' "$rendered")"
+    if [ -n "$offenders" ]; then
+      fail "$file: service '$service' publishes privacyIDEA on a non-loopback host address ($offenders)"
+    else
+      pass
+    fi
+  done
+}
+
+# The proxy may publish only its client-facing host ports, 80 and 443.
+check_proxy_ports() {
+  local file="$1"
+  local rendered="$2"
+  local published
+
+  if ! jq -e '.services.caddy != null' "$rendered" >/dev/null 2>&1; then
+    fail "$file: expected service 'caddy' is not rendered with every profile enabled"
+    return
+  fi
+  published="$(jq -r '[.services.caddy.ports[]?.published | tostring] | sort | unique | join(",")' "$rendered")"
+  if [ "$published" != "443,80" ]; then
+    fail "$file: service 'caddy' publishes host port(s) '${published:-none}' instead of only 80 and 443"
+  else
+    pass
+  fi
+}
+
+# The declaration is asserted from the compose source: a render resolves a
+# service env_file into environment values and never exposes the reference, and
+# `config --no-env-resolution` does not exist at this floor (v2.24.0 exits 16
+# `unknown flag`).
+check_declaration() {
+  local file="$1"
+  local missing
+
+  missing="$(python3 - "$repo_root/$file" <<'PY'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+match = re.search(r"^  caddy:\n(.*?)(?=^  \S|\Z)", text, re.M | re.S)
+if not match:
+    print("service")
+    raise SystemExit(0)
+block = match.group(1)
+problems = []
+if not (re.search(r"^\s+- path: \./caddy\.env\s*$", block, re.M)
+        and re.search(r"^\s+required: false\s*$", block, re.M)):
+    problems.append("env_file")
+if not re.search(r"^\s+image: \S+@sha256:[0-9a-f]{64}\s*$", block, re.M):
+    problems.append("image")
+print(" ".join(problems))
+PY
+)"
+
+  if [ "$missing" = "service" ]; then
+    fail "$file: expected service 'caddy' is missing from the compose source"
+    return
+  fi
+  case "$missing" in
+    *env_file*) fail "$file: service 'caddy' does not declare the optional env_file for caddy.env" ;;
+    *) pass ;;
+  esac
+  case "$missing" in
+    *image*) fail "$file: service 'caddy' does not pin its image by digest (@sha256:)" ;;
+    *) pass ;;
+  esac
+}
+
 check_image() {
   local rendered="$1"
   local inspected="$work_dir/image.json"
@@ -331,6 +466,11 @@ check_image() {
 
 inventory
 
+# Asserted before rendering: a missing or mandatory env_file reference fails the
+# render with a generic status, and this diagnostic is the one that names the
+# rule.
+check_declaration "$proxy_file"
+
 rendered_files=()
 for file in $required_files; do
   rendered="$work_dir/${file##*/}.json"
@@ -347,6 +487,10 @@ for pair in "${rendered_files[@]}"; do
   check_capabilities "$file" "$rendered"
   check_logging "$file" "$rendered"
   check_readiness "$file" "$rendered"
+  check_exposure "$file" "$rendered"
+  if [ "$file" = "$proxy_file" ]; then
+    check_proxy_ports "$file" "$rendered"
+  fi
 done
 
 if [ "$check_image_half" -eq 1 ]; then

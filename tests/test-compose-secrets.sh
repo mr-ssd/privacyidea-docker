@@ -10,10 +10,12 @@
 # port published beyond loopback. The dev generation path is then exercised in a
 # throwaway copy, including its lock protocol and cleanup.
 #
-# Requires Docker Compose 2.19 or newer: `config --format json` arrived in 2.19
-# and this check asserts that JSON shape (verified on v5.6.0). Rendering does
-# not open the secret files, and the generation cases run only in a temporary
-# copy, so the repository never gains a secret file.
+# Requires Docker Compose 2.24 or newer: the proxy in the root file declares the
+# optional `env_file` long form, which 2.19 and 2.23 reject at load with
+# `services.caddy.env_file.0 must be a string` (measured at exit 15), and
+# `config --format json` arrived in 2.19. Rendering does not open the secret
+# files, and the generation cases run only in a temporary copy, so the
+# repository never gains a secret file.
 #
 # Output names the compose file, the service or key and the failed assertion,
 # the expected form or render status. It never prints a rendered value, a
@@ -88,7 +90,7 @@ compose_supports_json() {
   if [ "$major" -gt 2 ]; then
     return 0
   fi
-  if [ "$major" -eq 2 ] && [ "$minor" -ge 19 ]; then
+  if [ "$major" -eq 2 ] && [ "$minor" -ge 24 ]; then
     return 0
   fi
   return 1
@@ -990,7 +992,7 @@ main() {
   fi
   compose_version="${compose_version#v}"
   if ! compose_supports_json "$compose_version"; then
-    fail "docker compose: version ${compose_version} is older than the required 2.19"
+    fail "docker compose: version ${compose_version} is older than the required 2.24, which the proxy's optional env_file form needs"
     printf '%d passed, %d failed\n' "$passed" "$failed" >&2
     return 1
   fi
