@@ -18,6 +18,17 @@ fi
 scratch="$work_dir/repo"
 real_docker="$(command -v docker)"
 
+# A caller may export Git's repository-locating variables. Every scratch-repo
+# operation clears them so the suite can only stage files inside its own
+# work_dir, and the check under test is invoked the same way.
+git_env=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
+  -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
+  -u GIT_COMMON_DIR -u GIT_NAMESPACE)
+
+scratch_git() {
+  "${git_env[@]}" git -C "$scratch" "$@"
+}
+
 cleanup() {
   rm -rf "$work_dir"
 }
@@ -40,14 +51,15 @@ reset_fixtures() {
   cp "$repo_root/example/docker-compose-posgresql.yml" \
     "$scratch/example/docker-compose-posgresql.yml"
   rm -f "$scratch/example/docker-compose-café.yml" "$scratch/Docker-Compose-Test.YML"
-  ( cd "$scratch" && git add -A )
+  scratch_git add -A
 }
 
 # Run the check under test inside the scratch repository. Arguments after the
 # description are passed through (this check's own extra environment is set by
-# the caller).
+# the caller), and Git's repository-locating variables are cleared so the check
+# always inventories the scratch repository.
 run_check() {
-  ( cd "$scratch" && bash tests/test-compose-hardening.sh "$@" )
+  ( cd "$scratch" && "${git_env[@]}" bash tests/test-compose-hardening.sh "$@" )
 }
 
 expect_result() {
@@ -77,7 +89,7 @@ expect_env_result() {
   shift 3
   local output status=0
 
-  output="$( cd "$scratch" && env "$@" bash tests/test-compose-hardening.sh 2>&1 )" || status=$?
+  output="$( cd "$scratch" && "${git_env[@]}" env "$@" bash tests/test-compose-hardening.sh 2>&1 )" || status=$?
   if [ "$status" -ne "$want_status" ]; then
     fail "$description: exit $status, expected $want_status"
     return
@@ -91,7 +103,7 @@ expect_env_result() {
 
 mkdir -p "$scratch/tests" "$scratch/example"
 cp "$check_script" "$scratch/tests/test-compose-hardening.sh"
-git -C "$scratch" init -q
+scratch_git init -q
 reset_fixtures
 
 expect_result "baseline contract holds" 0 "" --no-image
@@ -145,7 +157,7 @@ reset_fixtures
 # 4. `git ls-files` quotes a non-ASCII display path; reading NUL-delimited paths
 # keeps the candidate visible instead of silently skipping it.
 printf 'services: {}\n' >"$scratch/example/docker-compose-café.yml"
-( cd "$scratch" && git add -A )
+scratch_git add -A
 expect_result "a non-ASCII compose basename is refused" 1 \
   "unclassified compose file 'example/docker-compose-café.yml'" --no-image
 reset_fixtures
@@ -153,9 +165,19 @@ reset_fixtures
 # 4b. Candidate detection is case-insensitive, classification is exact: a
 # case-variant fixture name is a candidate, not this repository's fixture.
 printf 'services: {}\n' >"$scratch/Docker-Compose-Test.YML"
-( cd "$scratch" && git add -A )
+scratch_git add -A
 expect_result "a case-variant fixture name is refused" 1 \
   "unclassified compose file 'Docker-Compose-Test.YML'" --no-image
+
+# 4c. An inherited `nocasematch` must not turn the same file into the fixture.
+shopt_status=0
+shopt_output="$( cd "$scratch" && "${git_env[@]}" bash -O nocasematch tests/test-compose-hardening.sh --no-image 2>&1 )" || shopt_status=$?
+if [ "$shopt_status" -eq 0 ] ||
+  ! printf '%s' "$shopt_output" | grep -q "unclassified compose file 'Docker-Compose-Test.YML'"; then
+  fail "a case-variant fixture passed under bash -O nocasematch"
+else
+  pass
+fi
 reset_fixtures
 
 # 5. A render error is reported, not treated as absent.
@@ -259,7 +281,30 @@ PY
 expect_result "a missing expected service is refused" 1 "expected service 'wp' is missing" --no-image
 reset_fixtures
 
-# 6. Image durations are compared exactly, not floored: 30.5 s must not pass
+# 6. The suite must never stage into a caller-supplied git repository.
+caller="$work_dir/caller"
+mkdir -p "$caller"
+"${git_env[@]}" git -C "$caller" init -q
+printf 'sentinel\n' >"$caller/sentinel.txt"
+printf 'tracked\n' >"$caller/tracked.txt"
+"${git_env[@]}" git -C "$caller" add tracked.txt
+caller_index_before="$("${git_env[@]}" git -C "$caller" ls-files -s)"
+caller_status_before="$("${git_env[@]}" git -C "$caller" status --porcelain)"
+caller_check_status=0
+caller_output="$( cd "$scratch" && env GIT_DIR="$caller/.git" GIT_WORK_TREE="$caller" \
+  bash tests/test-compose-hardening.sh --no-image 2>&1 )" || caller_check_status=$?
+caller_index_after="$("${git_env[@]}" git -C "$caller" ls-files -s)"
+caller_status_after="$("${git_env[@]}" git -C "$caller" status --porcelain)"
+if [ "$caller_check_status" -ne 0 ]; then
+  fail "the check failed under an inherited GIT_DIR: $(printf '%s' "$caller_output" | head -n 1)"
+elif [ "$caller_index_before" != "$caller_index_after" ] ||
+  [ "$caller_status_before" != "$caller_status_after" ]; then
+  fail "an inherited GIT_DIR let the suite change the caller's index or worktree"
+else
+  pass
+fi
+
+# 7. Image durations are compared exactly, not floored: 30.5 s must not pass
 # against the rendered 30 s. A docker shim answers only `image inspect`.
 mkdir -p "$work_dir/bin"
 cat >"$work_dir/bin/docker" <<EOF

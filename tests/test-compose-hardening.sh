@@ -29,6 +29,12 @@ if ! work_dir="$(mktemp -d)"; then
 fi
 trap 'rm -rf "$work_dir"' EXIT
 
+# A caller may export Git's repository-locating variables; the inventory must
+# always describe this checkout, never the caller's repository.
+git_env=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
+  -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
+  -u GIT_COMMON_DIR -u GIT_NAMESPACE)
+
 required_files="docker-compose.yml example/docker-compose-posgresql.yml"
 fixture_file="docker-compose-test.yml"
 expected_services="docker-compose.yml:pi,pi-db,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"
@@ -130,7 +136,7 @@ inventory() {
   # NUL-delimited: `git ls-files` quotes a non-ASCII path in its display form,
   # and reading that quoting literally would skip the candidate. The redirect
   # preserves the command's exit status for the failure test.
-  if ! ( cd "$repo_root" && git ls-files -z ) >"$tracked"; then
+  if ! ( cd "$repo_root" && "${git_env[@]}" git ls-files -z ) >"$tracked"; then
     fail "inventory: git ls-files failed; cannot list the tracked compose files"
     return 1
   fi
@@ -140,25 +146,22 @@ inventory() {
     [ -n "$path" ] || continue
     base="${path##*/}"
     # Candidate detection is case-insensitive (`compose` at any depth, `.yml`
-    # or `.yaml`), but classification below compares the approved paths
-    # exactly: `Docker-Compose-Test.YML` is a candidate, not this fixture.
+    # or `.yaml`), but classification below compares the approved paths as
+    # literal strings (`=`, never a `case` pattern), so an inherited
+    # `nocasematch` cannot promote `Docker-Compose-Test.YML` to the fixture.
     lower="${base,,}"
     if [[ "$lower" != *compose* ]] || { [[ "$lower" != *.yml ]] && [[ "$lower" != *.yaml ]]; }; then
       continue
     fi
-    case "$path" in
-      docker-compose.yml)
-        seen_operator=1
-        ;;
-      example/docker-compose-posgresql.yml)
-        seen_example=1
-        ;;
-      "$fixture_file")
-        ;;
-      *)
-        fail "inventory: unclassified compose file '$path'; classify it as an operator file or the fixture"
-        ;;
-    esac
+    if [ "$path" = "docker-compose.yml" ]; then
+      seen_operator=1
+    elif [ "$path" = "example/docker-compose-posgresql.yml" ]; then
+      seen_example=1
+    elif [ "$path" = "$fixture_file" ]; then
+      :
+    else
+      fail "inventory: unclassified compose file '$path'; classify it as an operator file or the fixture"
+    fi
   done <"$tracked"
 
   if [ "$seen_operator" -ne 1 ]; then

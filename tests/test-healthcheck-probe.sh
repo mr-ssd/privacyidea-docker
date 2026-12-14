@@ -22,6 +22,20 @@ if ! work_dir="$(mktemp -d)"; then
 fi
 server_pids=()
 
+# Shimming curl records every invocation, so the refusal cases can prove the
+# probe never asked a listener or a proxy anything at all.
+real_curl="$(command -v curl)"
+shim_dir="$work_dir/shim"
+curl_log="$work_dir/curl-calls.log"
+mkdir -p "$shim_dir"
+cat >"$shim_dir/curl" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$curl_log"
+exec "$real_curl" "\$@"
+EOF
+chmod 755 "$shim_dir/curl"
+probe_path_env="$shim_dir:$PATH"
+
 cleanup() {
   local pid
 
@@ -117,7 +131,7 @@ wait_for_listener() {
 }
 
 probe() {
-  env -i PATH="$PATH" "$@" "$probe_path"
+  env -i PATH="$probe_path_env" "$@" "$probe_path"
 }
 
 expect_probe() {
@@ -174,6 +188,7 @@ expect_probe "a non-200 answer fails the probe" 1 "answered HTTP '503'" GUNICORN
 expect_probe "an unbound port fails the probe" 1 "failed (curl exit 7)" GUNICORN_PORT="$(free_port)"
 
 refusals_before="$(wc -l <"$ready_log")"
+curl_calls_before="$(wc -l <"$curl_log" 2>/dev/null || printf '0\n')"
 expect_probe "a capability-refusing Unix socket is refused" 1 "refusing to probe" \
   GUNICORN_BIND="/run/gunicorn.sock"
 expect_probe "a foreign bind host is refused" 1 "refusing to probe" \
@@ -186,6 +201,11 @@ expect_probe "a foreign GUNICORN_HOST is refused" 1 "refusing to probe" \
   GUNICORN_HOST="192.0.2.10" GUNICORN_PORT="$ready_port"
 if [ "$(wc -l <"$ready_log")" -ne "$refusals_before" ]; then
   fail "a refused listener configuration issued a request anyway"
+else
+  pass
+fi
+if [ "$(wc -l <"$curl_log")" -ne "$curl_calls_before" ]; then
+  fail "a refused listener configuration invoked curl"
 else
   pass
 fi
