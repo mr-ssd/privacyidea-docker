@@ -31,20 +31,27 @@ staging_unowned_refusal="[ERROR] secrets/.make is not owned by make secrets. Ref
 
 # Run a command under a wall-clock bound without depending on GNU timeout, so a
 # regression that blocks on a non-regular marker fails the check instead of
-# hanging it.
+# hanging it. The command runs in its own process group through bash job control
+# and the timeout signals that whole group, so a blocked recipe that has spawned
+# a child leaves no descendant running after the bound.
 run_bounded() {
   local limit="$1"
   shift
-  local pid watcher rc
+  local pid watcher rc had_monitor=0
 
+  case "$-" in
+    *m*) had_monitor=1 ;;
+  esac
+  set -m
   "$@" &
   pid=$!
-  ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) &
+  ( sleep "$limit"; kill -9 -"$pid" 2>/dev/null ) &
   watcher=$!
   wait "$pid"
   rc=$?
-  kill "$watcher" 2>/dev/null
+  kill -9 -"$watcher" 2>/dev/null
   wait "$watcher" 2>/dev/null
+  [ "$had_monitor" -eq 1 ] || set +m
   return "$rc"
 }
 
@@ -74,6 +81,25 @@ mode_of() {
     return 0
   fi
   stat -f %Lp "$1"
+}
+
+# A lock may only be called empty when its enumeration succeeded and returned no
+# entry. Prints the refusal diagnostic and returns non-zero otherwise, so a
+# listing error is never mistaken for "the contender wrote nothing". The message
+# names what was observed and never a secret value.
+assert_lock_empty() {
+  local dir="$1"
+  local listing
+
+  if ! listing="$(ls -A "$dir" 2>/dev/null)"; then
+    printf 'the lock could not be enumerated, so its contents are unobserved'
+    return 1
+  fi
+  if [ -n "$listing" ]; then
+    printf 'a refused contender wrote inside the empty lock'
+    return 1
+  fi
+  return 0
 }
 
 compose_supports_json() {
@@ -406,6 +432,53 @@ check_diagnostics() {
     expect_grant_target "$tmp/nonstring.json" "$tmp/nonstring.json" pi pi_admin_password
 }
 
+# The helper's timeout bounds the whole process tree, not only the shell it
+# started: a command that blocks after spawning a child must leave nothing
+# running, and the check must still run its later cases afterwards.
+check_bounded_timeout() {
+  local work="$1"
+  local top_pid child_pid rc i
+
+  rm -f "$work/bounded-top.pid" "$work/bounded-child.pid"
+  run_bounded 2 sh -c 'echo $$ >"$1"; sleep 60 & echo $! >"$2"; sleep 60' \
+    sh "$work/bounded-top.pid" "$work/bounded-child.pid" >/dev/null 2>&1
+  rc=$?
+  top_pid="$(cat "$work/bounded-top.pid" 2>/dev/null || true)"
+  child_pid="$(cat "$work/bounded-child.pid" 2>/dev/null || true)"
+
+  if [ "$rc" -eq 0 ]; then
+    fail "run_bounded: a command that blocked past the bound returned success"
+    return
+  elif [ -z "$top_pid" ] || [ -z "$child_pid" ]; then
+    fail "run_bounded: the bounded command did not record its process tree, so the timeout case is unobserved"
+    return
+  fi
+
+  i=0
+  while kill -0 "$top_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null; do
+    if [ "$i" -ge 100 ]; then
+      break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+
+  if kill -0 "$top_pid" 2>/dev/null; then
+    fail "run_bounded: the timeout left the bounded command $top_pid alive"
+  elif kill -0 "$child_pid" 2>/dev/null; then
+    fail "run_bounded: the timeout left the spawned child $child_pid alive"
+  else
+    pass
+  fi
+  kill -9 "$top_pid" "$child_pid" 2>/dev/null
+
+  if run_bounded 20 sh -c 'exit 0' >/dev/null 2>&1; then
+    pass
+  else
+    fail "run_bounded: a command that ended within the bound was reported as timed out"
+  fi
+}
+
 # Generation and cleanup cases, including the single-lock rule: a live or
 # dead-PID lock is refused by both targets and left untouched, manual removal
 # lets the next run proceed, no recovery directory is created, and cleanup
@@ -414,7 +487,7 @@ check_generation() {
   local work="$1"
   local snapshot="$2"
   local dir="$work/secrets"
-  local id recipe unchanged remaining real_mkdir
+  local id recipe unchanged remaining real_mkdir lock_problem
 
   mkdir -p "$snapshot"
 
@@ -566,8 +639,8 @@ SHIM
       fail "make $recipe: the empty-lock refusal is not the exact path-only diagnostic"
     elif [ ! -d "$dir/.lock" ] || [ -L "$dir/.lock" ]; then
       fail "make $recipe: the empty lock disappeared instead of being left in place"
-    elif [ -n "$(ls -A "$dir/.lock")" ]; then
-      fail "make $recipe: a refused contender wrote inside the empty lock"
+    elif ! lock_problem="$(assert_lock_empty "$dir/.lock")"; then
+      fail "make $recipe: $lock_problem"
     else
       unchanged=1
       for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
@@ -581,6 +654,27 @@ SHIM
     fi
     rm -rf "$dir/.lock"
   done
+
+  # A lock that cannot be enumerated is an unobserved lock, not an empty one. The
+  # denial is deterministic: a failing `ls` shimmed on PATH, matching the make and
+  # mkdir shims in this file, because a permission mode is ignored by a root run.
+  mkdir -p "$work/lock-list-shims" "$work/unlistable/.lock"
+  cat >"$work/lock-list-shims/ls" <<'SHIM'
+#!/usr/bin/env bash
+printf 'ls: cannot open directory: Permission denied\n' >&2
+exit 2
+SHIM
+  chmod +x "$work/lock-list-shims/ls"
+  if PATH="$work/lock-list-shims:$PATH" assert_lock_empty "$work/unlistable/.lock" >/dev/null 2>&1; then
+    fail "empty-lock assertion: a lock that could not be enumerated was accepted as empty"
+  else
+    pass
+  fi
+  if ! assert_lock_empty "$work/unlistable/.lock" >/dev/null 2>&1; then
+    fail "empty-lock assertion: a readable lock with no entries was rejected"
+  else
+    pass
+  fi
 
   mkdir "$dir/.lock"
   rm -rf "$dir/.lock"
@@ -1037,6 +1131,8 @@ main() {
   fi
 
   check_diagnostics
+
+  check_bounded_timeout "$tmp"
 
   mkdir -p "$tmp/generation"
   cp "$repo_root/Makefile" "$tmp/generation/Makefile"

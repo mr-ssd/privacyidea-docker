@@ -8,7 +8,7 @@ A Docker image that packages privacyIDEA (installed from PyPI) on `python:3.14-s
 
 ## Commands that matter
 
-From `Makefile` (default target is `help`, Makefile:205):
+From `Makefile` (default target is `help`, Makefile:226):
 
 ```bash
 make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:114)
