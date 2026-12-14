@@ -8,13 +8,16 @@
 # environment and must give every service the escalation refusal and the bounded
 # json-file log rotation, every service outside the named measured exceptions the
 # capability drop with no capability addition, and the privacyIDEA service the
-# same readiness probe as the image. It also keeps every published port of the
-# privacyIDEA service on loopback, limits the proxy to its client-facing host
-# ports 80 and 443, and asserts from the compose source that the proxy declares
-# the optional caddy.env file and a digest-pinned image, because a render
-# resolves a service env_file into environment values. The image's HEALTHCHECK
-# metadata is then compared with the rendered compose probe after normalising
-# inspect durations.
+# same readiness probe as the image. The privacyIDEA service must publish exactly
+# one TCP mapping, `127.0.0.1:8080->8080/tcp`; the root file is also rendered with
+# no profile, which must omit the profile-gated proxy and any TLS host port, and
+# with the `tls` profile named, which must render the proxy with exactly host
+# 80->8080 and 443->8443. From the compose source it asserts that the proxy's
+# `env_file` has one item whose path is `./caddy.env` and whose `required` is
+# false on that same item (block or inline form), and that its image is
+# digest-pinned, because a render resolves a service env_file into environment
+# values. The image's HEALTHCHECK metadata is then compared with the rendered
+# compose probe after normalising inspect durations.
 #
 # A candidate it cannot classify, an inventory error, a render error, a missing
 # expected service and every policy violation exit non-zero. Output names the
@@ -27,8 +30,10 @@
 # (`required: false`), which 2.19 and 2.23 reject at load with
 # `services.caddy.env_file.0 must be a string` (measured at exit 15), so an
 # older host is refused up front with that reason instead of an unexplained
-# render failure. The floor gate also covers `config --format json` and the
-# `--profile '*'` wildcard, which are older still (2.19).
+# render failure; a version query that itself fails is reported as
+# `docker compose is not available`. The floor gate also covers
+# `config --format json` and the `--profile '*'` wildcard, which are older still
+# (2.19).
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -154,20 +159,30 @@ compose_version_at_least() {
 }
 
 compose_version="$(docker compose version --short 2>/dev/null || true)"
+if [ -z "$compose_version" ]; then
+  printf '[FAIL] docker compose is not available: the `compose version --short` query failed, so the 2.24 floor cannot be checked\n' >&2
+  exit 1
+fi
 if ! compose_version_at_least "$compose_version" 2 24; then
-  printf '[FAIL] docker compose: version %s is older than the required 2.24, which the proxy'"'"'s optional env_file form needs\n' "${compose_version:-unknown}" >&2
+  printf '[FAIL] docker compose: version %s is older than the required 2.24, which the proxy'"'"'s optional env_file form needs\n' "$compose_version" >&2
   exit 1
 fi
 
 render() {
   local file="$1"
   local output="$2"
+  local profile="${3-*}"
   local status=0
+  local profile_args=()
 
-  # Render with every profile enabled: a profile-gated service is still an
-  # operator-facing service and must satisfy the policy, but `config` omits
-  # inactive profiles by default.
-  ( cd "$repo_root" && env -i PATH="$PATH" docker compose --profile '*' --env-file /dev/null -f "$file" config --format json ) >"$output" 2>"$output.stderr" || status=$?
+  # An empty profile argument renders the file with no profile selected, so a
+  # profile-gated service that leaks into the default stack is visible. "*"
+  # renders every profile; a named profile renders exactly that one, which is
+  # how profile drift (a renamed or removed profile) is caught.
+  if [ -n "$profile" ]; then
+    profile_args=(--profile "$profile")
+  fi
+  ( cd "$repo_root" && env -i PATH="$PATH" docker compose "${profile_args[@]+"${profile_args[@]}"}" --env-file /dev/null -f "$file" config --format json ) >"$output" 2>"$output.stderr" || status=$?
   if [ "$status" -ne 0 ]; then
     fail "$file: rendering failed with status $status"
     return 1
@@ -345,43 +360,64 @@ check_readiness() {
   done
 }
 
-# Exposure: every published port of the privacyIDEA service must bind loopback.
-# Keyed by service, not by container port: `caddy` publishes 80:8080 in the same
-# render, so a container-port-keyed rule would flag the proxy or let a broad
-# privacyIDEA publish through.
+# Exposure: the privacyIDEA service publishes exactly one TCP mapping on
+# loopback. Keyed by service, not by container port: `caddy` publishes 80:8080
+# in the same render, so a container-port-keyed rule would flag the proxy or let
+# a broad privacyIDEA publish through. The mapping is compared exactly, so a
+# removed publish, an extra mapping or a different host port all fail.
 check_exposure() {
   local file="$1"
   local rendered="$2"
-  local service offenders
+  local service mapping
 
   for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
     is_privacyidea_service "$file" "$service" || continue
-    offenders="$(jq -r --arg svc "$service" '
+    mapping="$(jq -r --arg svc "$service" '
       (.services[$svc].ports // [])
-      | map(select((.host_ip // "0.0.0.0") != "127.0.0.1"))
-      | map(.host_ip // "0.0.0.0")
+      | map("\(.host_ip // "0.0.0.0"):\(.published // "-")->\(.target // "-")/\(.protocol // "tcp")")
       | join(",")' "$rendered")"
-    if [ -n "$offenders" ]; then
-      fail "$file: service '$service' publishes privacyIDEA on a non-loopback host address ($offenders)"
+    if [ "$mapping" != "127.0.0.1:8080->8080/tcp" ]; then
+      fail "$file: service '$service' publishes '${mapping:-nothing}' instead of exactly '127.0.0.1:8080->8080/tcp'"
     else
       pass
     fi
   done
 }
 
-# The proxy may publish only its client-facing host ports, 80 and 443.
+# The proxy may publish only its client-facing pair, as exact mappings.
 check_proxy_ports() {
   local file="$1"
   local rendered="$2"
-  local published
+  local mapping
 
   if ! jq -e '.services.caddy != null' "$rendered" >/dev/null 2>&1; then
-    fail "$file: expected service 'caddy' is not rendered with every profile enabled"
+    fail "$file: expected service 'caddy' is not rendered with the tls profile enabled"
     return
   fi
-  published="$(jq -r '[.services.caddy.ports[]?.published | tostring] | sort | unique | join(",")' "$rendered")"
-  if [ "$published" != "443,80" ]; then
-    fail "$file: service 'caddy' publishes host port(s) '${published:-none}' instead of only 80 and 443"
+  mapping="$(jq -r '[.services.caddy.ports[]? | "\(.host_ip // "0.0.0.0"):\(.published // "-")->\(.target // "-")/\(.protocol // "tcp")"] | sort | join(",")' "$rendered")"
+  if [ "$mapping" != "0.0.0.0:443->8443/tcp,0.0.0.0:80->8080/tcp" ]; then
+    fail "$file: service 'caddy' publishes '${mapping:-nothing}' instead of exactly host 80->8080 and 443->8443"
+  else
+    pass
+  fi
+}
+
+# The default stack must not include the profile-gated proxy and must not
+# publish a TLS host port, so a removed profile cannot pass by leaking the
+# proxy into the default render.
+check_proxy_absent() {
+  local file="$1"
+  local rendered="$2"
+  local tls_ports
+
+  if jq -e '.services.caddy != null' "$rendered" >/dev/null 2>&1; then
+    fail "$file: service 'caddy' is rendered without the tls profile; the proxy must stay profile-gated"
+  else
+    pass
+  fi
+  tls_ports="$(jq -r '[.services[].ports[]?.published | tostring] | map(select(. == "80" or . == "443")) | join(",")' "$rendered")"
+  if [ -n "$tls_ports" ]; then
+    fail "$file: render without a profile publishes TLS host port(s) $tls_ports"
   else
     pass
   fi
@@ -390,43 +426,141 @@ check_proxy_ports() {
 # The declaration is asserted from the compose source: a render resolves a
 # service env_file into environment values and never exposes the reference, and
 # `config --no-env-resolution` does not exist at this floor (v2.24.0 exits 16
-# `unknown flag`).
+# `unknown flag`). The env_file value is parsed structurally, so `path` and
+# `required` must sit on the same list item, and the inline flow form the
+# design allows is accepted beside the block list form.
 check_declaration() {
   local file="$1"
-  local missing
+  local result env_status image_status
 
-  missing="$(python3 - "$repo_root/$file" <<'PY'
+  result="$(python3 - "$repo_root/$file" <<'DECLPY'
 import re
 import sys
 
-text = open(sys.argv[1], encoding="utf-8").read()
-match = re.search(r"^  caddy:\n(.*?)(?=^  \S|\Z)", text, re.M | re.S)
-if not match:
-    print("service")
-    raise SystemExit(0)
-block = match.group(1)
-problems = []
-if not (re.search(r"^\s+- path: \./caddy\.env\s*$", block, re.M)
-        and re.search(r"^\s+required: false\s*$", block, re.M)):
-    problems.append("env_file")
-if not re.search(r"^\s+image: \S+@sha256:[0-9a-f]{64}\s*$", block, re.M):
-    problems.append("image")
-print(" ".join(problems))
-PY
+
+def unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def split_top(text):
+    parts, depth, current = [], 0, ""
+    for char in text:
+        if char in "{[":
+            depth += 1
+        elif char in "}]":
+            depth -= 1
+        if char == "," and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += char
+    if current.strip():
+        parts.append(current)
+    return parts
+
+
+def parse_item(text):
+    item = {}
+    text = text.strip()
+    if text.startswith("{") and text.endswith("}"):
+        text = text[1:-1]
+    for pair in split_top(text):
+        if ":" in pair:
+            key, value = pair.split(":", 1)
+            item[key.strip()] = unquote(value)
+    return item
+
+
+def parse_block(lines):
+    items, current = [], None
+    for line in lines:
+        if not line.strip():
+            continue
+        if re.match(r"^    \S", line):
+            break
+        match = re.match(r"^\s*- (.*)$", line)
+        if match:
+            current = {}
+            items.append(current)
+            rest = match.group(1).strip()
+            if rest:
+                current.update(parse_item(rest))
+            continue
+        match = re.match(r"^\s+([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line)
+        if match and current is not None:
+            current[match.group(1)] = unquote(match.group(2))
+    return items
+
+
+def main():
+    try:
+        lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+    except OSError:
+        print("service=missing")
+        return
+    start = None
+    for index, line in enumerate(lines):
+        if re.match(r"^  caddy:\s*$", line):
+            start = index
+            break
+    if start is None:
+        print("service=missing")
+        return
+    block = []
+    for line in lines[start + 1:]:
+        if re.match(r"^  \S", line):
+            break
+        block.append(line)
+
+    items = None
+    for index, line in enumerate(block):
+        match = re.match(r"^    env_file:\s*(.*)$", line)
+        if not match:
+            continue
+        rest = match.group(1).strip()
+        if rest.startswith("["):
+            if rest.endswith("]"):
+                items = [parse_item(part) for part in split_top(rest[1:-1])]
+        else:
+            items = parse_block(block[index + 1:])
+        break
+
+    env_ok = False
+    if items:
+        matching = [item for item in items if item.get("path") == "./caddy.env"]
+        env_ok = len(matching) == 1 and matching[0].get("required") == "false"
+
+    image_ok = any(
+        re.match(r"^\s+image:\s*\S+@sha256:[0-9a-f]{64}\s*$", line)
+        for line in block
+    )
+    print("env_file=" + ("ok" if env_ok else "bad"))
+    print("image=" + ("ok" if image_ok else "bad"))
+
+
+main()
+DECLPY
 )"
 
-  if [ "$missing" = "service" ]; then
+  if [ "$result" = "service=missing" ]; then
     fail "$file: expected service 'caddy' is missing from the compose source"
     return
   fi
-  case "$missing" in
-    *env_file*) fail "$file: service 'caddy' does not declare the optional env_file for caddy.env" ;;
-    *) pass ;;
-  esac
-  case "$missing" in
-    *image*) fail "$file: service 'caddy' does not pin its image by digest (@sha256:)" ;;
-    *) pass ;;
-  esac
+  env_status="$(printf '%s\n' "$result" | sed -n 's/^env_file=//p')"
+  image_status="$(printf '%s\n' "$result" | sed -n 's/^image=//p')"
+  if [ "$env_status" = "ok" ]; then
+    pass
+  else
+    fail "$file: service 'caddy' does not declare one optional env_file item for caddy.env (path ./caddy.env, required: false)"
+  fi
+  if [ "$image_status" = "ok" ]; then
+    pass
+  else
+    fail "$file: service 'caddy' does not pin its image by digest (@sha256:)"
+  fi
 }
 
 check_image() {
@@ -477,10 +611,25 @@ check_declaration "$proxy_file"
 rendered_files=()
 for file in $required_files; do
   rendered="$work_dir/${file##*/}.json"
-  if render "$file" "$rendered"; then
+  if render "$file" "$rendered" "*"; then
     rendered_files+=("$file=$rendered")
   fi
 done
+
+# The default render of the root file must omit the profile-gated proxy and any
+# TLS host port; a removed profile would otherwise pass.
+default_rendered="$work_dir/docker-compose.yml.default.json"
+if render "$proxy_file" "$default_rendered" ""; then
+  check_proxy_absent "$proxy_file" "$default_rendered"
+fi
+
+# The named tls profile must render the proxy with its exact pair, so a renamed
+# or removed profile cannot hide behind the wildcard render.
+tls_rendered="$work_dir/docker-compose.yml.tls.json"
+if render "$proxy_file" "$tls_rendered" "tls"; then
+  check_proxy_ports "$proxy_file" "$tls_rendered"
+  check_exposure "$proxy_file" "$tls_rendered"
+fi
 
 for pair in "${rendered_files[@]}"; do
   file="${pair%%=*}"
@@ -491,9 +640,6 @@ for pair in "${rendered_files[@]}"; do
   check_logging "$file" "$rendered"
   check_readiness "$file" "$rendered"
   check_exposure "$file" "$rendered"
-  if [ "$file" = "$proxy_file" ]; then
-    check_proxy_ports "$file" "$rendered"
-  fi
 done
 
 if [ "$check_image_half" -eq 1 ]; then

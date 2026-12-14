@@ -10,6 +10,17 @@ both render checks. A mandatory file breaks clean-checkout
 omits Caddy and both active renders succeed. Inspect the file reference
 in source since config can resolve it into environment values.
 
+The loopback publish is only a host-only guarantee on a daemon that
+keeps it off the network: Docker documents that in releases older than
+28.0.0, hosts within the same L2 segment can reach ports published to
+localhost, and that direct routing to the container network
+(`allow-direct-routing`, a `routed` gateway mode) re-exposes it. The
+documentation's startup prerequisites therefore name Engine 28.0.0 or
+newer and no direct routing, so a green render is never presented as
+protection on an older Engine
+([Docker port publishing](https://docs.docker.com/engine/network/port-publishing/#publishing-ports),
+fetched 2026-12-14).
+
 Only the deliberate plaintext override requires **2.25+**. Use explicit
 `-f docker-compose.yml -f compose.override.yaml` and verify a single
 replacement before starting. P1 saw 2.19–2.24 silently append the broad
@@ -39,9 +50,15 @@ would break a plain start on a host that already holds such a bridge —
 the first choice, `172.30.95.0/24`, did exactly that. Caddy uses only this bridge and
 [`reverse_proxy pi:8080`](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 with default spoof-resistant X-Forwarded-For handling. Check overlap
-even for local-only startup since pi always joins. On conflict stop,
+even for local-only startup since pi always joins. Two causes remain
+after the pool fix — a second copy of this stack on the host (two
+checkouts or worktrees) and a host network already on
+`10.95.0.0/24` — and both fail the daemon with `invalid pool request:
+Pool overlaps with other one on this address space`. On conflict stop,
 replace the IPAM list (2.25+ `!override`) and static address together,
-and update trust before admitting traffic. Never widen trust to a subnet.
+update trust before admitting traffic, and document the error, both
+causes and that ordered remedy for the operator. Never widen trust to a
+subnet.
 
 ## One site, one issuer
 
@@ -63,8 +80,9 @@ ports, wildcards and non-DNS characters. Allow only CADDY_MODE values
 mailbox in every mode that uses it (one `@`, nonempty dot-separated
 local parts, a DNS domain) and unset it in `internal` so the unused
 snippet is never substituted with an unvalidated value. Diagnose by
-field name and reason only, never the value. Bound the total at 239
-rather than the DNS maximum of 253: Caddy names its issuance lock
+field name and reason only, never the value. Bound the site name's total at 239
+rather than the DNS maximum of 253 — the mailbox's domain carries no
+certificate lock, so that bound applies to `CADDY_HOST` alone. Caddy names its issuance lock
 `issue_cert_<host>.lock`, a file name stops at 255 bytes, and P2b measured
 239 serving with HTTPS `200` against 240 failing with `file name too long`
 and no certificate — a 240–253 name would be accepted by DNS and served
@@ -85,23 +103,41 @@ to clients. Set PI_BASE_URL to the public HTTPS origin.
 Record the old value in Config → System → Override Authorization Clients.
 This setting is **not** fail-closed while unset: a policy that names the
 proxy address can still match, and attribution may collapse to a proxy
-or gateway. Admit traffic only after three checks — only pi and Caddy
-attached to `tls_proxy`, Caddy alone holding `10.95.0.2`, and a known
-remote client showing the expected effective policy and audit address.
-Keep access closed when attribution collapses to a proxy or gateway.
-Add `10.95.0.2` without dropping unrelated entries (the single-value
-API example assumes an empty field, so read-modify-write), and restrict
-who may change the network attachment. Compose never writes this
-setting. Before retiring, renumbering or reassigning the address remove
-its grant, preserving previous entries (clear the field if previously
+or gateway. Admission is ordered, because the third check cannot pass
+before the grant exists — privacyIDEA attributes a proxied request to
+its peer until the grant is stored. Keep general ingress closed and: (1)
+confirm only pi and Caddy are attached to `tls_proxy` and Caddy alone
+holds `10.95.0.2`; (2) add `10.95.0.2` without dropping unrelated
+entries (the single-value API example assumes an empty field, so
+read-modify-write); (3) verify a known remote client's effective policy
+and audit address from an allowed test client; (4) open general ingress
+only when that check passes, and revoke the grant just added if it
+fails. Keep access closed when attribution collapses to a proxy or
+gateway, and restrict who may change the network attachment. The
+upstream restriction that keeps ingress closed must exist before the
+proxy's first start — host firewall rules, a security group, or a
+router ACL that admits only the operator's validation traffic and the
+issuer's challenge path, and nothing else — because the first start
+publishes host 80 and 443, and a policy naming the proxy address could
+match before any check runs. Compose never writes this setting.
+
+Before retiring, renumbering or reassigning the address remove its
+grant, preserving previous entries (clear the field if previously
 empty), and confirm from the saved configuration that no entry or
 overlapping range still grants it. Stop and remove Caddy with
 `docker compose --profile tls rm -sf caddy`, disable the profile, undo
 any broad override, restore PI_BASE_URL and recreate pi. Verify loopback
 only and no proxy listeners. [Compose down](https://docs.docker.com/reference/cli/docker/compose/down/)
 also stops unrelated services and retains named volumes by default.
-Keep volumes and secrets. Reverting to the old file reopens HTTP unless
-a loopback binding is retained.
+Keep volumes and secrets. The project network does **not** outlive the
+stack: pi is attached to `tls_proxy` whether or not the profile is
+active, so the network exists whenever the stack runs, `docker network
+rm` refuses with active endpoints, and `up -d pi` recreates it. Ordinary
+retirement leaves it attached. To free or renumber the range, remove
+pi's `tls_proxy` membership (and the profile) in the compose file,
+recreate pi, and only then `docker network rm` — or `docker compose
+down` when stopping the whole project is acceptable. Reverting to the
+old file reopens HTTP unless a loopback binding is retained.
 
 Sources checked 2026-12-14. P2 closed this design unchanged: the pin
 resolved to its tag, the pin bound both listeners with `--cap-drop ALL`

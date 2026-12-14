@@ -103,6 +103,7 @@ expect_env_result() {
 
 mkdir -p "$scratch/tests" "$scratch/example"
 cp "$check_script" "$scratch/tests/test-compose-hardening.sh"
+cp "$repo_root/caddy-guard.sh" "$scratch/caddy-guard.sh"
 scratch_git init -q
 reset_fixtures
 
@@ -281,19 +282,30 @@ PY
 expect_result "a missing expected service is refused" 1 "expected service 'wp' is missing" --no-image
 reset_fixtures
 
-# 6. Exposure and declaration assertions, and the proxy's own port pair.
-python3 - "$scratch/docker-compose.yml" <<'PY'
+# 6. Exposure and declaration assertions, the two root renders, the gates and
+# the guard. Every mutation below changes exactly one thing in a scratch copy.
+mutate_compose() {
+  local old="$1"
+  local new="$2"
+
+  python3 - "$scratch/docker-compose.yml" "$old" "$new" <<'PY'
 import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
 text = path.read_text()
-needle = "      - '127.0.0.1:8080:8080'\n"
-assert needle in text
-path.write_text(text.replace(needle, "      - '8080:8080'\n", 1))
+needle = sys.argv[2].replace("\\n", "\n")
+replacement = sys.argv[3].replace("\\n", "\n")
+assert needle in text, "mutation target not found: %r" % needle
+path.write_text(text.replace(needle, replacement, 1))
 PY
+}
+
+pi_mapping='127.0.0.1:8080->8080/tcp'
+
+mutate_compose "      - '127.0.0.1:8080:8080'\n" "      - '8080:8080'\n"
 expect_result "a broad privacyIDEA publish is refused" 1 \
-  "service 'pi' publishes privacyIDEA on a non-loopback host address (0.0.0.0)" --no-image
+  "service 'pi' publishes '0.0.0.0:8080->8080/tcp' instead of exactly '$pi_mapping'" --no-image
 reset_fixtures
 
 python3 - "$scratch/example/docker-compose-posgresql.yml" <<'PY'
@@ -307,78 +319,134 @@ assert needle in text
 path.write_text(text.replace(needle, "      - '8080:8080'\n", 1))
 PY
 expect_result "the example stack's broad publish is refused" 1 \
-  "service 'privacyidea' publishes privacyIDEA on a non-loopback host address (0.0.0.0)" --no-image
+  "service 'privacyidea' publishes '0.0.0.0:8080->8080/tcp' instead of exactly '$pi_mapping'" --no-image
 reset_fixtures
 
-python3 - "$scratch/docker-compose.yml" <<'PY'
-import sys
-from pathlib import Path
+# A changed host port and a removed publish: the exact mapping is what passes,
+# not merely the presence of a loopback address.
+mutate_compose "      - '127.0.0.1:8080:8080'\n" "      - '127.0.0.1:8082:8080'\n"
+expect_result "a different loopback host port is refused" 1 \
+  "service 'pi' publishes '127.0.0.1:8082->8080/tcp' instead of exactly '$pi_mapping'" --no-image
+reset_fixtures
 
-path = Path(sys.argv[1])
-text = path.read_text()
-needle = "      - '443:8443'\n"
-assert needle in text
-path.write_text(text.replace(needle, "      - '8443:8443'\n", 1))
-PY
+mutate_compose "    ports:\n      - '127.0.0.1:8080:8080'\n" ""
+expect_result "a removed privacyIDEA publish is refused" 1 \
+  "service 'pi' publishes 'nothing' instead of exactly '$pi_mapping'" --no-image
+reset_fixtures
+
+mutate_compose "      - '443:8443'\n" "      - '8443:8443'\n"
 expect_result "a proxy port outside its client-facing pair is refused" 1 \
-  "service 'caddy' publishes host port(s) '80,8443' instead of only 80 and 443" --no-image
+  "service 'caddy' publishes '0.0.0.0:80->8080/tcp,0.0.0.0:8443->8443/tcp' instead of exactly host 80->8080 and 443->8443" --no-image
 reset_fixtures
 
-python3 - "$scratch/docker-compose.yml" <<'PY'
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-text = path.read_text()
-needle = "    ports:\n      - '80:8080'\n      - '443:8443'\n"
-assert needle in text
-path.write_text(text.replace(needle, "", 1))
-PY
+mutate_compose "    ports:\n      - '80:8080'\n      - '443:8443'\n" ""
 expect_result "a proxy that publishes no host port is refused" 1 \
-  "service 'caddy' publishes host port(s) 'none' instead of only 80 and 443" --no-image
+  "service 'caddy' publishes 'nothing' instead of exactly host 80->8080 and 443->8443" --no-image
 reset_fixtures
 
-python3 - "$scratch/docker-compose.yml" <<'PY'
-import sys
-from pathlib import Path
+# Profile drift: a removed profile leaks caddy into the default render, and a
+# renamed one leaves the explicit tls render without the proxy. The wildcard
+# render would hide both.
+mutate_compose '    profiles: ["tls"]\n' ""
+expect_result "a removed tls profile is refused" 1 \
+  "service 'caddy' is rendered without the tls profile; the proxy must stay profile-gated" --no-image
+reset_fixtures
 
-path = Path(sys.argv[1])
-text = path.read_text()
-needle = "    env_file:\n      - path: ./caddy.env\n        required: false\n"
-assert needle in text
-path.write_text(text.replace(needle, "", 1))
-PY
+mutate_compose '    profiles: ["tls"]\n' '    profiles: ["tlsx"]\n'
+expect_result "a renamed tls profile is refused" 1 \
+  "expected service 'caddy' is not rendered with the tls profile enabled" --no-image
+reset_fixtures
+
+mutate_compose "    env_file:\n      - path: ./caddy.env\n        required: false\n" ""
 expect_result "an absent caddy.env reference is refused" 1 \
-  "service 'caddy' does not declare the optional env_file for caddy.env" --no-image
+  "does not declare one optional env_file item for caddy.env" --no-image
 reset_fixtures
 
-python3 - "$scratch/docker-compose.yml" <<'PY'
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-text = path.read_text()
-needle = "        required: false\n"
-assert needle in text
-path.write_text(text.replace(needle, "        required: true\n", 1))
-PY
+mutate_compose "        required: false\n" "        required: true\n"
 expect_result "a mandatory caddy.env reference is refused" 1 \
-  "service 'caddy' does not declare the optional env_file for caddy.env" --no-image
+  "does not declare one optional env_file item for caddy.env" --no-image
 reset_fixtures
 
-python3 - "$scratch/docker-compose.yml" <<'PY'
-import sys
-from pathlib import Path
+# The two keys must sit on the same item: a mandatory caddy.env beside a second
+# optional file is not the optional form.
+mutate_compose "    env_file:\n      - path: ./caddy.env\n        required: false\n" \
+  "    env_file:\n      - path: ./caddy.env\n        required: true\n      - path: ./extra.env\n        required: false\n"
+expect_result "a mandatory caddy.env beside a second optional file is refused" 1 \
+  "does not declare one optional env_file item for caddy.env" --no-image
+reset_fixtures
 
-path = Path(sys.argv[1])
-text = path.read_text()
-needle = "    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\n"
-assert needle in text
-path.write_text(text.replace(needle, "    image: caddy:2.11.9-alpine\n", 1))
-PY
+# The inline flow form the design allows is accepted.
+mutate_compose "    env_file:\n      - path: ./caddy.env\n        required: false\n" \
+  "    env_file: [{path: ./caddy.env, required: false}]\n"
+expect_result "the inline env_file form is accepted" 0 "" --no-image
+reset_fixtures
+
+mutate_compose "    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\n" \
+  "    image: caddy:2.11.9-alpine\n"
 expect_result "an unpinned proxy image is refused" 1 \
   "service 'caddy' does not pin its image by digest (@sha256:)" --no-image
 reset_fixtures
+
+# The guard regression: a stub caddy on PATH proves the whole-value contract
+# without a container. The stub records the environment it was exec'd with.
+mkdir -p "$work_dir/caddy-bin"
+cat >"$work_dir/caddy-bin/caddy" <<'EOF'
+#!/bin/sh
+if [ -n "${STUB_ENV_FILE:-}" ]; then
+  env >"$STUB_ENV_FILE"
+fi
+printf 'stub-caddy-ran\n'
+exit 0
+EOF
+chmod 755 "$work_dir/caddy-bin/caddy"
+
+guard_result() {
+  local description="$1"
+  local want_status="$2"
+  local want_output="$3"
+  local forbidden="$4"
+  shift 4
+  local out status=0
+
+  out="$( cd "$scratch" && "${git_env[@]}" env -i PATH="$work_dir/caddy-bin:$PATH" "$@" sh ./caddy-guard.sh 2>&1 )" || status=$?
+  if [ "$status" -ne "$want_status" ]; then
+    fail "$description: exit $status, expected $want_status"
+    return
+  fi
+  if [ -n "$want_output" ] && ! printf '%s' "$out" | grep -q -- "$want_output"; then
+    fail "$description: output did not contain '$want_output'"
+    return
+  fi
+  if [ -n "$forbidden" ] && printf '%s' "$out" | grep -qF -- "$forbidden"; then
+    fail "$description: the diagnostic echoed the rejected value"
+    return
+  fi
+  pass
+}
+
+guard_result "guard refuses an absent site name" 1 "refused: CADDY_HOST: is empty" "" CADDY_MODE=internal
+guard_result "guard refuses a multiline site name" 1 "contains a byte outside" "mk9q" \
+  CADDY_MODE=internal "CADDY_HOST=$(printf 'pi.example.com\nmk9q')"
+guard_result "guard refuses a site name with a port" 1 "contains a byte outside" "pi.example.com:443" \
+  CADDY_MODE=internal CADDY_HOST='pi.example.com:443'
+# The measured boundary is a 239-character name that the pinned proxy can serve
+# and a 240-character one it cannot; every label stays within 63 characters.
+h239="$(printf 'a%.0s' $(seq 62)).$(printf 'b%.0s' $(seq 62)).$(printf 'c%.0s' $(seq 62)).$(printf 'd%.0s' $(seq 50))"
+h240="$(printf 'a%.0s' $(seq 62)).$(printf 'b%.0s' $(seq 62)).$(printf 'c%.0s' $(seq 62)).$(printf 'd%.0s' $(seq 51))"
+guard_result "guard refuses a 240-character site name" 1 "is longer than 239 characters" "" \
+  CADDY_MODE=internal "CADDY_HOST=$h240"
+guard_result "guard accepts a 239-character site name" 0 "stub-caddy-ran" "" \
+  CADDY_MODE=internal "CADDY_HOST=$h239"
+
+rm -f "$work_dir/stub-env"
+guard_result "guard unsets the address in internal mode" 0 "stub-caddy-ran" "" \
+  CADDY_MODE=internal CADDY_HOST=pi.example.com CADDY_EMAIL='not-an-address{{' \
+  STUB_ENV_FILE="$work_dir/stub-env"
+if grep -q '^CADDY_EMAIL=' "$work_dir/stub-env" 2>/dev/null; then
+  fail "guard passed the unused address through in internal mode"
+else
+  pass
+fi
 
 # 6. The suite must never stage into a caller-supplied git repository.
 caller="$work_dir/caller"
@@ -412,6 +480,10 @@ if [ "\$1" = "image" ] && [ "\$2" = "inspect" ] && [ -n "\${FAKE_INSPECT:-}" ]; 
   cat "\$FAKE_INSPECT"
   exit 0
 fi
+if [ "\$1" = "compose" ] && [ "\$2" = "version" ] && [ -n "\${FAKE_COMPOSE_FAIL:-}" ]; then
+  printf '[FAIL] docker compose: shimmed version query failure\n' >&2
+  exit 1
+fi
 if [ "\$1" = "compose" ] && [ "\$2" = "version" ] && [ -n "\${FAKE_COMPOSE_VERSION:-}" ]; then
   printf '%s\n' "\$FAKE_COMPOSE_VERSION"
   exit 0
@@ -424,6 +496,10 @@ chmod 755 "$work_dir/bin/docker"
 # binary and no image.
 expect_env_result "an older Compose is refused before rendering" 1 \
   "older than the required 2.24" "PATH=$work_dir/bin:$PATH" "FAKE_COMPOSE_VERSION=2.23.0"
+
+# A failed version query is an unavailable Compose, not an old one.
+expect_env_result "an unavailable Compose is reported, not guessed" 1 \
+  "docker compose is not available" "PATH=$work_dir/bin:$PATH" "FAKE_COMPOSE_FAIL=1"
 
 healthcheck_probe='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
 make_inspect() {

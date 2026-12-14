@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: privacyIDEA is reachable only on the host loopback interface
-Every operator-facing compose file in this repository SHALL publish the privacyIDEA service's plain-HTTP container port on `127.0.0.1` only, so a stack started as documented cannot serve credentials or tokens in the clear on a network interface. A publish beyond loopback SHALL require an operator-written override file that the repository does not track, and the repository SHALL document that override as the one deliberate way to accept the risk.
+Every operator-facing compose file in this repository SHALL publish the privacyIDEA service's plain-HTTP container port on `127.0.0.1` only, so a stack started as documented cannot serve credentials or tokens in the clear on a network interface. A publish beyond loopback SHALL require an operator-written override file the repository does not track, documented as the one deliberate way to accept the risk.
 
 #### Scenario: The development stack publishes privacyIDEA on loopback
 - **WHEN** `docker compose config` renders `docker-compose.yml` without a profile, and again with the `tls` profile enabled
@@ -16,6 +16,13 @@ Every operator-facing compose file in this repository SHALL publish the privacyI
 #### Scenario: The documented override is the only broad publish
 - **WHEN** an operator reads the published deployment documentation
 - **THEN** it shows the `compose.override.yaml` `ports: !override` form as the only way to publish privacyIDEA beyond loopback, states that doing so serves credentials in the clear, states that the file is the operator's own and untracked, and states the Compose version the replacement requires and what an older version does instead
+
+### Requirement: The host-only guarantee is stated with its daemon conditions
+The deployment documentation's startup prerequisites SHALL state the Docker Engine version and the network conditions under which a loopback publish keeps the port off the network, so an operator on an older Engine is never told the stack is protected.
+
+#### Scenario: The host-only guarantee names its daemon condition
+- **WHEN** an operator reads the deployment documentation's startup prerequisites
+- **THEN** it states that the guarantee needs Docker Engine 28.0.0 or newer, because older releases let hosts on the same L2 segment reach ports published to localhost, and that no direct routing to the container network may be enabled
 
 ### Requirement: The tls profile adds a TLS-terminating proxy service
 The development stack SHALL provide an optional `caddy` service gated by the `tls` compose profile, so enabling the profile adds a TLS-terminating reverse proxy in front of `pi` while the default stack is unchanged. The proxy SHALL run an image pinned by digest, SHALL read its site configuration from a tracked `Caddyfile` and its operator values from `caddy.env`, and SHALL publish only its client-facing host ports 80 and 443.
@@ -37,7 +44,7 @@ The development stack SHALL provide an optional `caddy` service gated by the `tl
 - **THEN** it states that a publicly resolvable site obtains a public ACME certificate, that an internal deployment selects the local CA by mode, and that the local CA's root certificate must be distributed to clients that are not on the host
 
 ### Requirement: The proxy network's range avoids the daemon's default pools
-The proxy's compose network SHALL use a fixed range outside Docker's built-in default address pools, and SHALL keep the proxy's fixed address outside the network's dynamic allocation range, so joining the network cannot collide with a bridge the daemon allocated on its own. Because privacyIDEA joins the network whether or not the profile is enabled, a range that overlaps a built-in pool SHALL NOT be accepted.
+The proxy's compose network SHALL use a fixed range outside Docker's built-in default address pools, and SHALL keep the proxy's fixed address outside the network's dynamic allocation range. Because privacyIDEA joins the network whether or not the profile is enabled, a range that overlaps a built-in pool SHALL NOT be accepted.
 
 #### Scenario: The range is outside the built-in pools
 - **WHEN** the proxy's compose network declaration is read
@@ -50,6 +57,13 @@ The proxy's compose network SHALL use a fixed range outside Docker's built-in de
 #### Scenario: The trust value is the fixed address
 - **WHEN** the deployment documentation names the value for `Override Authorization Clients`
 - **THEN** it is the same address the compose file assigns to the proxy, not a range
+
+### Requirement: A range collision is documented with its remedy
+The deployment documentation SHALL name the proxy's range, the daemon's collision error, both causes of a collision — another copy of this stack and a host network already using the subnet — and the ordered remedy that changes the subnet, the dynamic range and the fixed address together and updates the trust value before admitting traffic.
+
+#### Scenario: A collision names how to resolve it
+- **WHEN** a second copy of the stack, or a host network on the same subnet, holds `10.95.0.0/24` and a start refuses
+- **THEN** the documentation names the daemon's `Pool overlaps with other one on this address space` error, both causes, and the ordered renumber that includes the trust-value update
 
 ### Requirement: The proxy holds no capabilities and reaches privacyIDEA over one network
 The proxy SHALL declare `cap_drop: ["ALL"]`, no `cap_add` and `no-new-privileges`, SHALL keep its state in the proxy's own volumes, and SHALL bind only container ports above the privileged range, so the process needs no Linux capability whatever user it runs as. It SHALL reach `pi` over one compose network whose address range the repository fixes, without `pi` becoming reachable through a published port.
@@ -154,11 +168,11 @@ The stack SHALL NOT set privacyIDEA's `Override Authorization Clients` setting i
 - **THEN** the documentation says to remove the proxy's entry from `Override Authorization Clients` before the address is reused, keeping the entries that were there before and clearing the field if it was previously empty, because Compose never wrote that value
 
 ### Requirement: Admission into the TLS profile is verified before traffic
-Before a deployment admits traffic the operator SHALL confirm that only privacyIDEA and the proxy are attached to the proxy's network, that the proxy alone holds the fixed address, and that a known remote client's effective policy and audit address match the expected client, keeping access closed if any fails. Adding the trust entry SHALL preserve unrelated entries; revocation SHALL be confirmed, overlapping entries and ranges included.
+Before a deployment admits general traffic the operator SHALL keep ingress closed and verify, in order: that only privacyIDEA and the proxy are attached to the proxy's network and the proxy alone holds the fixed address; a narrowly scoped grant that preserves unrelated entries; and a known remote client's effective policy and audit address from an allowed test client. Only then SHALL general ingress be opened.
 
-#### Scenario: The three admission checks precede the trust entry
+#### Scenario: The admission checks run in order with ingress closed
 - **WHEN** an operator follows the deployment documentation to enable the profile
-- **THEN** it requires the attachment check, the address-ownership check and the known-remote-client policy-and-audit check before the trust entry is applied, and keeps traffic closed while any of them is unconfirmed
+- **THEN** it requires the network-membership and address-ownership checks with general ingress closed, then the narrowly scoped grant, then the known-remote-client policy-and-audit check, and only then opening general ingress
 
 #### Scenario: Attribution that collapses to a proxy or gateway keeps access closed
 - **WHEN** the known remote client's effective policy or audit address is the proxy or a gateway rather than the client
@@ -167,6 +181,13 @@ Before a deployment admits traffic the operator SHALL confirm that only privacyI
 #### Scenario: Adding the entry preserves unrelated grants
 - **WHEN** the setting already holds entries and the proxy's address is added
 - **THEN** the documented procedure keeps those entries and adds the proxy's address, including for an operator whose field is not empty
+
+### Requirement: A failed admission check is revoked, not kept
+When an admission check fails the operator SHALL revoke the grant just added and keep general ingress closed. Revocation SHALL be confirmed before an address is released, overlapping entries and ranges included.
+
+#### Scenario: A failed admission check revokes the grant
+- **WHEN** the known-remote-client check fails after the grant has been added
+- **THEN** the documentation requires revoking the grant just added and keeping general ingress closed
 
 #### Scenario: Revocation is confirmed before release
 - **WHEN** the proxy is retired, its address reassigned, or its ownership is uncertain
@@ -251,19 +272,22 @@ The declared compose hardening check SHALL refuse a Compose older than the versi
 - **THEN** it exits non-zero naming the floor and the reason, before it renders any file
 
 ### Requirement: Retiring the TLS proxy is an ordered operation
-The deployment documentation SHALL give the retirement as ordered steps: remove the trust entry, remove only the proxy and keep its volumes, undo any broad override and restore the base URL, recreate privacyIDEA, then verify that only `127.0.0.1:8080` remains. It SHALL state that the project's network survives removal until removed explicitly, and that reverting the compose file reopens plain HTTP unless the loopback binding is kept.
+The deployment documentation SHALL give the retirement as ordered steps: remove the trust entry, remove only the proxy and keep its volumes, undo any broad override and restore the base URL, recreate privacyIDEA, then verify that only `127.0.0.1:8080` remains.
 
 #### Scenario: The retirement steps are ordered
 - **WHEN** an operator reads the retirement procedure
 - **THEN** the trust entry is removed before the proxy is stopped, the proxy is removed without stopping unrelated services, its volumes are kept, and the verification of loopback-only with no proxy listener is the last step
 
-#### Scenario: The network outlives the service
-- **WHEN** the proxy service is removed and the profile disabled
-- **THEN** the documentation states that the project's network survives until it is removed explicitly, so a renumbered range is not left occupying the old one
-
 #### Scenario: A full revert reopens plain HTTP
 - **WHEN** an operator reverts the compose file instead of retiring only the proxy
 - **THEN** the documentation states that plain HTTP is served on every interface again unless the loopback binding is retained
+
+### Requirement: The project network follows privacyIDEA's membership
+privacyIDEA keeps its membership of the project network in every profile state, so the network exists whenever the stack runs and cannot be removed while privacyIDEA is attached. The documentation SHALL give the steps that detach privacyIDEA, recreate it and then remove the network when the range must be freed or renumbered.
+
+#### Scenario: The project network follows privacyIDEA's membership
+- **WHEN** the proxy service is removed and the profile disabled
+- **THEN** the documentation states that the network remains because privacyIDEA is still attached, that removing it then fails with active endpoints, and the ordered steps to detach privacyIDEA, recreate it and remove the network when the range must be freed or renumbered
 
 ## MODIFIED Requirements
 

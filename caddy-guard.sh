@@ -29,17 +29,19 @@ only_bytes() {
 }
 
 # A whole DNS name: labels of 1-63 ASCII letters, digits or interior hyphens,
-# never an IP literal, no empty label, at most 239 characters in total. The
-# bound is below the DNS maximum of 253 because the pinned proxy names its
-# certificate-issuance lock issue_cert_<host>.lock, and a file name stops at 255
-# bytes: a longer name starts, redirects, and never obtains a certificate.
+# never an IP literal, no empty label, at most the length the caller passes. The
+# site name is bounded at 239, below the DNS maximum of 253, because the pinned
+# proxy names its certificate-issuance lock issue_cert_<host>.lock and a file
+# name stops at 255 bytes: a longer name starts, redirects, and never obtains a
+# certificate. The mailbox's domain names no certificate lock, so it is held to
+# the DNS maximum instead.
 check_dns() {
 	[ "$2" != "" ] || refuse "$1" "is empty"
 	case "$2" in
 		*[!0-9.]*) ;;
 		*) refuse "$1" "is an IP literal" ;;
 	esac
-	[ "${#2}" -le 239 ] || refuse "$1" "is longer than 239 characters"
+	[ "${#2}" -le "$3" ] || refuse "$1" "is longer than $3 characters"
 	case "$2" in
 		.*|*.|*..*) refuse "$1" "has an empty label" ;;
 	esac
@@ -62,7 +64,7 @@ mode="${CADDY_MODE:-}"
 mail="${CADDY_EMAIL:-}"
 
 only_bytes CADDY_HOST "$host" 'A-Za-z0-9.-' 'letters, digits, dot and hyphen'
-check_dns CADDY_HOST "$host"
+check_dns CADDY_HOST "$host" 239
 
 case "$mode" in
 	internal|acme|staging) ;;
@@ -93,7 +95,7 @@ else
 		*.*) ;;
 		*) refuse CADDY_EMAIL "has a domain without a dot" ;;
 	esac
-	check_dns CADDY_EMAIL "$mail_domain"
+	check_dns CADDY_EMAIL "$mail_domain" 253
 fi
 
 exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile

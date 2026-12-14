@@ -13,7 +13,9 @@
 # Requires Docker Compose 2.24 or newer: the proxy in the root file declares the
 # optional `env_file` long form, which 2.19 and 2.23 reject at load with
 # `services.caddy.env_file.0 must be a string` (measured at exit 15), and
-# `config --format json` arrived in 2.19. Rendering does not open the secret
+# `config --format json` arrived in 2.19. 2.24 omits the implicit secret `target`
+# that later releases render, so an absent target is read as `/run/secrets/<source>`
+# and the same assertions pass on both. Rendering does not open the secret
 # files, and the generation cases run only in a temporary copy, so the
 # repository never gains a secret file.
 #
@@ -181,8 +183,10 @@ check_secret_files() {
   fi
 }
 
-# Compare one grant's rendered target exactly. The rendered target field itself
-# is compared: an absent, null or non-string target is a failure, never a reason
+# Compare one grant's rendered target. Compose renders the implicit default
+# target explicitly from 2.26 on; 2.24 omits the key for the same grant, so an
+# absent target means `/run/secrets/<source>` and is accepted, while a present
+# non-string or different target is a failure, never a reason
 # to fall back to the default path.
 expect_grant_target() {
   local file="$1"
@@ -193,8 +197,8 @@ expect_grant_target() {
   if ! jq -e --arg svc "$service" --arg src "$source" --arg expected "/run/secrets/$source" '
     [.services[$svc].secrets[]? | select(.source == $src) | .target] as $targets
     | ($targets | length) == 1
-      and (($targets[0] | type) == "string")
-      and ($targets[0] == $expected)
+      and (($targets[0] == null)
+           or (($targets[0] | type) == "string" and $targets[0] == $expected))
   ' "$rendered" >/dev/null 2>&1; then
     fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
     return 1
@@ -395,12 +399,16 @@ check_diagnostics() {
     "$file: service 'pi' variable 'PI_PEPPER_FILE' should be '/run/secrets/pi_pepper', got a different value" \
     expect_env_path "$file" "$rendered" pi PI_PEPPER_FILE /run/secrets/pi_pepper
 
-  # A rendered grant with no target, or a non-string target, must fail rather
-  # than fall back to the default path.
+  # An absent target is the documented default. Compose 2.24 omits the key for
+  # the same grant 2.26 renders as '/run/secrets/<source>', so it passes; a
+  # non-string target is still a failure.
   printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password"}],"environment":{}}}}' >"$tmp/absent.json"
-  expect_exact_failure "a grant with no rendered target" \
-    "$tmp/absent.json: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'" \
-    expect_grant_target "$tmp/absent.json" "$tmp/absent.json" pi pi_admin_password
+  if ( expect_grant_target "$tmp/absent.json" "$tmp/absent.json" pi pi_admin_password ) \
+      >"$tmp/absent.out" 2>"$tmp/absent.err"; then
+    pass
+  else
+    fail "an absent rendered target was rejected instead of treated as '/run/secrets/pi_admin_password'"
+  fi
 
   printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password","target":12}],"environment":{}}}}' >"$tmp/nonstring.json"
   expect_exact_failure "a grant with a non-string rendered target" \
