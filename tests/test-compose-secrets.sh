@@ -31,39 +31,36 @@ staging_unowned_refusal="[ERROR] secrets/.make is not owned by make secrets. Ref
 
 # Run a command under a wall-clock bound without depending on GNU timeout, so a
 # regression that blocks on a non-regular marker fails the check instead of
-# hanging it. The command runs in its own process group through bash job control
-# and the timeout signals that whole group, so a blocked recipe that has spawned
-# a child leaves no descendant running after the bound. With job control on,
-# `wait` also returns when the job merely stops, so the bound stays in force until
-# the command actually terminates: the stopped group is left to the watchdog.
+# hanging it. The command runs in its own process group through bash job control,
+# the helper itself enforces the bound by polling, and on expiry it signals that
+# whole group, so a blocked recipe that has spawned a child leaves no descendant
+# running. No separate watchdog process exists, so no wait can outlive the bound: a
+# stopped, re-stopped or self-resumed command is still terminated when it expires.
 run_bounded() {
   local limit="$1"
   shift
-  local pid watcher rc had_monitor=0
+  local pid rc had_monitor=0 ticks i=0
 
   case "$-" in
     *m*) had_monitor=1 ;;
   esac
+  ticks=$((limit * 20))
   set -m
   "$@" &
   pid=$!
-  ( sleep "$limit"; kill -9 -"$pid" 2>/dev/null ) &
-  watcher=$!
-  wait "$pid"
-  rc=$?
-  while kill -0 "$pid" 2>/dev/null; do
-    wait "$watcher" 2>/dev/null
-    wait "$pid" 2>/dev/null
-    rc=$?
-    kill -0 "$pid" 2>/dev/null || break
-    kill -9 -"$pid" 2>/dev/null
-    sleep 0.05
-  done
-  if kill -0 "$watcher" 2>/dev/null; then
-    kill -9 -"$watcher" 2>/dev/null
-    wait "$watcher" 2>/dev/null
-  fi
+  # The command's own process group is fixed at the fork, so the caller's monitor
+  # mode is restored immediately: a group killed by the bound is then not announced
+  # on the check's stderr.
   [ "$had_monitor" -eq 1 ] || set +m
+  while [ "$i" -lt "$ticks" ] && kill -0 "$pid" 2>/dev/null; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  if kill -0 -"$pid" 2>/dev/null; then
+    kill -9 -"$pid" 2>/dev/null
+  fi
+  wait "$pid" 2>/dev/null
+  rc=$?
   return "$rc"
 }
 
@@ -96,14 +93,19 @@ mode_of() {
 }
 
 # A lock may only be called empty when its enumeration succeeded and returned no
-# entry. The listing is preserved as bytes in a scratch file rather than through
-# command substitution, which would strip a trailing-newline entry to nothing.
-# Prints the refusal diagnostic and returns non-zero otherwise. The message names
-# what was observed and never a secret value.
+# entry. The listing is preserved as bytes in a per-call scratch file rather than
+# through command substitution, which would strip a trailing-newline entry to
+# nothing, and never in a path shared between calls. Prints the refusal diagnostic
+# and returns non-zero otherwise. The message names what was observed and never a
+# secret value.
 assert_lock_empty() {
   local dir="$1"
-  local listing_file="$work_dir/lock-listing.$$"
+  local listing_file
 
+  if ! listing_file="$(mktemp "$work_dir/lock-listing.XXXXXX")"; then
+    printf 'the lock could not be enumerated, so its contents are unobserved'
+    return 1
+  fi
   if ! ls -A "$dir" >"$listing_file" 2>/dev/null; then
     rm -f "$listing_file"
     printf 'the lock could not be enumerated, so its contents are unobserved'
@@ -448,102 +450,163 @@ check_diagnostics() {
     expect_grant_target "$tmp/nonstring.json" "$tmp/nonstring.json" pi pi_admin_password
 }
 
-# Poll for the bounded command's whole process group to disappear: no recorded
-# member and nothing else left in the group it led. Returns non-zero when a member
-# outlives the poll.
+# Poll for the bounded command's process group to disappear. The group id is the
+# only identity used, so every member the command started is observed, recorded or
+# not, and no numeric PID is ever signalled.
 bounded_group_gone() {
-  local top_pid="$1"
-  local child_pid="$2"
+  local pgid="$1"
   local i=0
 
-  while :; do
-    if ! kill -0 "$top_pid" 2>/dev/null && ! kill -0 "$child_pid" 2>/dev/null; then
-      if ! kill -0 -"$top_pid" 2>/dev/null; then
-        return 0
-      fi
-    fi
+  while kill -0 -"$pgid" 2>/dev/null; do
     [ "$i" -lt 100 ] || return 1
     sleep 0.05
     i=$((i + 1))
   done
+  return 0
 }
 
-# Report one bounded-command case: the helper must fail, and it must fail only
-# after the wall-clock bound expires, and it must leave nothing of the command's
-# group running. A status-only check would pass vacuously, because a stopped job
-# also returns non-zero (147).
+# Terminate what is left of the bounded command's process group. The group id is
+# verified immediately before the single group signal, and no recorded PID is ever
+# signalled on its own, so a numeric pid that may have been reused cannot receive
+# the signal.
+reap_bounded_group() {
+  local pgid="$1"
+  local i=0
+
+  kill -0 -"$pgid" 2>/dev/null || return 0
+  kill -9 -"$pgid" 2>/dev/null
+  while kill -0 -"$pgid" 2>/dev/null && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  kill -0 -"$pgid" 2>/dev/null && return 1
+  return 0
+}
+
+# Remove what is left of a bounded-command fixture. When the command led its own
+# group, the group id is the only identity signalled; the recorded-PID fallback is
+# reached only when the helper failed to give the command its own group, which no
+# passing path allows.
+cleanup_bounded_fixture() {
+  local top_pid="$1"
+  local child_pid="$2"
+  local leader="$3"
+
+  if [ "$leader" = "yes" ]; then
+    reap_bounded_group "$top_pid"
+    return
+  fi
+  if kill -0 "$top_pid" 2>/dev/null; then
+    kill -9 "$top_pid" 2>/dev/null
+  fi
+  if kill -0 "$child_pid" 2>/dev/null; then
+    kill -9 "$child_pid" 2>/dev/null
+  fi
+}
+
+# Report one bounded-command case: the helper must have run the command in its own
+# process group, must fail, must not return before the bound expires, and must
+# leave nothing of that group running. A status-only check would pass vacuously,
+# because a stopped job also returns non-zero (147), and a group probe alone would
+# pass vacuously if the command never led its own group. Every diagnostic runs the
+# same cleanup first, so a timing failure never leaves the fixture behind.
 expect_bounded_timeout() {
   local label="$1"
   local limit="$2"
   local rc="$3"
   local elapsed="$4"
-  local top_pid="$5"
-  local child_pid="$6"
-  local survivor
+  local prefix="$5"
+  local top_pid child_pid leader problem=""
+
+  top_pid="$(cat "$prefix-top.pid" 2>/dev/null || true)"
+  child_pid="$(cat "$prefix-child.pid" 2>/dev/null || true)"
+  leader="$(cat "$prefix-leader" 2>/dev/null || true)"
 
   if [ -z "$top_pid" ] || [ -z "$child_pid" ]; then
     fail "run_bounded: $label did not record its process tree, so the timeout case is unobserved"
     return
+  elif [ "$leader" != "yes" ]; then
+    problem="$label did not run in its own process group, so the group bound is unobserved"
   elif [ "$rc" -eq 0 ]; then
-    fail "run_bounded: $label returned success instead of being timed out"
-    return
+    problem="$label returned success instead of being timed out"
   elif [ "$elapsed" -lt "$limit" ]; then
-    fail "run_bounded: $label returned after ${elapsed}s, before the ${limit}s bound expired"
-    return
+    problem="$label returned after ${elapsed}s, before the ${limit}s bound expired"
+  elif ! bounded_group_gone "$top_pid"; then
+    problem="the timeout left the bounded process group $top_pid alive after $label"
   fi
 
-  if bounded_group_gone "$top_pid" "$child_pid"; then
+  if [ -z "$problem" ]; then
     pass
     return
   fi
-
-  # Clean up only a group just observed to have a live member: never signal a
-  # recorded PID that is already gone, because another process may own it by then.
-  if kill -0 "$top_pid" 2>/dev/null; then
-    survivor="the bounded command $top_pid"
-  elif kill -0 "$child_pid" 2>/dev/null; then
-    survivor="the spawned child $child_pid"
-  else
-    survivor="a member of the bounded process group $top_pid"
-  fi
-  if kill -0 "$top_pid" 2>/dev/null || kill -0 "$child_pid" 2>/dev/null || kill -0 -"$top_pid" 2>/dev/null; then
-    kill -9 -"$top_pid" 2>/dev/null
-  fi
-  fail "run_bounded: the timeout left $survivor alive after $label"
+  cleanup_bounded_fixture "$top_pid" "$child_pid" "$leader"
+  fail "run_bounded: $problem"
 }
 
 # The helper's timeout bounds the whole process tree, not only the shell it
-# started: a command that blocks, or one that stops itself, must not return before
-# the bound expires or leave a member of its group running, and the check must
-# still run its later cases afterwards.
+# started: a command that blocks, that stops itself, or that stops and resumes
+# itself must not return before the bound expires or leave a member of its group
+# running, and the check must still run its later cases afterwards.
 check_bounded_timeout() {
   local work="$1"
-  local top_pid child_pid rc start elapsed
+  local top_pid child_pid rc start elapsed i resumed_job
 
   # A blocked command that spawned a child: the fixture blocks by waiting for the
-  # recorded child, so the group holds exactly the two processes observed here.
-  rm -f "$work/bounded-top.pid" "$work/bounded-child.pid"
+  # recorded child, so the group holds exactly the two processes observed here. It
+  # records whether it leads its own process group, because the group probe below is
+  # meaningless without that.
+  rm -f "$work/bounded-top.pid" "$work/bounded-child.pid" "$work/bounded-leader"
   start=$SECONDS
-  run_bounded 2 sh -c 'echo $$ >"$1"; sleep 60 & echo $! >"$2"; wait' \
-    sh "$work/bounded-top.pid" "$work/bounded-child.pid" >/dev/null 2>&1
+  run_bounded 2 sh -c 'echo $$ >"$1"; if kill -0 -$$ 2>/dev/null; then echo yes >"$3"; else echo no >"$3"; fi; sleep 60 & echo $! >"$2"; wait' \
+    sh "$work/bounded-top.pid" "$work/bounded-child.pid" "$work/bounded-leader" >/dev/null 2>&1
   rc=$?
   elapsed=$((SECONDS - start))
-  top_pid="$(cat "$work/bounded-top.pid" 2>/dev/null || true)"
-  child_pid="$(cat "$work/bounded-child.pid" 2>/dev/null || true)"
-  expect_bounded_timeout "a blocked command" 2 "$rc" "$elapsed" "$top_pid" "$child_pid"
+  expect_bounded_timeout "a blocked command" 2 "$rc" "$elapsed" "$work/bounded"
 
-  # A command that stops itself: with job control on, `wait` returns at the stop,
-  # so the helper must keep the bound in force instead of returning early with the
-  # group still stopped.
-  rm -f "$work/stopped-top.pid" "$work/stopped-child.pid"
+  # A command that stops itself: the bound must stay in force instead of returning
+  # early with the group still stopped.
+  rm -f "$work/stopped-top.pid" "$work/stopped-child.pid" "$work/stopped-leader"
   start=$SECONDS
-  run_bounded 2 sh -c 'echo $$ >"$1"; sleep 60 & echo $! >"$2"; kill -STOP $$; wait' \
-    sh "$work/stopped-top.pid" "$work/stopped-child.pid" >/dev/null 2>&1
+  run_bounded 2 sh -c 'echo $$ >"$1"; if kill -0 -$$ 2>/dev/null; then echo yes >"$3"; else echo no >"$3"; fi; sleep 60 & echo $! >"$2"; kill -STOP $$; wait' \
+    sh "$work/stopped-top.pid" "$work/stopped-child.pid" "$work/stopped-leader" >/dev/null 2>&1
   rc=$?
   elapsed=$((SECONDS - start))
-  top_pid="$(cat "$work/stopped-top.pid" 2>/dev/null || true)"
-  child_pid="$(cat "$work/stopped-child.pid" 2>/dev/null || true)"
-  expect_bounded_timeout "a stopped command" 2 "$rc" "$elapsed" "$top_pid" "$child_pid"
+  expect_bounded_timeout "a stopped command" 2 "$rc" "$elapsed" "$work/stopped"
+
+  # A command that stops itself and is resumed immediately must still be bounded:
+  # the helper polls the group and terminates it when the bound expires, instead of
+  # waiting on a job whose state can change under it. The case is polled from the
+  # outside, so a regression that reintroduces a blocking wait fails here instead of
+  # hanging the check.
+  rm -f "$work/resumed-top.pid" "$work/resumed-child.pid" "$work/resumed-leader" "$work/resumed.result"
+  (
+    start=$SECONDS
+    run_bounded 2 sh -c 'echo $$ >"$1"; if kill -0 -$$ 2>/dev/null; then echo yes >"$3"; else echo no >"$3"; fi; sleep 60 & echo $! >"$2";
+      ( while :; do kill -CONT $$ 2>/dev/null || exit 0; done ) &
+      kill -STOP $$; wait' \
+      sh "$work/resumed-top.pid" "$work/resumed-child.pid" "$work/resumed-leader" >/dev/null 2>&1
+    rc=$?
+    printf '%s %s' "$rc" "$((SECONDS - start))" >"$work/resumed.result"
+  ) &
+  resumed_job=$!
+  i=0
+  while [ ! -e "$work/resumed.result" ] && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  if [ ! -e "$work/resumed.result" ]; then
+    fail "run_bounded: a stopped and self-resumed command blocked past the bound"
+    kill -9 "$resumed_job" 2>/dev/null
+    wait "$resumed_job" 2>/dev/null
+    top_pid="$(cat "$work/resumed-top.pid" 2>/dev/null || true)"
+    child_pid="$(cat "$work/resumed-child.pid" 2>/dev/null || true)"
+    if [ -n "$top_pid" ] && [ -n "$child_pid" ]; then
+      cleanup_bounded_fixture "$top_pid" "$child_pid" "$(cat "$work/resumed-leader" 2>/dev/null || true)"
+    fi
+  else
+    read -r rc elapsed <"$work/resumed.result"
+    expect_bounded_timeout "a stopped and self-resumed command" 2 "$rc" "$elapsed" "$work/resumed"
+  fi
 
   if run_bounded 20 sh -c 'exit 0' >/dev/null 2>&1; then
     pass
@@ -560,7 +623,7 @@ check_generation() {
   local work="$1"
   local snapshot="$2"
   local dir="$work/secrets"
-  local id recipe unchanged remaining real_mkdir lock_problem
+  local id recipe unchanged remaining real_mkdir lock_problem real_ls entry_job i
 
   mkdir -p "$snapshot"
 
@@ -757,6 +820,50 @@ SHIM
   lock_problem="$(assert_lock_empty "$work/newline-lock/.lock" 2>/dev/null || true)"
   if [ "$lock_problem" != "a refused contender wrote inside the empty lock" ]; then
     fail "empty-lock assertion: a lock holding an entry named a newline was not refused as a written entry"
+  else
+    pass
+  fi
+
+  # Two overlapping calls must never share one listing file. The entry call holds
+  # its enumeration until the empty call has finished, which is exactly the window
+  # in which a shared path would be removed from under it.
+  mkdir -p "$work/overlap-shims" "$work/overlap-empty/.lock" "$work/overlap-entry/.lock"
+  : >"$work/overlap-entry/.lock/"$'\n'
+  real_ls="$(command -v ls)"
+  cat >"$work/overlap-shims/ls" <<'SHIM'
+#!/usr/bin/env bash
+if [ -n "${OVERLAP_ENTERED:-}" ]; then
+  : >"$OVERLAP_ENTERED"
+  i=0
+  while [ ! -e "$OVERLAP_DONE" ] && [ "$i" -lt 200 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+fi
+exec "$OVERLAP_REAL_LS" "$@"
+SHIM
+  chmod +x "$work/overlap-shims/ls"
+  (
+    PATH="$work/overlap-shims:$PATH" OVERLAP_ENTERED="$work/overlap-entered" \
+      OVERLAP_DONE="$work/overlap-done" OVERLAP_REAL_LS="$real_ls" \
+      assert_lock_empty "$work/overlap-entry/.lock" >/dev/null 2>&1
+    printf '%s' "$?" >"$work/overlap-entry.rc"
+  ) &
+  entry_job=$!
+  i=0
+  while [ ! -e "$work/overlap-entered" ] && [ "$i" -lt 100 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+  if ! assert_lock_empty "$work/overlap-empty/.lock" >/dev/null 2>&1; then
+    fail "empty-lock assertion: the readable empty lock failed while a second call overlapped"
+  else
+    pass
+  fi
+  : >"$work/overlap-done"
+  wait "$entry_job" 2>/dev/null
+  if [ "$(cat "$work/overlap-entry.rc" 2>/dev/null)" = "0" ]; then
+    fail "empty-lock assertion: an overlapping call accepted a lock holding a newline-named entry"
   else
     pass
   fi
