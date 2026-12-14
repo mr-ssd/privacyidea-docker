@@ -34,7 +34,7 @@ Scenarios covered: all `maintenance-scheduler` scenarios, as the runtime evidenc
 
 - [x] 3.2 Add the declared `checks:` entry `pi-cron` with `run: bash tests/test-pi-cron.sh` to `openspec/config.yaml`, after `compose-secrets`, with no shell metacharacter, and refresh that file's `context:` block: the image description gains the scheduler role and the shared render, the pull-request CI list gains the new step, and the structure-test paragraph gains the script and the role-selection assertion. Verify: reading the file shows the entry and a context block that matches the entrypoint and `.github/workflows/ci.yml`, and `bash tools/openspec/run.sh validate --all --strict` passes.
 
-- [ ] 3.3 Add the check to `.github/workflows/ci.yml` as a step in the existing `Test amd64` / `Test arm64` matrix job, after `Enckey canary test` and before `Assert installed privacyIDEA version`, running `bash tests/test-pi-cron.sh` with `IMAGE=privacyidea:test` so it reuses the image that job builds and adds no second build or job. Verify: `actionlint` is clean, the step is present in that job, and it is green on the pull request with its Docker output.
+- [x] 3.3 Add the check to `.github/workflows/ci.yml` as a step in the existing `Test amd64` / `Test arm64` matrix job, after `Enckey canary test` and before `Assert installed privacyIDEA version`, running `bash tests/test-pi-cron.sh` with `IMAGE=privacyidea:test` so it reuses the image that job builds and adds no second build or job. Verify: `actionlint` is clean, the step is present in that job, and it is green on the pull request with its Docker output.
 
 ## 4. Operator and contributor documentation
 
