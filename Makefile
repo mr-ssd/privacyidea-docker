@@ -165,7 +165,7 @@ cleanup-secrets: ## Delete the generated secret files, including operator-provid
 	echo "cleanup-secrets: removed the seven $$dir files and its own staging and lock temporaries"
 
 cleanup: ## Stop the dev stack, keeping containers, volumes and secret files
-	@docker compose -f docker-compose.yml stop pi pi-db
+	@docker compose -f docker-compose.yml stop pi pi-cron pi-db
 
 test: ## Run container-structure-test against the built image
 	container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml

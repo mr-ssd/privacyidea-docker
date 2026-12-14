@@ -11,8 +11,14 @@ context: |
   Python base (Dockerfile) and runs as the unprivileged `nobody` user with the
   `tini` entrypoint and `/data/privacyidea` as its data volume; the image
   declares port 8080. Runtime configuration is driven by `PI_*` environment
-  variables rendered by the bootstrap scripts under `rootfs/`. After the
-  configuration script returns and before the gunicorn `exec`, the entrypoint
+  variables rendered by the bootstrap scripts under `rootfs/`. The same image
+  provides a second role: when `PI_CRON_MODE` is exactly `true` the entrypoint
+  skips the hooks, mount copy, bootstrap and canary and runs the maintenance
+  scheduler `rootfs/usr/local/bin/pi-cron.py` instead of gunicorn. The
+  scheduler reuses the web role's configuration render (secret resolution,
+  database-URI assembly and template render) without bootstrapping, and it
+  reads the same `pi.cfg` and secret files. After the configuration script
+  returns and before the gunicorn `exec` on the web path, the entrypoint
   records an encryption-key canary in the privacyIDEA configuration table and
   verifies it, refusing to start when the configured key does not match the
   database.
@@ -23,7 +29,7 @@ context: |
     make run      # build and create secrets, then docker compose up --no-build pi
     make push     # docker push $(IMAGE):$(IMAGE_TAG)
     make secrets  # create missing or empty files under the ignored secrets/
-    make cleanup  # stop the compose pi and pi-db containers, keeping volumes and secrets
+    make cleanup  # stop the compose pi, pi-cron and pi-db containers, keeping volumes and secrets
     make cleanup-secrets  # delete the seven secrets/ files
 
   Pull-request CI, all on GitHub-hosted ubuntu-24.04 or ubuntu-24.04-arm
@@ -38,6 +44,10 @@ context: |
     - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
     - bash tests/test-enckey-canary.sh (canary exit-status contract; starts
       containers from the already-built privacyidea:test image)
+    - bash tests/test-pi-cron.sh (scheduler runtime contract: startup,
+      single-instance refusal and takeover, timeout, both stop outcomes,
+      readiness refusals, audit rotation and the scheduler's render/secret
+      refusals; starts containers from the already-built privacyidea:test image)
     - an installed privacyIDEA version assertion
 
   Image metadata, users, files, permissions and selected runtime configuration
@@ -46,9 +56,12 @@ context: |
   /data/privacyidea, the default PI_* values and the `nobody` user; file and
   command tests assert the bootstrap scripts, the enckey canary script (path,
   permissions, compilation, usage exit status and its ordering before both
-  gunicorn exec lines), the virtualenv binaries, a writable data directory,
-  stdout logging and the audit module override. The canary check reads IMAGE
-  (default privacyidea:test) and does not build the image, so
+  gunicorn exec lines), the scheduler script (path, permissions, compilation),
+  the entrypoint's `PI_CRON_MODE` role selection before mount selection and the
+  hooks (with the web role still keeping both gunicorn exec lines and the
+  default empty value), the virtualenv binaries, a writable data directory,
+  stdout logging and the audit module override. The canary and scheduler
+  checks read IMAGE (default privacyidea:test) and do not build the image, so
   `make build IMAGE=privacyidea IMAGE_TAG=test` must run first.
 
   Deployment: the container persists state in /data/privacyidea (SQLite by
@@ -93,5 +106,7 @@ checks:
     run: bash tests/test-release-input.sh
   - name: compose-secrets
     run: bash tests/test-compose-secrets.sh
+  - name: pi-cron
+    run: bash tests/test-pi-cron.sh
   - name: enckey-canary
     run: bash tests/test-enckey-canary.sh

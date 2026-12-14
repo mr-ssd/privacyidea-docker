@@ -6,7 +6,44 @@ set -e
 # Source the common functions used by PrivacyIDEA scripts.
 source /usr/local/bin/_privacyidea_common.sh
 
+# Start the scheduler role. It renders the same configuration the web role uses
+# but runs no hook, mount copy, bootstrap, schema upgrade or canary step, and
+# then hands off to the scheduler through exec as a direct child of tini.
+function run_cron_role {
+    local render_status=0
+
+    # Validate in a subshell first: the shared helpers exit directly on a
+    # refusal, and that exit must become the fixed scheduler refusal instead of
+    # ending this shell with their raw message. The second call runs in this
+    # shell so the resolved secrets are exported to the scheduler process.
+    if ! ( _PRIVACYIDEA_RENDER_ONLY=true . configure_privacyidea.sh ) >/dev/null 2>&1; then
+        render_status=1
+    fi
+    if [ "$render_status" -ne 0 ] || [ ! -s "${PI_CFG_DIR}/${PI_CFG_FILE}" ]; then
+        echo "[pi-cron] refused: configuration or required secret unavailable" >&2
+        exit 1
+    fi
+    _PRIVACYIDEA_RENDER_ONLY=true . configure_privacyidea.sh >/dev/null 2>&1 || {
+        echo "[pi-cron] refused: configuration or required secret unavailable" >&2
+        exit 1
+    }
+    if [ ! -s "${PI_CFG_DIR}/${PI_CFG_FILE}" ]; then
+        echo "[pi-cron] refused: configuration or required secret unavailable" >&2
+        exit 1
+    fi
+
+    export PRIVACYIDEA_CONFIGFILE="${PI_CFG_DIR}/${PI_CFG_FILE}"
+    exec /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py
+}
+
 function main {
+    # Role selection happens before the mount directory and the hooks: only the
+    # exact string "true" selects the scheduler; unset or any other value keeps
+    # the existing web path below.
+    if [ "${PI_CRON_MODE:-}" = "true" ]; then
+        run_cron_role
+    fi
+
     # Print a message indicating how to SSH into the container.
     echo "[PrivacyIDEA] To SSH into this container, run: \"docker exec -it ${HOSTNAME} /bin/bash\"."
     echo ""

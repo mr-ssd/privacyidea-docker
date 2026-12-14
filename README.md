@@ -58,6 +58,8 @@ make run
 
 `make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the privacyIDEA stack with Compose. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
 
+`make run` starts only the web role. The maintenance scheduler is the same image behind an opt-in `cron` profile and is started separately, after the web role has bootstrapped (see [Maintenance scheduler](#maintenance-scheduler-pi-cron)).
+
 > [!CAUTION]
 > The compose stack in this repository is a development and demo environment. Every credential it uses now comes from a local secret file that `make secrets` generates, but a deployment must supply its own files or use an external secret manager, never inline compose values. The credentials committed to this repository before this change are public: rotate them in your deployment.
 >
@@ -135,7 +137,7 @@ make cleanup-secrets   # delete the seven files and its own staging/lock tempora
 
 The directory is created with mode `0700` and each file with mode `0644`, so the container's `nobody` user and the WordPress PHP user can read their own mount without privileges; Compose cannot remap a file secret's mode or ownership. An existing directory must be owned by you and private (`chmod 700 secrets`). Generation and `make cleanup-secrets` share exactly one lock directory, `secrets/.lock`, that records the owning PID: a run refuses whenever it exists, live or dead, and only its owner or the operator removes it. There is no automatic staleness test and no separate recovery directory, so a lock left by an interrupted run is cleared by hand with `rm -rf secrets/.lock`. After that manual removal, `make cleanup-secrets` deletes exactly the seven files plus its own staging (`secrets/.<id>.*`) and lock `.lock.*` temporaries left by an interrupted run, and no other file. A symlink or other non-regular destination is refused.
 
-A direct `docker compose up` needs `make secrets` first, because the stack has no inline defaults. `make cleanup` stops the `pi` and `pi-db` containers but keeps the containers, volumes and secret files. After `make cleanup-secrets` or deleting `secrets/`, the retained database volumes still hold the passwords from their first initialization, so reset with `docker compose down -v` and then `make run`; regenerated files cannot authenticate against the old volumes.
+A direct `docker compose up` needs `make secrets` first, because the stack has no inline defaults. `make cleanup` stops the `pi`, `pi-cron` and `pi-db` containers but keeps the containers, volumes and secret files. After `make cleanup-secrets` or deleting `secrets/`, the retained database volumes still hold the passwords from their first initialization, so reset with `docker compose down -v` and then `make run`; regenerated files cannot authenticate against the old volumes.
 
 Production deployments must supply the files from a secret manager, or from an orchestrator that mounts each secret for the runtime identity; never commit them and never fall back to inline compose values. Rotating the credentials that were committed to this repository before this change is an operator action for each deployment, and this repository does not rewrite its git history. After replacing a secret file, recreate its consumers (for example `docker compose up -d --force-recreate pi`) so the mount points at the new file, and keep the data volumes.
 
@@ -159,6 +161,80 @@ Production deployments must supply the files from a secret manager, or from an o
 The number of workers is calculated as `GUNICORN_WORKERS_PER_CORE` × CPU cores, with a minimum of 2. If `GUNICORN_MAX_WORKERS` is set, the count is capped at that value. `GUNICORN_WEB_CONCURRENCY` overrides the whole calculation and must be greater than 0.
 
 This image pins Gunicorn 27.0.1. Since Gunicorn 27.0.0, requests with a `Transfer-Encoding` value that does not end in `chunked` (such as `identity` or `gzip` alone) receive HTTP 400, and overlong request lines receive HTTP 414 (they received 400 with 26.2.0). Valid chunked bodies and normal `Content-Length` requests still reach the application. Before promotion, follow the [proxy request check in the release runbook](docs/release-runbook.md#promotion-and-recovery).
+
+## Maintenance scheduler (`pi-cron`)
+
+The published image provides a second role: when `PI_CRON_MODE=true` the container runs the maintenance scheduler instead of gunicorn. It reads the same rendered `pi.cfg`, database settings and secret files as the web role, runs no lifecycle hook, mount copy, bootstrap, schema upgrade or canary step, and serves no HTTP port. One image, two roles.
+
+Start it only after the web role has bootstrapped, because it refuses to run any task without the web role's bootstrap marker:
+
+```console
+make run                                                    # web role only, wait until it is ready
+docker compose --profile cron up -d pi-cron                  # scheduler, after bootstrap
+```
+
+`docker compose up -d pi-cron` also starts `pi` and `pi-db` as dependencies. The service uses `volumes_from: [pi]`, which Compose treats as a startup dependency on the `pi` **container**, not on its bootstrap. A scheduler started before the bootstrap completes exits 1 with `refused: web bootstrap incomplete`; start it again after `pi` is ready. The scheduler inherits the web service's `/data/privacyidea` volume and encryption keys.
+
+`make cleanup` stops `pi-cron` with `pi` and `pi-db`. The service has a two-minute `stop_grace_period`: on `docker stop` no new task starts, a running task may finish, and the scheduler exits after it. A task still running when the two minutes end is killed with the container (exit status 137) and is reported unfinished, so only a task that finishes inside two minutes completes.
+
+### Settings
+
+| Environment Variable | Description | Default |
+| :------------------- | :---------- | :------ |
+| `PI_CRON_MODE` | `true` selects the scheduler role; any other value keeps the web role | `false` |
+| `PI_CRON_TASK_TIMEOUT` | Per-task wall-clock limit in seconds | `3600` |
+| `PI_CRON_PERIODIC_TASKS` | Enable the every-minute periodic-task run | `true` |
+| `PI_CRON_CHALLENGE_CLEANUP` | Enable the hourly challenge cleanup | `true` |
+| `PI_CRON_AUDIT_ROTATE` | Enable audit rotation | `true` |
+| `PI_CRON_AUDIT_HOUR` | Hour of day (0-23) for audit rotation | `2` |
+| `PI_CRON_AUDIT_INTERVAL` | Duration such as `6h`, `90m` or `2d`; takes precedence over `PI_CRON_AUDIT_HOUR` | (unset) |
+| `PI_CRON_AUDIT_HIGHWATERMARK` | Rotate when the audit table holds more rows than this | `50000` |
+| `PI_CRON_AUDIT_LOWWATERMARK` | Keep this many newest rows after rotation | `25000` |
+| `PI_CRON_AUDIT_AGE` | Delete audit rows older than this many days; replaces the watermarks | (unset) |
+| `PI_CRON_AUDIT_CHUNKSIZE` | Delete in chunks of this size (batch size only) | (unset) |
+| `PI_CRON_REMEMBERED_DEVICE_CLEANUP` | Enable the 03:00 remembered-device cleanup | `true` |
+| `PI_CRON_AUTHCACHE_CLEANUP` | Enable the 03:00 authentication-cache cleanup | `true` |
+| `PI_CRON_METRICS_CLEANUP` | Enable the 03:00 metrics cleanup (rows older than 24 hours) | `true` |
+| `PI_CRON_CONDITIONAL_ACCESS_PURGE` | Enable the 03:00 IP-block and user-lock purge | `true` |
+| `PI_CRON_AUTHLOG_AGE` | Retention of the authentication log in days; unset or `0` keeps it forever | (unset) |
+
+Toggles accept `1`, `true` and `yes` (case-insensitive) as true. Only an absent setting falls back to its default; an invalid non-audit value is reported as `warning: invalid <name>; using <default>` and the default applies. `PI_CRON_*` is the only environment surface the role adds, and none of it changes the web role.
+
+### Tasks and schedule (UTC)
+
+| Task | Schedule |
+| :--- | :------- |
+| periodic tasks (`privacyidea-cron run_scheduled`) | every minute |
+| challenge cleanup | hourly |
+| audit rotation | daily at `PI_CRON_AUDIT_HOUR`, or every `PI_CRON_AUDIT_INTERVAL` |
+| remembered-device cleanup | daily at 03:00 |
+| authcache cleanup | daily at 03:00 |
+| metrics cleanup | daily at 03:00 |
+| IP-block purge | daily at 03:00 |
+| user-lock purge | daily at 03:00 |
+| authentication-log cleanup | daily at 03:00, only for a positive `PI_CRON_AUTHLOG_AGE` |
+
+Periodic tasks configured in the privacyIDEA web UI start executing once the scheduler runs: each minute it calls `privacyidea-cron run_scheduled`, which runs the tasks whose node name matches this container's `PI_NODE` (from `HOSTNAME`). A task that is delayed keeps at most one pending occurrence; missed occurrences are not replayed.
+
+### Audit rotation
+
+Audit rotation deletes old rows from the database audit table permanently; it never rotates or truncates a log file. With no `PI_CRON_AUDIT_AGE`, the run deletes the oldest rows down to `PI_CRON_AUDIT_LOWWATERMARK` when the table exceeds `PI_CRON_AUDIT_HIGHWATERMARK`. With a positive `PI_CRON_AUDIT_AGE`, every row older than that cutoff is deleted and the watermarks are ignored. `PI_CRON_AUDIT_CHUNKSIZE` only limits the batch size. Every run reports what it deleted.
+
+Rotation runs only when the web role's rendered audit writer is the SQL audit module, or a container audit writer that lists that SQL module; the scheduler shares the web role's audit module and signing settings, and a web-only override it cannot reproduce keeps rotation disabled. A non-database audit writer reports `nothing-to-rotate` even when an old audit table exists. Invalid rotation arguments (an invalid toggle, age, watermark or chunk size, or a watermark pair that is not low below high) disable rotation alone for the run with `audit refused: invalid rotation arguments`; the other tasks keep running. Deleted audit rows are not recoverable without a backup.
+
+### Single instance
+
+The scheduler holds a non-blocking `flock` on `/data/privacyidea` for its lifetime. A second scheduler against the same data directory runs no task, reports `refused: another instance holds the scheduler role` (without naming a holder) and exits 1; the first instance is unaffected. The descriptor is private to the scheduler and there is no lock file, holder record or stale-lock cleanup.
+
+The guarantee covers containers on one Linux host that share the same local data directory inode, including a Docker local volume at `/data/privacyidea`, even when the database is external. Different volumes on the same host, database-only sharing across hosts and network filesystems are outside the guarantee: run exactly one scheduler per shared database there, and coordinate manual maintenance commands yourself.
+
+### Readiness and rollback
+
+The role runs no task until one read-only check has confirmed the core privacyIDEA tables exist and the database is reachable, and the web role's bootstrap marker exists (or `PI_SKIP_BOOTSTRAP=true` delegates setup to the operator). Each failure exits 1 before the start line with `refused: privacyIDEA schema missing`, `refused: database unavailable`, `refused: database readiness probe exceeded 30s` or `refused: web bootstrap incomplete`.
+
+To roll back, stop and remove only `pi-cron` (and its `cron` profile), unset `PI_CRON_MODE` in any standalone service and restore the previous image. The web and database volumes and the secrets stay; the scheduler keeps no schema and creates no lock file, so the previous image needs no cleanup. Audit rows already deleted by rotation need a backup.
+
+The declared `pi-cron` check exercises SQLite, while the shipped compose stack runs MariaDB. External-database parity rests on the shared configuration path and is a documented residual risk, not a separately observed result.
 
 ## Providing Files to the Container
 
@@ -323,15 +399,16 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The five declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the canary check's image:
+The seven declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the canary and scheduler checks' image:
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
 bash tools/openspec/run.sh validate --archived
 bash tests/test-release-input.sh
 bash tests/test-compose-secrets.sh
-make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next check
+make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next two checks
 bash tests/test-enckey-canary.sh
+bash tests/test-pi-cron.sh
 ```
 
 `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.

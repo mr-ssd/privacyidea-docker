@@ -224,6 +224,11 @@ jobs:
           IMAGE: privacyidea:test
         run: bash tests/test-enckey-canary.sh
 
+      - name: pi-cron scheduler test
+        env:
+          IMAGE: privacyidea:test
+        run: bash tests/test-pi-cron.sh
+
       - name: Assert installed privacyIDEA version
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}

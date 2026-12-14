@@ -44,6 +44,46 @@ services:
     depends_on:
       pi-db:
         condition: service_healthy
+  # Scheduler role of the same image, opt-in behind the `cron` profile.
+  # volumes_from counts as a startup dependency only: Compose starts pi-cron
+  # after the `pi` container is running (rendered as
+  # depends_on.pi.condition: service_started) and NOT after the web bootstrap,
+  # so the first start is two steps: bring `pi` up, wait for its bootstrap to
+  # finish, then `docker compose --profile cron up -d pi-cron`. A scheduler
+  # started too early exits 1 with "refused: web bootstrap incomplete".
+  # The environment below must stay in step with `pi`: the scheduler reads the
+  # same rendered configuration, database settings, audit module and signing
+  # settings, and a web-only override it cannot reproduce keeps rotation
+  # disabled (it never falls back to the SQL writer).
+  pi-cron:
+    profiles: ["cron"]
+    build: .
+    image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
+    environment:
+      - PI_CRON_MODE=true
+      - PI_DB_VENDOR=mariadb
+      - PI_DB_NAME=privacyidea
+      - PI_DB_HOST=pi-db
+      - PI_DB_USER=privacyidea
+      - PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password
+      - PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key
+      - PI_PEPPER_FILE=/run/secrets/pi_pepper
+      - PI_ADMIN_USER=admin
+      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
+      - PI_PAGE_TITLE=pivacyIDEA
+      - PI_SUPERUSER_REALM=administrator,api
+      - PI_BASE_URL=http://localhost:8080
+    secrets:
+      - pi_db_password
+      - pi_secret_key
+      - pi_pepper
+      - pi_admin_password
+    volumes_from:
+      - pi
+    stop_grace_period: 2m
+    depends_on:
+      pi-db:
+        condition: service_healthy
   wp-db:
     image: mariadb:10.11
     ports:

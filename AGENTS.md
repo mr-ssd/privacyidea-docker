@@ -4,7 +4,7 @@ Commands and facts in this file were verified against the files named here; when
 
 ## What this repo is
 
-A Docker image that packages privacyIDEA (installed from PyPI) on `python:3.14-slim`, targeting privacyIDEA 3.14 and newer (upstream removed the separate kerberos requirements file in 3.14, so none are installed). The Dockerfile (build) creates a Python virtualenv at `/opt/privacyidea` in a builder stage, then the runtime stage copies it, adds `tini`, and runs as the non-root user `nobody` with gunicorn as the WSGI server (Dockerfile:28–50). Configuration is env-var-only: `configure_privacyidea.sh` builds `pi.cfg` from `rootfs/opt/templates/pi-config.template` via `envsubst`, then gunicorn is `exec`'d as a direct child of tini so it receives Docker's SIGTERM for graceful shutdown.
+A Docker image that packages privacyIDEA (installed from PyPI) on `python:3.14-slim`, targeting privacyIDEA 3.14 and newer (upstream removed the separate kerberos requirements file in 3.14, so none are installed). The Dockerfile (build) creates a Python virtualenv at `/opt/privacyidea` in a builder stage, then the runtime stage copies it, adds `tini`, and runs as the non-root user `nobody`. The image has two roles selected by `PI_CRON_MODE`: the web role serves with gunicorn, and `PI_CRON_MODE=true` runs the maintenance scheduler `rootfs/usr/local/bin/pi-cron.py` (Dockerfile:28–50). Configuration is env-var-only: `configure_privacyidea.sh` renders `pi.cfg` from `rootfs/opt/templates/pi-config.template` via `envsubst`, and both roles reuse that render — the scheduler draws only the render boundary (secret resolution, URI assembly, template render), not the bootstrap. Each role is `exec`'d as a direct child of tini so it receives Docker's SIGTERM.
 
 ## Commands that matter
 
@@ -15,7 +15,7 @@ make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:85)
 make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:146)
 make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:90)
 make cleanup-secrets # delete the seven secrets/ files and leftover staging under the same lock (Makefile:148)
-make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:168)
+make cleanup         # docker compose stop pi pi-cron pi-db, keeping volumes and secret files
 make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:171)
 make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:88)
 ```
@@ -31,6 +31,7 @@ docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut
 docker compose --file docker-compose-test.yml down -v
 bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.19+)
 bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
+bash tests/test-pi-cron.sh                                                     # ci.yml pi-cron step (same image prerequisite)
 ```
 
 The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
@@ -41,6 +42,7 @@ bash tools/openspec/run.sh validate --archived            # checks: openspec-val
 bash tests/test-release-input.sh                          # checks: release-input-tests
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
+bash tests/test-pi-cron.sh                                # checks: pi-cron (same image prerequisite)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
@@ -55,18 +57,18 @@ Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, 
 
 ```text
 Dockerfile                 multi-stage build; venv at /opt/privacyidea, nobody, tini, VOLUME /data/privacyidea (Dockerfile:1–50)
-docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); secrets come from seven files under secrets/ through *_FILE variables; publishes 8080, 8081 and loopback-only 3306/3307
+docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db), and the opt-in `cron` profile service pi-cron (`volumes_from: [pi]`, `stop_grace_period: 2m`); secrets come from seven files under secrets/ through *_FILE variables; publishes 8080, 8081 and loopback-only 3306/3307
 docker-compose-test.yml    test stack: pi-app (build with PI_VERSION=main) + sut running ./run-tests.sh (docker-compose-test.yml:1–19); keeps inline values as the CI fixture
 Makefile                   build/push/run/secrets/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs
 secrets/                   generated, git-ignored dev secret files (0700 directory, 0644 files); never committed or built into the image
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions, bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
+tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image); test-pi-cron.sh: the scheduler runtime contract (startup, refusal, takeover, timeout, both stop outcomes, readiness, audit rotation and render refusals; same image prerequisite)
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41
-rootfs/usr/local/bin/      privacyidea_entrypoint.sh, configure_privacyidea.sh, enckey-canary.py, _privacyidea_common.sh
+rootfs/usr/local/bin/      privacyidea_entrypoint.sh, configure_privacyidea.sh, pi-cron.py, enckey-canary.py, _privacyidea_common.sh
 rootfs/opt/privacyidea/    gunicorn_conf.py, pi-logging.yml
 rootfs/opt/templates/      pi-config.template
 example/                   docker-compose-posgresql.yml
@@ -82,16 +84,19 @@ Startup chain, in order, all inside the container (files under `rootfs/`, copied
 ```text
 tini (Dockerfile:50 ENTRYPOINT)
   └─ /usr/local/bin/privacyidea_entrypoint.sh        rootfs/usr/local/bin/privacyidea_entrypoint.sh
-      ├─ execute_scripts /usr/local/privacyidea/scripts/pre-configure    (line 24; helper: _privacyidea_common.sh:3)
-      ├─ execute_scripts /usr/local/privacyidea/scripts/pre-startup      (line 27)
-      ├─ source configure_privacyidea.sh                                  (line 31)
-      │    ├─ generate_pi_config: build SQLALCHEMY_DATABASE_URI from PI_DB_*, envsubst template → /etc/privacyidea/pi.cfg, rewrite log level/file in pi-logging.yml
-      │    └─ prestart_privacyidea: copy ${PI_MOUNT_DIR}/files into PI_HOME, run ${PI_MOUNT_DIR}/scripts, then bootstrap tables/keys/admin once (marker in PI_DATA_DIR), unless PI_SKIP_BOOTSTRAP is true; PI_AUTO_UPDATE upgrades schema when initialized
-      ├─ /usr/local/bin/enckey-canary.py install, then verify                (lines 38 and 47; records __enckey_canary_v1 when absent, exits 2 on a key mismatch or incomplete check, continues on the status-1 warning)
-      └─ exec gunicorn -c /opt/privacyidea/gunicorn_conf.py "privacyidea.app:create_app(...)"    (lines 66–75; with --certfile/--keyfile if /etc/privacyidea/server.{key,crt} exist)
+      ├─ PI_CRON_MODE=true: _PRIVACYIDEA_RENDER_ONLY=. configure_privacyidea.sh  (render only: secrets, URI, template)
+      │    └─ exec /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py          (scheduler role; no hooks, mount copy, bootstrap, schema upgrade or canary)
+      └─ web role (any other PI_CRON_MODE value):
+          ├─ execute_scripts /usr/local/privacyidea/scripts/pre-configure   (helper: _privacyidea_common.sh:3)
+          ├─ execute_scripts /usr/local/privacyidea/scripts/pre-startup
+          ├─ source configure_privacyidea.sh                                (render, then prestart_privacyidea)
+          │    ├─ generate_pi_config: build SQLALCHEMY_DATABASE_URI from PI_DB_*, envsubst template → /etc/privacyidea/pi.cfg, rewrite log level/file in pi-logging.yml
+          │    └─ prestart_privacyidea: copy ${PI_MOUNT_DIR}/files into PI_HOME, run ${PI_MOUNT_DIR}/scripts, then bootstrap tables/keys/admin once (marker in PI_DATA_DIR), unless PI_SKIP_BOOTSTRAP is true; PI_AUTO_UPDATE upgrades schema when initialized
+          ├─ /usr/local/bin/enckey-canary.py install, then verify           (records __enckey_canary_v1 when absent, exits 2 on a key mismatch or incomplete check, continues on the status-1 warning)
+          └─ exec gunicorn -c /opt/privacyidea/gunicorn_conf.py "privacyidea.app:create_app(...)"    (with --certfile/--keyfile if /etc/privacyidea/server.{key,crt} exist)
 ```
 
-The `exec` (privacyidea_entrypoint.sh:61–75) replaces the shell, making gunicorn a direct child of tini (PID 1), so Docker's SIGTERM reaches gunicorn and shuts it down gracefully. Do not replace this handoff with a foreground child shell.
+The `exec` replaces the shell, making gunicorn (or the scheduler) a direct child of tini (PID 1), so Docker's SIGTERM reaches the role process. Do not replace either handoff with a foreground child shell.
 
 Mount scripts under `${PI_MOUNT_DIR}/scripts/*.sh` are sourced into the entrypoint shell by `_privacyidea_common.sh:3`, not run in a subshell. A hook that calls `exit` terminates container startup; a failing command aborts startup via `set -e`; exported variables are available to later stages.
 
@@ -109,6 +114,7 @@ Only environment variables; there is no dotenv loader in the image. Families:
 | Logging | `PI_LOGLEVEL`, `PI_LOGFILE`, `PI_LOGCONFIG` | app logs go to stdout via the `console` handler by default; `PI_LOGFILE` set to a real path switches the logger to the rotating `file` handler (configure_privacyidea.sh:120–164); template reads the values at pi-config.template:31–33 |
 | TLS | `PI_SSLPORT` + mounted `/etc/privacyidea/server.key` / `server.crt` | gunicorn bind at privacyidea_entrypoint.sh:39–50 (default 8443; only bound when both files exist) |
 | Application | `PI_BASE_URL` | read at runtime by pi-config.template:42; base URL for token enrollment/reset links and external redirects |
+| Scheduler | `PI_CRON_*` (16 variables: `PI_CRON_MODE`, task toggles, `PI_CRON_TASK_TIMEOUT`, audit hour/interval/watermarks/age/chunk size, `PI_CRON_AUTHLOG_AGE`) | read only by pi-cron.py; schedules, retention and defaults are in README "Maintenance scheduler (`pi-cron`)" and the `maintenance-scheduler` spec; no `PI_CRON_*` value changes the web role's rendered config |
 
 gunicorn tuning uses the `GUNICORN_*` variables that `rootfs/opt/privacyidea/gunicorn_conf.py` actually reads (see drift section before trusting README).
 
@@ -138,8 +144,8 @@ None currently. The former `PI_DB_PASSWORD` double-encoding note was a contract,
 - Read the code, not the README, to determine behaviour; treat README/CLAUDE.md claims as needing verification (see drift above).
 - Configuration/data-plane changes go through environment variables and `pi-config.template` (or new `PI_*` keys read there) — not edits to generated runtime files.
 - Do not add a HEALTHCHECK-motivated change alone: `curl` was installed into the image (Dockerfile:41) for a healthcheck that does not exist; if you introduce one, wire it in the same change and update structure-tests.yaml.
-- There is no unit-test framework. Regression gates are container-structure-test (`make test`, structure-tests.yaml), the integration test via docker-compose-test.yml + run-tests.sh, `bash tests/test-db-uri-encoding.sh` (needs a built image, `IMAGE` env selects it) and `bash tests/test-enckey-canary.sh` (needs a built image, `IMAGE` env selects it); run or extend those for any behaviour change.
-- Keep the image non-root (`USER nobody`, Dockerfile:44) and keep the `exec`-based handoff to gunicorn (privacyidea_entrypoint.sh:66,73) so SIGTERM shuts down gunicorn, not a shell wrapper.
+- There is no unit-test framework. Regression gates are container-structure-test (`make test`, structure-tests.yaml), the integration test via docker-compose-test.yml + run-tests.sh, `bash tests/test-db-uri-encoding.sh`, `bash tests/test-enckey-canary.sh` and `bash tests/test-pi-cron.sh` (the last three need a built image, `IMAGE` env selects it); run or extend those for any behaviour change.
+- Keep the image non-root (`USER nobody`, Dockerfile:44) and keep both `exec`-based handoffs (gunicorn for the web role, pi-cron.py for the scheduler) so SIGTERM reaches the role process, not a shell wrapper.
 
 ## Pointers
 

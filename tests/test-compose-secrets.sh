@@ -86,6 +86,27 @@ render() {
   return 0
 }
 
+# The scheduler service lives behind the opt-in `cron` profile, so the
+# profile-less render never contains it. Render the same file with the profile
+# and run the same checks against that document.
+render_profile() {
+  local file="$1"
+  local output="$2"
+  local status=0
+
+  ( cd "$repo_root" && env -i PATH="$PATH" docker compose --env-file /dev/null --profile cron -f "$file" config --format json ) >"$output" 2>"$output.stderr" || status=$?
+  if [ "$status" -ne 0 ]; then
+    fail "$file: rendering with the cron profile failed with status $status"
+    return 1
+  fi
+  if ! jq -e . "$output" >/dev/null 2>&1; then
+    fail "$file: rendering with the cron profile did not produce JSON"
+    return 1
+  fi
+  pass
+  return 0
+}
+
 # Compare a rendered set against the literal expectation. Only the expected
 # form is printed; the observed values stay out of the diagnostic.
 expect_names() {
@@ -192,14 +213,14 @@ check_no_direct_credentials() {
   local forbidden
 
   forbidden='^(PI_SECRET_KEY|PI_PEPPER|PI_DB_PASSWORD|PI_ADMIN_PASSWORD|PI_DB_ROOT_PASSWORD|MARIADB_ROOT_PASSWORD|MARIADB_PASSWORD|WORDPRESS_DB_PASSWORD|POSTGRES_PASSWORD|WP_DB_ROOT_PASSWORD|WP_DB_PASSWORD|SQLALCHEMY_DATABASE_URI)$'
-  if [ -n "$(jq -r --arg re "$forbidden" '[.services[] | .environment // {} | to_entries[] | select(.key | test($re)) | .key] | unique | join(" ")' "$rendered")" ]; then
-    fail "$file: direct credential variable(s) present: $(jq -r --arg re "$forbidden" '[.services[] | .environment // {} | to_entries[] | select(.key | test($re)) | .key] | unique | join(" ")' "$rendered")"
+  if [ -n "$(jq -r --arg re "$forbidden" '[.services | to_entries[] | .key as $svc | .value.environment // {} | to_entries[] | select(.key | test($re)) | "\($svc):\(.key)"] | unique | join(" ")' "$rendered")" ]; then
+    fail "$file: direct credential variable(s) present: $(jq -r --arg re "$forbidden" '[.services | to_entries[] | .key as $svc | .value.environment // {} | to_entries[] | select(.key | test($re)) | "\($svc):\(.key)"] | unique | join(" ")' "$rendered")"
   else
     pass
   fi
 
-  if [ -n "$(jq -r '[.services[] | .environment // {} | to_entries[] | select(.value == null) | .key] | unique | join(" ")' "$rendered")" ]; then
-    fail "$file: environment variable(s) sourced from the caller environment: $(jq -r '[.services[] | .environment // {} | to_entries[] | select(.value == null) | .key] | unique | join(" ")' "$rendered")"
+  if [ -n "$(jq -r '[.services | to_entries[] | .key as $svc | .value.environment // {} | to_entries[] | select(.value == null) | "\($svc):\(.key)"] | unique | join(" ")' "$rendered")" ]; then
+    fail "$file: environment variable(s) sourced from the caller environment: $(jq -r '[.services | to_entries[] | .key as $svc | .value.environment // {} | to_entries[] | select(.value == null) | "\($svc):\(.key)"] | unique | join(" ")' "$rendered")"
   else
     pass
   fi
@@ -256,7 +277,7 @@ check_diagnostics() {
   local file="$tmp/docker-compose.yml"
   local rendered="$tmp/rendered.json"
   local output
-  local grants="pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password"
+  local grants="pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-cron=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password"
 
   rm -rf "$tmp"
   mkdir -p "$tmp/secrets"
@@ -505,6 +526,19 @@ main() {
       fail "docker-compose.yml: PI_DB_ARGS carries the TLS-forcing ssl_check_hostname"
     else
       pass
+    fi
+  fi
+
+  if render_profile "docker-compose.yml" "$tmp/cron.json"; then
+    # A deployment without the scheduler keeps passing: the cron-profile
+    # coverage applies whenever the service is rendered, and its absence is not
+    # a secret-contract failure.
+    if [ -n "$(jq -r '.services["pi-cron"] // empty' "$tmp/cron.json")" ]; then
+    check_stack "docker-compose.yml (cron profile)" "$tmp/cron.json" \
+      "pi_admin_password pi_db_password pi_db_root_password pi_pepper pi_secret_key wp_db_password wp_db_root_password" \
+      "pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-cron=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" \
+      "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-cron:PI_CRON_MODE=true pi-cron:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-cron:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-cron:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-cron:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
+    expect_names "docker-compose.yml" "scheduler image" "$(jq -r '.services["pi-cron"].image // empty' "$tmp/cron.json")" "privacyidea:dev"
     fi
   fi
 
