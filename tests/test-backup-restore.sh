@@ -1,12 +1,13 @@
 #!/bin/bash
 # Runtime evidence for the backup-restore capability.
 #
-# A stopped deployment is backed up, a fresh volume is restored from the
+# A stopped SQLite deployment is backed up, a fresh volume is restored from the
 # archive, and the restored deployment must answer readiness with the archived
 # database, keys and secret values. The refusal paths are asserted too: a
 # running application, a held lock, encryption without its inputs, a crafted or
-# tampered archive, a differing key or secret file, and a populated external
-# database.
+# tampered archive, a differing key or secret file, a rollback failure, and an
+# archive built for another database vendor. `BACKUP_RESTORE_VENDOR=mariadb`
+# runs the backup-only external-database scenario.
 #
 # Usage: IMAGE=privacyidea:test bash tests/test-backup-restore.sh
 #        IMAGE=privacyidea:test BACKUP_RESTORE_VENDOR=mariadb \
@@ -610,18 +611,108 @@ for pair in "qa_secret_key pi_secret_key" "qa_pepper pi_pepper" "qa_db_password 
 done
 
 # ---------------------------------------------------------------------------
-scenario "an archive built for another database vendor is refused"
+scenario "an archive built for another database vendor is verified, then refused"
 if [ "$VENDOR" = sqlite ]; then
-    # Relabel a sound SQLite archive: the manifest is not a checksummed member,
-    # so this is exactly the "verified archive built for elsewhere" case.
-    cp -a "$WORKDIR/good" "$WORKDIR/foreign"
-    sed -i 's/^vendor=sqlite$/vendor=mariadb/' "$WORKDIR/foreign/MANIFEST"
-    rebuild_archive "$WORKDIR/foreign" "$WORKDIR/foreign.tar.gz"
+    # A sound external archive: the format's members for that vendor, a valid
+    # manifest, so verification passes and the refusal is the vendor gate.
+    mkdir -p "$WORKDIR/foreign"
+    cp -a "$WORKDIR/good/keys" "$WORKDIR/good/data" "$WORKDIR/good/secrets" "$WORKDIR/foreign/"
+    printf 'CREATE TABLE foreign_probe (id INT);\n' >"$WORKDIR/foreign/database.sql"
+    printf 'archived-db-password' >"$WORKDIR/foreign/secrets/pi_db_password"
+    {
+        printf 'format=1\nvendor=mariadb\n'
+        (cd "$WORKDIR/foreign" &&
+            sha256sum database.sql keys/encfile keys/private.pem keys/public.pem \
+                data/.privacyidea_initialized secrets/pi_secret_key secrets/pi_pepper \
+                secrets/pi_db_password)
+    } >"$WORKDIR/foreign/MANIFEST"
+    (cd "$WORKDIR/foreign" && tar -czf "$WORKDIR/foreign.tar.gz" MANIFEST \
+        database.sql keys/encfile keys/private.pem keys/public.pem \
+        data/.privacyidea_initialized secrets/pi_secret_key secrets/pi_pepper \
+        secrets/pi_db_password) || fail "could not build the external archive"
     expect_refusal "this change restores SQLite archives only" restore_run "$WORKDIR/foreign.tar.gz"
     expect_refusal "this change restores SQLite archives only" restore_run --force "$WORKDIR/foreign.tar.gz"
+
+    # A corrupt external archive fails verification first: the refusal follows
+    # the vendor's archive contract, it does not replace it.
+    cp -a "$WORKDIR/foreign" "$WORKDIR/foreign-broken"
+    printf 'tampered' >>"$WORKDIR/foreign-broken/database.sql"
+    (cd "$WORKDIR/foreign-broken" && tar -czf "$WORKDIR/foreign-broken.tar.gz" MANIFEST \
+        database.sql keys/encfile keys/private.pem keys/public.pem \
+        data/.privacyidea_initialized secrets/pi_secret_key secrets/pi_pepper \
+        secrets/pi_db_password)
+    expect_refusal "does not match its manifest checksum" restore_run "$WORKDIR/foreign-broken.tar.gz"
 else
     expect_refusal "this change restores SQLite archives only" restore_run "$ARCHIVE"
     expect_refusal "this change restores SQLite archives only" restore_run --force "$ARCHIVE"
+    cp -a "$WORKDIR/good" "$WORKDIR/foreign-broken"
+    printf 'tampered' >>"$WORKDIR/foreign-broken/database.sql"
+    rebuild_archive "$WORKDIR/foreign-broken" "$WORKDIR/foreign-broken.tar.gz"
+    expect_refusal "does not match its manifest checksum" restore_run "$WORKDIR/foreign-broken.tar.gz"
+fi
+
+# A rollback only visits the members the snapshot recorded: the fixture maps a
+# database-password file even for SQLite, and it must survive untouched.
+scenario "a failed commit restores the snapshotted members and leaves the others"
+printf 'fixture-db-password' >"$SECRETS/pi_db_password"
+chmod 644 "$SECRETS/pi_db_password"
+DB_PW_BEFORE=$(sha256sum "$SECRETS/pi_db_password" | cut -d' ' -f1)
+# The first member is given a distinguishable pre-run value, so the assertion
+# proves the rollback restored it rather than leaving the archive's own.
+printf 'pre-run-application-secret' >"$SECRETS/pi_secret_key"
+chmod 644 "$SECRETS/pi_secret_key"
+SECRET_BEFORE=$(sha256sum "$SECRETS/pi_secret_key" | cut -d' ' -f1)
+# A directory at one target path makes that write fail after the first one.
+mkdir -p "$WORKDIR/blocker"
+mv "$SECRETS/pi_pepper" "$WORKDIR/blocker/pi_pepper"
+mkdir "$SECRETS/pi_pepper"
+chmod 500 "$SECRETS/pi_pepper"
+expect_refusal "installing the archived secret files failed" \
+    restore_run --secrets-only --force "$ARCHIVE"
+chmod 700 "$SECRETS/pi_pepper"
+rmdir "$SECRETS/pi_pepper"
+cp -p "$WORKDIR/blocker/pi_pepper" "$SECRETS/pi_pepper"
+assert_equals "$(sha256sum "$SECRETS/pi_secret_key" | cut -d' ' -f1)" "$SECRET_BEFORE" \
+    "a failed secrets-only commit did not restore the first member it had written"
+assert_equals "$(sha256sum "$SECRETS/pi_db_password" | cut -d' ' -f1)" "$DB_PW_BEFORE" \
+    "a failed secrets-only commit changed a member the snapshot never covered"
+# Back to the archived values for the scenarios that follow.
+cp -p "$WORKDIR/good/secrets/pi_secret_key" "$SECRETS/pi_secret_key"
+
+if [ "$VENDOR" = sqlite ]; then
+scenario "a mid-install failure restores the state it replaced"
+# A target-only row makes the live database differ from the archive; a dangling
+# entry at the marker path makes the install fail after the keys were written,
+# so the rollback has a written component to repair.
+dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /opt/privacyidea/bin/python "$IMAGE" -c '
+import sqlite3
+
+connection = sqlite3.connect("/data/privacyidea/privacyidea.db")
+connection.execute("CREATE TABLE IF NOT EXISTS restore_probe (id INT)")
+connection.execute("INSERT INTO restore_probe VALUES (1)")
+connection.commit()
+' || fail "could not create the target-only row"
+dk run --rm --user 0 -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/sh "$IMAGE" -c '
+    set -eu
+    rm -f /data/privacyidea/.privacyidea_initialized
+    ln -s /nonexistent/marker /data/privacyidea/.privacyidea_initialized
+' || fail "could not stage the failing install step"
+dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/cat "$IMAGE" \
+    /data/privacyidea/privacyidea.db >"$WORKDIR/db-before-failure.db" || fail "could not read the live database"
+expect_refusal "the restore failed while writing the deployment" restore_run "$ARCHIVE"
+dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/cat "$IMAGE" \
+    /data/privacyidea/privacyidea.db >"$WORKDIR/db-after-failure.db" || fail "could not read the restored database"
+cmp -s "$WORKDIR/db-before-failure.db" "$WORKDIR/db-after-failure.db" ||
+    fail "a failed install did not restore the database bytes"
+for key in encfile private.pem public.pem; do
+    dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/cat "$IMAGE" \
+        "/data/privacyidea/keys/$key" >"$WORKDIR/$key.after-failure" || fail "could not read the restored key $key"
+    cmp -s "$WORKDIR/$key.after-failure" "$WORKDIR/good/keys/$key" ||
+        fail "a failed install did not restore the key $key"
+done
+# The refusals below must not touch the volume in the state these scenarios
+# leave it in.
+FINGERPRINT_BEFORE=$(volume_fingerprint)
 fi
 
 if [ "$VENDOR" = sqlite ]; then
@@ -869,4 +960,8 @@ if [ -n "$(dk volume ls -q --filter "name=^${PREFIX}" 2>/dev/null || true)" ]; t
 fi
 
 rm -f "$ARCHIVE"
-echo "[ok] ${VENDOR} backup and restore round trip passed"
+if [ "$VENDOR" = sqlite ]; then
+    echo "[ok] sqlite backup and restore round trip passed"
+else
+    echo "[ok] mariadb backup-only scenario passed"
+fi

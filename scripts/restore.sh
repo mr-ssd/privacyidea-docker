@@ -32,6 +32,9 @@ STAGING=
 OWN_LOCK=0
 COMMIT_STARTED=0
 COMMIT_DONE=0
+WROTE_SECRETS=0
+WROTE_VOLUME=0
+KEEP_STAGING=0
 SNAPSHOT=
 SNAPSHOT_VOLUME=
 SNAPSHOT_SECRETS=0
@@ -62,9 +65,10 @@ operator's step, and the only privileged step is a --user 0 helper container.
 
 Options:
   --secrets-only    install only the verified archived secret files, without
-                    requiring an application container (a rebuilt host seeds
-                    the archived database credential this way before a fresh
-                    external database initializes)
+                    requiring an application container or a database; this is
+                    how a rebuilt host seeds the archived credential before a
+                    fresh external database initializes (this change does not
+                    restore that database)
   --force           replace a differing key or secret file
   --identity FILE   age identity for a .age archive (or AGE_IDENTITY)
   --help            show this help
@@ -97,7 +101,7 @@ cleanup() {
     if [ -n "$SNAPSHOT_VOLUME" ] && [ "${ROLLBACK_FAILED:-0}" != 1 ]; then
         docker volume rm -f "$SNAPSHOT_VOLUME" >/dev/null 2>&1 || true
     fi
-    if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
+    if [ "$KEEP_STAGING" != 1 ] && [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
         rm -rf "$STAGING"
     fi
     release_lock
@@ -282,7 +286,7 @@ validate_members() {
 }
 
 verify_tree() {
-    local format listed required member
+    local format listed required member duplicates checksums
     TREE="$STAGING/tree"
     mkdir "$TREE"
     tar -xzf "$ARCHIVE_TAR" -C "$TREE" --no-same-owner || die "could not extract the verified members"
@@ -293,22 +297,6 @@ verify_tree() {
     [ "$format" = "1" ] || die "archive format version '$format' is not supported (this tool reads format 1)"
     MANIFEST_VENDOR=$(sed -n 's/^vendor=//p' "$TREE/MANIFEST")
     [ -n "$MANIFEST_VENDOR" ] || die "the archive MANIFEST names no database vendor"
-
-    listed=$(grep -E '^[0-9a-f]{64}  ' "$TREE/MANIFEST" | sed 's/^[0-9a-f]\{64\}  //' | sort || true)
-    [ -n "$listed" ] || die "the archive MANIFEST lists no members"
-
-    # Restore is SQLite only. An external-database archive is refused by name
-    # after it has been verified, so the operator learns the archive is sound
-    # and that only its secrets can be installed here; --force never clears
-    # this, and the external restore is the separate change.
-    if [ "$SECRETS_ONLY" = 0 ]; then
-        if [ "$MANIFEST_VENDOR" != "sqlite" ]; then
-            die "the archive was built for database vendor '$MANIFEST_VENDOR'; this change restores SQLite archives only. Install its secret members with --secrets-only; external-database restore belongs to a separate change"
-        fi
-        if [ "$APP_VENDOR" != "sqlite" ]; then
-            die "this deployment uses database vendor '$APP_VENDOR'; this change restores SQLite archives only, and external-database restore belongs to a separate change"
-        fi
-    fi
 
     case "$MANIFEST_VENDOR" in
         sqlite)
@@ -321,19 +309,53 @@ verify_tree() {
     esac
     REQUIRED_MEMBERS=$required
 
+    # The member list is validated against the format's fixed set before any
+    # manifest-supplied path is handed to the checksum reader: every listed
+    # member belongs to the vendor's archive contract, appears once, and the
+    # staged tree holds exactly those members plus the manifest.
+    listed=$(grep -E '^[0-9a-f]{64}  ' "$TREE/MANIFEST" | sed 's/^[0-9a-f]\{64\}  //' | sort || true)
+    [ -n "$listed" ] || die "the archive MANIFEST lists no members"
+    duplicates=$(printf '%s\n' "$listed" | uniq -d || true)
+    [ -z "$duplicates" ] || die "the archive MANIFEST lists a member more than once: $duplicates"
+    while IFS= read -r member; do
+        case " $required " in
+            *" $member "*) ;;
+            *) die "the archive MANIFEST lists '$member', which this vendor's archive does not hold" ;;
+        esac
+    done <<<"$listed"
     for member in $required; do
         printf '%s\n' "$listed" | grep -Fxq "$member" ||
             die "the archive is missing its required member '$member'"
         [ -f "$TREE/$member" ] || die "the archive is missing its required member '$member'"
     done
-
-    (cd "$TREE" && grep -E '^[0-9a-f]{64}  ' MANIFEST | sha256sum --check --quiet -) ||
-        die "archive verification failed: a member does not match its manifest checksum"
-    info "archive verified: format 1, vendor $MANIFEST_VENDOR, $(printf '%s\n' "$listed" | grep -c .) members"
-
-    # The staged tree holds exactly the listed members, plus the manifest.
-    member=$(cd "$TREE" && find . -type f | sed 's|^\./||' | grep -v '^MANIFEST$' | sort | diff - <(printf '%s\n' "$listed") || true)
+    printf '%s\n' "$listed" >"$STAGING/expected"
+    member=$(cd "$TREE" && find . -type f | sed 's|^\./||' | grep -v '^MANIFEST$' | sort | diff - "$STAGING/expected" || true)
     [ -z "$member" ] || die "the archive holds members the manifest does not list (or the reverse): $member"
+
+    # Only the validated paths are hashed, and only against the manifest lines
+    # for those paths.
+    checksums="$STAGING/checksums"
+    : >"$checksums"
+    while IFS= read -r member; do
+        grep -E "^[0-9a-f]{64}  $(printf '%s' "$member" | sed 's/[.[\*^$]/\\&/g')$" "$TREE/MANIFEST" >>"$checksums" ||
+            die "the archive MANIFEST has no checksum for '$member'"
+    done <<<"$listed"
+    (cd "$TREE" && sha256sum --check --quiet "$checksums") ||
+        die "archive verification failed: a member does not match its manifest checksum"
+
+    # Restore is SQLite only. An external-database archive is verified first,
+    # so the operator learns the archive is sound and that only its secrets can
+    # be installed here; --force never clears this, and external restore is a
+    # separate change.
+    if [ "$SECRETS_ONLY" = 0 ]; then
+        if [ "$MANIFEST_VENDOR" != "sqlite" ]; then
+            die "the archive was built for database vendor '$MANIFEST_VENDOR'; this change restores SQLite archives only. Install its secret members with --secrets-only; external-database restore belongs to a separate change"
+        fi
+        if [ "$APP_VENDOR" != "sqlite" ]; then
+            die "this deployment uses database vendor '$APP_VENDOR'; this change restores SQLite archives only, and external-database restore belongs to a separate change"
+        fi
+    fi
+    info "archive verified: format 1, vendor $MANIFEST_VENDOR, $(printf '%s\n' "$listed" | grep -c .) members"
 }
 
 # The caller's archive path is copied into the private staging directory and
@@ -514,8 +536,8 @@ check_differing_secrets() {
 }
 
 # ---------------------------------------------------------------------------
-# External-database snapshot: taken before the commit and reloaded by the
-# commit starts restores it.
+# Snapshot and rollback: the current secret files and volume state are captured
+# immediately before the commit, and a failure after that point restores them.
 
 snapshot_current_state() {
     local member id hostpath
@@ -531,6 +553,9 @@ snapshot_current_state() {
         fi
     done
     SNAPSHOT_SECRETS=1
+
+    # A --secrets-only run has no data volume to capture.
+    [ -n "${VOLUME_SOURCE:-}" ] || return 0
 
     # The volume state lives in a throwaway named volume: a bind-mounted host
     # directory cannot be written by the container under a user namespace.
@@ -556,17 +581,22 @@ rollback() {
     ROLLBACK_FAILED=0
     echo "[restore] installation failed; restoring the previous state" >&2
 
-    for member in secrets/pi_secret_key secrets/pi_pepper secrets/pi_db_password; do
-        id=${member##*/}
-        hostpath=$(secret_target_for "$id") || continue
-        if grep -Fxq "$id" "$SNAPSHOT/existing-secrets" 2>/dev/null; then
-            install -m 644 "$SNAPSHOT/secrets/$id" "$hostpath" >/dev/null 2>&1 || true
-        else
-            rm -f "$hostpath" >/dev/null 2>&1 || true
-        fi
-    done
+    # Only the components that actually reached a write are rolled back, and
+    # the same member set is used for the snapshot and the recovery.
+    if [ "$WROTE_SECRETS" = 1 ]; then
+        for member in "${SECRET_MEMBERS[@]}"; do
+            id=${member##*/}
+            hostpath=$(secret_target_for "$id") || continue
+            if grep -Fxq "$id" "$SNAPSHOT/existing-secrets" 2>/dev/null; then
+                install -m 644 "$SNAPSHOT/secrets/$id" "$hostpath" >/dev/null 2>&1 || true
+            else
+                rm -f "$hostpath" >/dev/null 2>&1 || true
+            fi
+        done
+        verify_recovered_secrets || ROLLBACK_FAILED=1
+    fi
 
-    if [ -n "$SNAPSHOT_VOLUME" ]; then
+    if [ "$WROTE_VOLUME" = 1 ] && [ -n "$SNAPSHOT_VOLUME" ]; then
         docker run --rm --user 0 \
             -v "$VOLUME_SOURCE:/data/privacyidea" \
             -v "$SNAPSHOT_VOLUME:/src:ro" \
@@ -589,27 +619,48 @@ rollback() {
                 fi
                 chown -R nobody:nogroup /data/privacyidea 2>/dev/null || true
             ' >/dev/null 2>&1 || true
+        verify_recovered_volume || ROLLBACK_FAILED=1
     fi
 
-    # Each recovery step is verified, and a recovery that cannot be confirmed
-    # is reported as a failed rollback with the originals retained: the script
-    # never claims that nothing was replaced after a rollback it cannot verify.
-    verify_recovered_secrets || ROLLBACK_FAILED=1
-    verify_recovered_volume || ROLLBACK_FAILED=1
     if [ "$ROLLBACK_FAILED" = 1 ]; then
+        # The originals are exported only when the export is verified; when it
+        # is not, the private staging snapshot is retained and named instead of
+        # claiming originals that may not be there.
         keep="$BACKUP_DIR/privacyidea-rollback-$(date -u +%Y%m%dT%H%M%SZ)"
-        mkdir -p "$keep" 2>/dev/null && chmod 700 "$keep" 2>/dev/null || true
-        cp -p "$SNAPSHOT"/existing-secrets "$keep"/ 2>/dev/null || true
-        cp -p "$SNAPSHOT"/secrets/* "$keep"/ 2>/dev/null || true
-        chmod 600 "$keep"/* 2>/dev/null || true
-        echo "[ERROR] the previous state could not be fully restored: the saved originals are in $keep and the volume snapshot is $SNAPSHOT_VOLUME (do not start the deployment)" >&2
+        if export_secret_originals "$keep"; then
+            echo "[ERROR] the previous state could not be fully restored: the saved secret originals are in $keep" >&2
+        else
+            KEEP_STAGING=1
+            echo "[ERROR] the previous state could not be fully restored and the secret originals could not be exported; they remain in the retained staging directory $SNAPSHOT" >&2
+        fi
+        if [ -n "$SNAPSHOT_VOLUME" ]; then
+            echo "[ERROR] the volume snapshot is retained as $SNAPSHOT_VOLUME; do not start the deployment" >&2
+        fi
     else
         echo "[restore] the previous secret files and volume state were restored" >&2
     fi
 }
 
-# Confirm that every secret target holds exactly the snapshotted value (or is
-# absent, for a file that did not exist before), without printing a value.
+# Copy the snapshotted host secret files to a durable directory and prove the
+# copy byte for byte. Returns non-zero when the export cannot be produced, so
+# the caller keeps the private staging copy.
+export_secret_originals() {
+    local keep="$1" source target
+    mkdir -m 700 "$keep" 2>/dev/null || return 1
+    if [ -f "$SNAPSHOT/existing-secrets" ]; then
+        cp -p "$SNAPSHOT/existing-secrets" "$keep/existing-secrets" 2>/dev/null || return 1
+        cmp -s "$SNAPSHOT/existing-secrets" "$keep/existing-secrets" || return 1
+    fi
+    for source in "$SNAPSHOT"/secrets/*; do
+        [ -e "$source" ] || continue
+        target="$keep/$(basename "$source")"
+        cp -p "$source" "$target" 2>/dev/null || return 1
+        cmp -s "$source" "$target" || return 1
+    done
+    chmod 600 "$keep"/* 2>/dev/null || true
+    return 0
+}
+
 verify_recovered_secrets() {
     local member id hostpath
     [ "$SNAPSHOT_SECRETS" = 1 ] || return 0
@@ -624,6 +675,8 @@ verify_recovered_secrets() {
     done
 }
 
+# Compare (or confirm the absence of) every object the snapshot recorded,
+# including the database bytes and the marker's original absence.
 verify_recovered_volume() {
     [ -n "$SNAPSHOT_VOLUME" ] || return 0
     docker run --rm --user 0 \
@@ -631,16 +684,22 @@ verify_recovered_volume() {
         -v "$SNAPSHOT_VOLUME:/src:ro" \
         --entrypoint /bin/sh "$APP_IMAGE" -c '
             set -eu
-            if grep -qx keys /src/present 2>/dev/null; then
-                cmp -s /src/keys/encfile /data/privacyidea/keys/encfile
-                cmp -s /src/keys/private.pem /data/privacyidea/keys/private.pem
-                cmp -s /src/keys/public.pem /data/privacyidea/keys/public.pem
+            check_file() {
+                if [ -e "/src/$1" ]; then
+                    cmp -s "/src/$1" "/data/privacyidea/$1"
+                else
+                    [ ! -e "/data/privacyidea/$1" ]
+                fi
+            }
+            if [ -e /src/keys ]; then
+                for key in encfile private.pem public.pem; do
+                    cmp -s "/src/keys/$key" "/data/privacyidea/keys/$key"
+                done
             else
-                [ ! -e /data/privacyidea/keys/encfile ]
+                [ ! -e /data/privacyidea/keys ]
             fi
-            if grep -qx marker /src/present 2>/dev/null; then
-                cmp -s /src/.privacyidea_initialized /data/privacyidea/.privacyidea_initialized
-            fi
+            check_file .privacyidea_initialized
+            check_file privacyidea.db
         ' >/dev/null 2>&1
 }
 
@@ -649,6 +708,7 @@ verify_recovered_volume() {
 
 write_secret_files() {
     local member id hostpath dir mode
+    WROTE_SECRETS=1
     for member in "${SECRET_MEMBERS[@]}"; do
         id=${member##*/}
         hostpath=$(secret_target_for "$id")
@@ -672,6 +732,7 @@ write_secret_files() {
 }
 
 install_volume() {
+    WROTE_VOLUME=1
     docker run --rm --user 0 \
         -v "$VOLUME_SOURCE:/data/privacyidea" \
         -v "$TREE:/src:ro" \
@@ -765,8 +826,23 @@ main() {
     if [ "$SECRETS_ONLY" = 1 ]; then
         check_secret_directories
         check_differing_secrets
-        write_secret_files || die "installing the archived secret files failed; nothing else was written"
-        info "restored the archived secret files only; start the database so it initializes with the archived credential, then run the restore again"
+        # The same verified rollback as a full restore: snapshot the secret
+        # members first, then restore only what reached a write.
+        snapshot_current_state
+        if ! write_secret_files; then
+            COMMIT_STARTED=0
+            rollback
+            if [ "$ROLLBACK_FAILED" = 1 ]; then
+                die "installing the archived secret files failed and the previous state could not be fully restored; see the errors above"
+            fi
+            die "installing the archived secret files failed; the previous state was restored"
+        fi
+        COMMIT_DONE=1
+        if [ "$MANIFEST_VENDOR" = sqlite ]; then
+            info "restored the archived secret files only; start the deployment with these values, then check /healthz/readyz"
+        else
+            info "restored the archived secret files only; this change does not restore a '$MANIFEST_VENDOR' database — start it with these values, and restore its data with the separate change"
+        fi
         return 0
     fi
 
