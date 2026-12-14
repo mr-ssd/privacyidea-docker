@@ -62,8 +62,8 @@ Every reader of the surface this change edits, and whether it is covered or excl
 
 - `tests/test-compose-secrets.sh` — it is the only caller of `run_bounded` (helper `:35`, sole call site `:812`) and the only site of the empty-lock assertion (`:569`); covered by tasks 1.1 and 1.2, whose evidence is the declared `compose-secrets` check exiting zero plus a failing case per defect.
 - `AGENTS.md` — the command map (`:11-22`) cites `Makefile` line numbers; covered by task 2.1, whose evidence is a per-citation resolution check at the apply head.
-- `.github/workflows/ci.yml` — the `compose-secrets` job (`:89-102`) runs `bash tests/test-compose-secrets.sh` unchanged on `ubuntu-24.04` with `timeout-minutes: 5`. It reads the helper's behaviour, and it is covered without edit: the command is unchanged, and the new group termination is what keeps a blocked case from outliving the job's own bound. Evidence: task 3.2 runs the job's exact command.
-- `openspec/config.yaml` — the `checks:` entry `compose-secrets` (name and command) and the `context` sentence describing the check. No entry is added, renamed or edited; coverage is the entry running unchanged in order under task 3.2.
+- `.github/workflows/ci.yml` — the `compose-secrets` job (`:89-102`) runs `bash tests/test-compose-secrets.sh` unchanged on `ubuntu-24.04` with `timeout-minutes: 5`. It reads the helper's behaviour, and it is covered without edit: the command is unchanged, and the new group termination is what keeps a blocked case from outliving the job's own bound. Evidence: task 3.1 runs the job's exact command.
+- `openspec/config.yaml` — the `checks:` entry `compose-secrets` (name and command) and the `context` sentence describing the check. No entry is added, renamed or edited; coverage is the entry running unchanged, in declared order, under task 3.1.
 
 ### Excluded
 
@@ -73,7 +73,7 @@ Every reader of the surface this change edits, and whether it is covered or excl
 - `Makefile` — read by the citations but not edited by this change; the citations are refreshed to it.
 - `openspec/specs/compose-deployment/spec.md` — the requirements on the check and on the lock keep their wording; the assertion change enforces "adds no entry inside the lock" more strictly, and no requirement names a timeout mechanism.
 - `openspec/specs/spec-workflow/spec.md` — the config, CLI pin, pull-request validation and documented change flow are untouched; `AGENTS.md` stays the pointer the "Agent reads the project guide" scenario relies on.
-- `tests/test-compose-hardening.sh`, `tests/test-compose-hardening-cases.sh`, `tests/test-release-input.sh`, `tests/test-healthcheck-probe.sh`, `tests/test-enckey-canary.sh`, `tests/test-backup-restore.sh` — none calls `run_bounded` (verified by search over the tracked tree) and each carries its own harness; unifying them is SMIT-119's scope.
+- The nine other scripts under `tests/` — `integration-provisioned-api.sh`, `test-backup-restore.sh`, `test-compose-hardening-cases.sh`, `test-compose-hardening.sh`, `test-db-uri-encoding.sh`, `test-enckey-canary.sh`, `test-healthcheck-probe.sh`, `test-release-input.sh`, `test-release-promotion.sh` — none calls `run_bounded`, verified by searching the whole tracked tree for the name (the only hits are `tests/test-compose-secrets.sh` itself and this change's own artifacts), so none reads the helper this change fixes. Each carries its own harness, and unifying them is SMIT-119's scope.
 
 ## Triage findings
 
