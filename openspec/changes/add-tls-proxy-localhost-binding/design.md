@@ -30,9 +30,13 @@ json-file logs. Wait for healthy pi. Mount the Caddyfile read-only at
 in separate named volumes at `/data` and `/config`. Protect CA keys in data.
 
 Join only pi and Caddy to project bridge `tls_proxy`, subnet
-`172.30.95.0/24`, [dynamic range](https://docs.docker.com/reference/compose-file/networks/)
-`172.30.95.128/25`, Caddy fixed at `172.30.95.2` outside that pool.
-Keep pi on default too. Caddy uses only this bridge and
+`10.95.0.0/24`, [dynamic range](https://docs.docker.com/reference/compose-file/networks/)
+`10.95.0.128/25`, Caddy fixed at `10.95.0.2` outside that pool.
+Keep pi on default too. The subnet is outside the daemon's built-in pools
+(`172.17.0.0/16`–`172.31.0.0/16`, `192.168.0.0/16`) on purpose: pi joins
+this network even with the profile inactive, so a range inside a pool
+would break a plain start on a host that already holds such a bridge —
+the first choice, `172.30.95.0/24`, did exactly that. Caddy uses only this bridge and
 [`reverse_proxy pi:8080`](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 with default spoof-resistant X-Forwarded-For handling. Check overlap
 even for local-only startup since pi always joins. On conflict stop,
@@ -44,9 +48,12 @@ and update trust before admitting traffic. Never widen trust to a subnet.
 Treat the ignored env file as trusted configuration because
 [Caddyfile substitution](https://caddyserver.com/docs/caddyfile/concepts)
 precedes parsing, so validate each value whole before it is substituted.
-Use a short inline shell guard before exec of
+Use a tracked `caddy-guard.sh` mounted read-only, invoked by the
+compose command before exec of
 `caddy run --config /etc/caddy/Caddyfile --adapter caddyfile` (escape
-container dollars as `$$` in Compose). Reject whitespace, control
+container dollars as `$$` in Compose). A tracked script is linted by the
+existing ShellCheck gate and can be exercised with `sh` without a
+container; keep no guard logic in the YAML, where no declared check sees it. Reject whitespace, control
 characters including CR/LF, non-ASCII bytes and Caddyfile syntax
 punctuation before any line-based check. Require CADDY_HOST as a whole
 DNS name — labels of 1–63 ASCII letters, digits or interior hyphens,
@@ -74,10 +81,10 @@ Record the old value in Config → System → Override Authorization Clients.
 This setting is **not** fail-closed while unset: a policy that names the
 proxy address can still match, and attribution may collapse to a proxy
 or gateway. Admit traffic only after three checks — only pi and Caddy
-attached to `tls_proxy`, Caddy alone holding `172.30.95.2`, and a known
+attached to `tls_proxy`, Caddy alone holding `10.95.0.2`, and a known
 remote client showing the expected effective policy and audit address.
 Keep access closed when attribution collapses to a proxy or gateway.
-Add `172.30.95.2` without dropping unrelated entries (the single-value
+Add `10.95.0.2` without dropping unrelated entries (the single-value
 API example assumes an empty field, so read-modify-write), and restrict
 who may change the network attachment. Compose never writes this
 setting. Before retiring, renumbering or reassigning the address remove
@@ -97,4 +104,5 @@ and `no-new-privileges`, refused absent and invalid input before serving,
 issued from the local CA, redirected without an internal port, and
 forwarded to the stub; adaptation succeeded for all three modes. The
 whole-value guard cases and the unset-address adaptation were not part of
-P2 and are first executed at Apply.
+P2; a guard-input probe measures them and task 2.3 quotes its results
+before approval.

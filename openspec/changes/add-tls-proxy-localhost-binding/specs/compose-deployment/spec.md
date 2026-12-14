@@ -36,6 +36,21 @@ The development stack SHALL provide an optional `caddy` service gated by the `tl
 - **WHEN** an operator reads the published deployment documentation
 - **THEN** it states that a publicly resolvable site obtains a public ACME certificate, that an internal deployment selects the local CA by mode, and that the local CA's root certificate must be distributed to clients that are not on the host
 
+### Requirement: The proxy network's range avoids the daemon's default pools
+The proxy's compose network SHALL use a fixed range outside Docker's built-in default address pools, and SHALL keep the proxy's fixed address outside the network's dynamic allocation range, so joining the network cannot collide with a bridge the daemon allocated on its own. Because privacyIDEA joins the network whether or not the profile is enabled, a range that overlaps a built-in pool SHALL NOT be accepted.
+
+#### Scenario: The range is outside the built-in pools
+- **WHEN** the proxy's compose network declaration is read
+- **THEN** its subnet lies outside `172.17.0.0/16`–`172.31.0.0/16` and `192.168.0.0/16`, and its dynamic range is a subset that excludes the proxy's fixed address
+
+#### Scenario: A default start still creates the network
+- **WHEN** the stack is started with the `tls` profile inactive, because privacyIDEA joins the network regardless
+- **THEN** the network is created without an overlap against the daemon's own bridges, and a genuine overlap refuses the start rather than renumbering anything
+
+#### Scenario: The trust value is the fixed address
+- **WHEN** the deployment documentation names the value for `Override Authorization Clients`
+- **THEN** it is the same address the compose file assigns to the proxy, not a range
+
 ### Requirement: The proxy holds no capabilities and reaches privacyIDEA over one network
 The proxy SHALL declare `cap_drop: ["ALL"]`, no `cap_add` and `no-new-privileges`, SHALL keep its state in the proxy's own volumes, and SHALL bind only container ports above the privileged range, so the process needs no Linux capability whatever user it runs as. It SHALL reach `pi` over one compose network whose address range the repository fixes, without `pi` becoming reachable through a published port.
 
@@ -187,12 +202,16 @@ The repository documentation that restates the compose service set, the publishe
 - **WHEN** a document describes what the declared compose hardening check enforces
 - **THEN** it includes the exposure assertions this change adds and does not describe the check as covering only escalation, capability, logging and readiness
 
-### Requirement: The compose hardening check refuses an exposed privacyIDEA port
-The declared compose hardening check SHALL fail closed when a required compose file publishes the privacyIDEA service's plain-HTTP container port on a host address other than `127.0.0.1`, naming the file, the service and the published address. It SHALL also fail closed when the proxy service rendered with every profile enabled publishes a host port other than its client-facing 80 and 443, naming the file, the service and the offending port.
+### Requirement: The compose hardening check keeps every privacyIDEA publish on loopback
+The declared compose hardening check SHALL assert, keyed by service rather than by container port, that every published port of the privacyIDEA service binds `127.0.0.1`, and SHALL name that service and the offending address in its diagnostic. It SHALL also fail closed when the proxy service rendered with every profile enabled publishes a host port other than its client-facing 80 and 443, naming the file, the service and the offending port.
 
 #### Scenario: A broad privacyIDEA publish is refused
-- **WHEN** a required compose file publishes the privacyIDEA service's plain-HTTP container port on `0.0.0.0` or another non-loopback host address
-- **THEN** the declared check exits non-zero naming the file, the service and the published address
+- **WHEN** a required compose file publishes a port of the privacyIDEA service on `0.0.0.0` or another non-loopback host address
+- **THEN** the declared check exits non-zero naming the file, that service and the published address
+
+#### Scenario: The proxy's own port is not mistaken for exposure
+- **WHEN** the proxy publishes `80:8080` in the same render and a container-port-keyed assertion would flag it
+- **THEN** the check's exposure assertion is keyed to the privacyIDEA service, so that publish is judged only by the proxy's 80/443 rule
 
 #### Scenario: A proxy port outside its client-facing pair is refused
 - **WHEN** the proxy service rendered with every profile enabled publishes a host port other than 80 and 443
@@ -201,6 +220,39 @@ The declared compose hardening check SHALL fail closed when a required compose f
 #### Scenario: The exposure contract holds
 - **WHEN** every required compose file publishes privacyIDEA on loopback and the proxy on 80 and 443 only
 - **THEN** the exposure assertions pass and the check's remaining assertions decide its exit status
+
+### Requirement: The compose hardening check asserts the proxy's declaration
+The declared compose hardening check SHALL assert, from the compose source rather than only from a rendered model, that the proxy declares the optional `caddy.env` environment file and a digest-pinned image, because a render resolves a service `env_file` into environment values and never exposes the reference. It SHALL fail closed naming the file and the missing or unpinned declaration.
+
+#### Scenario: The environment-file reference is absent
+- **WHEN** the proxy declares no `env_file` entry for `caddy.env`, or declares it without the optional form
+- **THEN** the declared check exits non-zero naming the file and the service
+
+#### Scenario: The image is not pinned by digest
+- **WHEN** the proxy's image reference carries no `@sha256:` digest
+- **THEN** the declared check exits non-zero naming the file, the service and the rule
+
+### Requirement: The compose hardening check refuses an older Compose
+The declared compose hardening check SHALL refuse a Compose older than the version the stack needs to render, exiting non-zero with a diagnostic that names the required floor and the feature that requires it, instead of reporting an unexplained render failure.
+
+#### Scenario: An older Compose is refused
+- **WHEN** the check runs where the Compose version is below the floor the optional environment-file form needs
+- **THEN** it exits non-zero naming the floor and the reason, before it renders any file
+
+### Requirement: Retiring the TLS proxy is an ordered operation
+The deployment documentation SHALL give the retirement as ordered steps: remove the trust entry, remove only the proxy and keep its volumes, undo any broad override and restore the base URL, recreate privacyIDEA, then verify that only `127.0.0.1:8080` remains. It SHALL state that the project's network survives removal until removed explicitly, and that reverting the compose file reopens plain HTTP unless the loopback binding is kept.
+
+#### Scenario: The retirement steps are ordered
+- **WHEN** an operator reads the retirement procedure
+- **THEN** the trust entry is removed before the proxy is stopped, the proxy is removed without stopping unrelated services, its volumes are kept, and the verification of loopback-only with no proxy listener is the last step
+
+#### Scenario: The network outlives the service
+- **WHEN** the proxy service is removed and the profile disabled
+- **THEN** the documentation states that the project's network survives until it is removed explicitly, so a renumbered range is not left occupying the old one
+
+#### Scenario: A full revert reopens plain HTTP
+- **WHEN** an operator reverts the compose file instead of retiring only the proxy
+- **THEN** the documentation states that plain HTTP is served on every interface again unless the loopback binding is retained
 
 ## MODIFIED Requirements
 
