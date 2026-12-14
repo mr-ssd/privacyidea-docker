@@ -254,7 +254,9 @@ stage_db_defaults() {
                 die "could not stage the database client defaults file inside '$DB_SERVICE'"
             ;;
         postgresql)
-            printf '%s:%s:%s:%s:%s\n' "$DB_HOST" "$DB_PORT" "$DB_NAME" "$DB_USER" "$password" |
+            # libpq matches the whole entry, so the database field is a
+            # wildcard: the same file serves pg_dump, psql and createdb.
+            printf '%s:%s:*:%s:%s\n' "$DB_HOST" "$DB_PORT" "$DB_USER" "$password" |
                 docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
                 die "could not stage the database client defaults file inside '$DB_SERVICE'"
             ;;
