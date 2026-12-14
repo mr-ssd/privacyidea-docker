@@ -11,6 +11,13 @@ services:
       - pg_db_password
     volumes:
       - postgresql_data:/var/lib/postgresql/data
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     healthcheck:
       test:
         - 'CMD'
@@ -48,6 +55,21 @@ services:
     depends_on:
       postgresql:
         condition: service_healthy
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/privacyidea_healthcheck.sh']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
 secrets:
   pg_db_password:

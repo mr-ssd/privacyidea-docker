@@ -13,6 +13,13 @@ services:
       - pi_db_password
     volumes:
       - pi_db_data:/var/lib/mysql
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     healthcheck:
       test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
       interval: 10s
@@ -44,6 +51,21 @@ services:
     depends_on:
       pi-db:
         condition: service_healthy
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/privacyidea_healthcheck.sh']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
   # Scheduler role of the same image, opt-in behind the `cron` profile.
   # volumes_from counts as a startup dependency only: Compose starts pi-cron
   # after the `pi` container is running (rendered as
@@ -54,7 +76,8 @@ services:
   # The environment below must stay in step with `pi`: the scheduler reads the
   # same rendered configuration, database settings, audit module and signing
   # settings, and a web-only override it cannot reproduce keeps rotation
-  # disabled (it never falls back to the SQL writer).
+  # disabled (it never falls back to the SQL writer). It carries the same
+  # hardening as the web service but no health probe, because it serves no HTTP.
   pi-cron:
     profiles: ["cron"]
     build: .
@@ -87,6 +110,15 @@ services:
     depends_on:
       pi-db:
         condition: service_healthy
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
   wp-db:
     image: mariadb:10.11
     ports:
@@ -101,6 +133,13 @@ services:
       - wp_db_password
     volumes:
       - wp_db_data:/var/lib/mysql
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     healthcheck:
       test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
       interval: 10s
@@ -120,6 +159,13 @@ services:
       - WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password
     secrets:
       - wp_db_password
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 secrets:
   pi_db_root_password:

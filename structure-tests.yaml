@@ -47,6 +47,16 @@ fileExistenceTests:
     path: "/usr/local/bin/pi-cron.py"
     shouldExist: true
     permissions: "-rwxr-xr-x"
+  - name: "Readiness probe script"
+    path: "/usr/local/bin/privacyidea_healthcheck.sh"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: "Runtime curl binary"
+    path: "/usr/bin/curl"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
   - name: "Gunicorn binary in venv"
     path: "/opt/privacyidea/bin/gunicorn"
     shouldExist: true
@@ -75,6 +85,10 @@ commandTests:
   - name: "Common script has valid bash syntax"
     command: "bash"
     args: ["-n", "/usr/local/bin/_privacyidea_common.sh"]
+    exitCode: 0
+  - name: "Readiness probe script has valid bash syntax"
+    command: "bash"
+    args: ["-n", "/usr/local/bin/privacyidea_healthcheck.sh"]
     exitCode: 0
   - name: "Enckey canary script compiles"
     command: "/opt/privacyidea/bin/python"

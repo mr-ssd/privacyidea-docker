@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+#
+# Fail-closed regression cases for `tests/test-compose-hardening.sh`, run by the
+# `Compose hardening contract` CI job after the check itself.
+#
+# Each case copies the two operator compose files and the check into a throwaway
+# git repository, mutates one thing, and requires the check to exit non-zero with
+# the diagnostic that names the offender. A baseline case requires exit 0, so a
+# check that fails everything cannot pass either.
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+check_script="$repo_root/tests/test-compose-hardening.sh"
+if ! work_dir="$(mktemp -d)"; then
+  printf '[FATAL] cannot create a work directory under TMPDIR; refusing to write any fixture\n' >&2
+  exit 1
+fi
+scratch="$work_dir/repo"
+real_docker="$(command -v docker)"
+
+# A caller may export Git's repository-locating variables. Every scratch-repo
+# operation clears them so the suite can only stage files inside its own
+# work_dir, and the check under test is invoked the same way.
+git_env=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
+  -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES
+  -u GIT_COMMON_DIR -u GIT_NAMESPACE)
+
+scratch_git() {
+  "${git_env[@]}" git -C "$scratch" "$@"
+}
+
+cleanup() {
+  rm -rf "$work_dir"
+}
+trap cleanup EXIT
+
+passed=0
+failed=0
+
+fail() {
+  printf '[FAIL] %s\n' "$*" >&2
+  failed=$((failed + 1))
+}
+
+pass() {
+  passed=$((passed + 1))
+}
+
+reset_fixtures() {
+  cp "$repo_root/docker-compose.yml" "$scratch/docker-compose.yml"
+  cp "$repo_root/example/docker-compose-posgresql.yml" \
+    "$scratch/example/docker-compose-posgresql.yml"
+  rm -f "$scratch/example/docker-compose-café.yml" "$scratch/Docker-Compose-Test.YML"
+  scratch_git add -A
+}
+
+# Run the check under test inside the scratch repository. Arguments after the
+# description are passed through (this check's own extra environment is set by
+# the caller), and Git's repository-locating variables are cleared so the check
+# always inventories the scratch repository.
+run_check() {
+  ( cd "$scratch" && "${git_env[@]}" bash tests/test-compose-hardening.sh "$@" )
+}
+
+expect_result() {
+  local description="$1"
+  local want_status="$2"
+  local want_output="$3"
+  shift 3
+  local output status=0
+
+  output="$(run_check "$@" 2>&1)" || status=$?
+  if [ "$status" -ne "$want_status" ]; then
+    fail "$description: exit $status, expected $want_status"
+    return
+  fi
+  if [ -n "$want_output" ] && ! printf '%s' "$output" | grep -q -- "$want_output"; then
+    fail "$description: output did not contain '$want_output'"
+    return
+  fi
+  pass
+}
+
+# Same, with KEY=VALUE environment assignments before the check's own defaults.
+expect_env_result() {
+  local description="$1"
+  local want_status="$2"
+  local want_output="$3"
+  shift 3
+  local output status=0
+
+  output="$( cd "$scratch" && "${git_env[@]}" env "$@" bash tests/test-compose-hardening.sh 2>&1 )" || status=$?
+  if [ "$status" -ne "$want_status" ]; then
+    fail "$description: exit $status, expected $want_status"
+    return
+  fi
+  if [ -n "$want_output" ] && ! printf '%s' "$output" | grep -q -- "$want_output"; then
+    fail "$description: output did not contain '$want_output'"
+    return
+  fi
+  pass
+}
+
+mkdir -p "$scratch/tests" "$scratch/example"
+cp "$check_script" "$scratch/tests/test-compose-hardening.sh"
+scratch_git init -q
+reset_fixtures
+
+expect_result "baseline contract holds" 0 "" --no-image
+
+# 1. A profile-gated service is still an operator-facing service; `config` omits
+# inactive profiles unless every profile is enabled.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "\nsecrets:\n"
+assert needle in text
+block = "\n  profiled:\n    image: redis:8\n    profiles: [\"extra\"]\n"
+path.write_text(text.replace(needle, block + needle, 1))
+PY
+expect_result "a profiled service without hardening is refused" 1 "service 'profiled'" --no-image
+reset_fixtures
+
+# 2. An explicitly disabled healthcheck renders beside the expected command and
+# timings but never runs.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "      start_period: 30s\n"
+assert needle in text
+path.write_text(text.replace(needle, needle + "      disable: true\n", 1))
+PY
+expect_result "a disabled readiness probe is refused" 1 "enabled shared readiness probe" --no-image
+reset_fixtures
+
+# 3. A local build runs this repository's Dockerfile, so the third-party
+# exception must not apply whatever tag the service also names.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "  pi-db:\n    image: mariadb:10.11\n"
+assert needle in text
+path.write_text(text.replace(needle, "  pi-db:\n    build: .\n    image: mariadb:10.11\n", 1))
+PY
+expect_result "an exception with a local build is refused" 1 "does not drop every capability" --no-image
+reset_fixtures
+
+# 4. `git ls-files` quotes a non-ASCII display path; reading NUL-delimited paths
+# keeps the candidate visible instead of silently skipping it.
+printf 'services: {}\n' >"$scratch/example/docker-compose-café.yml"
+scratch_git add -A
+expect_result "a non-ASCII compose basename is refused" 1 \
+  "unclassified compose file 'example/docker-compose-café.yml'" --no-image
+reset_fixtures
+
+# 4b. Candidate detection is case-insensitive, classification is exact: a
+# case-variant fixture name is a candidate, not this repository's fixture.
+printf 'services: {}\n' >"$scratch/Docker-Compose-Test.YML"
+scratch_git add -A
+expect_result "a case-variant fixture name is refused" 1 \
+  "unclassified compose file 'Docker-Compose-Test.YML'" --no-image
+
+# 4c. An inherited `nocasematch` must not turn the same file into the fixture.
+shopt_status=0
+shopt_output="$( cd "$scratch" && "${git_env[@]}" bash -O nocasematch tests/test-compose-hardening.sh --no-image 2>&1 )" || shopt_status=$?
+if [ "$shopt_status" -eq 0 ] ||
+  ! printf '%s' "$shopt_output" | grep -q "unclassified compose file 'Docker-Compose-Test.YML'"; then
+  fail "a case-variant fixture passed under bash -O nocasematch"
+else
+  pass
+fi
+reset_fixtures
+
+# 5. A render error is reported, not treated as absent.
+printf 'services: [\n' >"$scratch/example/docker-compose-posgresql.yml"
+expect_result "a broken required compose file is refused" 1 "rendering failed" --no-image
+reset_fixtures
+
+# 5b. An unusable TMPDIR must fail before any fixture is written.
+expect_env_result "an unusable TMPDIR fails before any fixture" 1 "cannot create a work directory" \
+  TMPDIR=/nonexistent/absent
+
+# 5c. Policy violations each name the file, the service and the rule.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '    cap_drop:\n      - "ALL"\n'
+assert needle in text
+path.write_text(text.replace(needle, "", 1))
+PY
+expect_result "a removed capability drop is refused" 1 "does not drop every capability" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '    cap_drop:\n      - "ALL"\n'
+assert needle in text
+path.write_text(text.replace(needle, needle + '    cap_add:\n      - "SYS_ADMIN"\n', 1))
+PY
+expect_result "an added capability is refused" 1 "declares a capability addition" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '  pi-db:\n'
+assert needle in text
+path.write_text(text.replace(needle, needle + '    cap_add:\n      - "SYS_ADMIN"\n', 1))
+PY
+expect_result "a capability added to a named exception is refused" 1 "declares a capability addition" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "  pi:\n    build: .\n"
+assert needle in text
+path.write_text(text.replace(needle, "  pi:\n    privileged: true\n    build: .\n", 1))
+PY
+expect_result "privileged mode is refused" 1 "sets privileged: true" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "      interval: 30s\n"
+assert needle in text
+path.write_text(text.replace(needle, "      interval: 60s\n", 1))
+PY
+expect_result "a changed probe timing is refused" 1 "probe timings 30s/5s/3/30s" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '        max-file: "5"\n'
+assert needle in text
+path.write_text(text.replace(needle, '        max-file: "3"\n', 1))
+PY
+expect_result "a changed logging option is refused" 1 "does not bound its logs at max-file 5" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+start = text.index("  wp:\n")
+end = text.index("\nsecrets:\n", start)
+path.write_text(text[:start] + text[end + 1:])
+PY
+expect_result "a missing expected service is refused" 1 "expected service 'wp' is missing" --no-image
+reset_fixtures
+
+# 6. The suite must never stage into a caller-supplied git repository.
+caller="$work_dir/caller"
+mkdir -p "$caller"
+"${git_env[@]}" git -C "$caller" init -q
+printf 'sentinel\n' >"$caller/sentinel.txt"
+printf 'tracked\n' >"$caller/tracked.txt"
+"${git_env[@]}" git -C "$caller" add tracked.txt
+caller_index_before="$("${git_env[@]}" git -C "$caller" ls-files -s)"
+caller_status_before="$("${git_env[@]}" git -C "$caller" status --porcelain)"
+caller_check_status=0
+caller_output="$( cd "$scratch" && env GIT_DIR="$caller/.git" GIT_WORK_TREE="$caller" \
+  bash tests/test-compose-hardening.sh --no-image 2>&1 )" || caller_check_status=$?
+caller_index_after="$("${git_env[@]}" git -C "$caller" ls-files -s)"
+caller_status_after="$("${git_env[@]}" git -C "$caller" status --porcelain)"
+if [ "$caller_check_status" -ne 0 ]; then
+  fail "the check failed under an inherited GIT_DIR: $(printf '%s' "$caller_output" | head -n 1)"
+elif [ "$caller_index_before" != "$caller_index_after" ] ||
+  [ "$caller_status_before" != "$caller_status_after" ]; then
+  fail "an inherited GIT_DIR let the suite change the caller's index or worktree"
+else
+  pass
+fi
+
+# 7. Image durations are compared exactly, not floored: 30.5 s must not pass
+# against the rendered 30 s. A docker shim answers only `image inspect`.
+mkdir -p "$work_dir/bin"
+cat >"$work_dir/bin/docker" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "image" ] && [ "\$2" = "inspect" ] && [ -n "\${FAKE_INSPECT:-}" ]; then
+  cat "\$FAKE_INSPECT"
+  exit 0
+fi
+exec "$real_docker" "\$@"
+EOF
+chmod 755 "$work_dir/bin/docker"
+
+healthcheck_probe='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
+make_inspect() {
+  local interval_ns="$1"
+  local file="$2"
+
+  python3 - "$interval_ns" "$file" "$healthcheck_probe" <<'PY'
+import json
+import sys
+
+interval = int(sys.argv[1])
+with open(sys.argv[2], "w") as handle:
+    json.dump([{"Config": {"Healthcheck": {
+        "Test": json.loads(sys.argv[3]),
+        "Interval": interval,
+        "Timeout": 5000000000,
+        "StartPeriod": 30000000000,
+        "Retries": 3,
+    }}}], handle)
+PY
+}
+
+make_inspect 30000000000 "$work_dir/exact.json"
+expect_env_result "exact image durations pass" 0 "" \
+  "PATH=$work_dir/bin:$PATH" "FAKE_INSPECT=$work_dir/exact.json" IMAGE=fake:exact
+
+make_inspect 30500000000 "$work_dir/fractional.json"
+expect_env_result "a fractional image interval is refused" 1 "HEALTHCHECK metadata does not match" \
+  "PATH=$work_dir/bin:$PATH" "FAKE_INSPECT=$work_dir/fractional.json" IMAGE=fake:fractional
+
+printf '%s assertions passed, %s failed\n' "$passed" "$failed"
+if [ "$failed" -ne 0 ]; then
+  exit 1
+fi

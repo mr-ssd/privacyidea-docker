@@ -101,6 +101,45 @@ jobs:
       - name: Check compose secret delivery
         run: bash tests/test-compose-secrets.sh
 
+  # Render-only check: it needs no image, build or secret, so it stays out of
+  # the image matrix. `config --format json` and the `--profile '*'` wildcard
+  # used to find profile-gated services both work on Compose 2.19 (verified on
+  # the v2.19.0 release), which the runner image far exceeds.
+  compose-hardening:
+    name: Compose hardening contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check compose hardening policy
+        run: bash tests/test-compose-hardening.sh --no-image
+
+      - name: Compose hardening fail-closed cases
+        run: bash tests/test-compose-hardening-cases.sh
+
+  # The shipped probe is exercised against local loopback listeners; it needs no
+  # image, build or secret.
+  healthcheck-probe:
+    name: Readiness probe behaviour
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check readiness probe behaviour
+        run: bash tests/test-healthcheck-probe.sh
+
   openspec:
     name: OpenSpec validation
     runs-on: ubuntu-24.04
@@ -212,6 +251,13 @@ jobs:
 
       - name: Container structure test
         run: container-structure-test test --image privacyidea:test --config structure-tests.yaml
+
+      # The image's HEALTHCHECK metadata is compared with the rendered compose
+      # probe on each architecture, after normalising inspect nanoseconds.
+      - name: Compose hardening check
+        env:
+          IMAGE: privacyidea:test
+        run: bash tests/test-compose-hardening.sh
 
       - name: Integration test
         run: |

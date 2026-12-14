@@ -60,6 +60,8 @@ make run
 
 `make run` starts only the web role. The maintenance scheduler is the same image behind an opt-in `cron` profile and is started separately, after the web role has bootstrapped (see [Maintenance scheduler](#maintenance-scheduler-pi-cron)).
 
+The `pi` service runs with no Linux capabilities (`cap_drop: ["ALL"]`), `no-new-privileges`, and Docker `json-file` logs bounded to five 10 MB files per container; the compose hardening check rejects `privileged: true` and `cap_add`. Its health status in `docker compose ps` comes from `/usr/local/bin/privacyidea_healthcheck.sh`, which follows the listener the entrypoint serves and refuses one it cannot mirror, in which case supply a matching probe. The published image carries the same `HEALTHCHECK`. Build the matching image before recreating any service, including the example stack, because an older image has no probe executable, and recreate the container after changing the TLS mount so the listener and the probe's observed files agree.
+
 > [!CAUTION]
 > The compose stack in this repository is a development and demo environment. Every credential it uses now comes from a local secret file that `make secrets` generates, but a deployment must supply its own files or use an external secret manager, never inline compose values. The credentials committed to this repository before this change are public: rotate them in your deployment.
 >
@@ -307,6 +309,12 @@ After you create a container in an environment, the container entry point execut
   4. Encryption key verification: Records the encryption-key canary when it is absent and verifies it against the configured key (see below).
   5. PrivacyIDEA startup: Launches privacyIDEA.
 
+### Readiness healthcheck
+
+The image declares a `HEALTHCHECK` and the `pi` service mirrors it in Compose. `/usr/local/bin/privacyidea_healthcheck.sh` requests `/healthz/readyz` on the listener the entrypoint serves: HTTPS on `PI_SSLPORT` (default 8443) when both `/etc/privacyidea/server.key` and `server.crt` exist, otherwise HTTP on `GUNICORN_PORT` (default 8080), with a nonempty `GUNICORN_BIND` overriding either port. It issues one loopback GET with a 4 second client timeout and exits 0 only on HTTP 200.
+
+It observes readiness only: it does not gate startup, restart the container or change the gunicorn handoff. A slow first bootstrap costs health status, not the container. An unsupported listener — a Unix socket, or a host outside `0.0.0.0`/`127.0.0.1` — is refused rather than guessed, and the operator supplies a matching probe.
+
 ### Encryption key verification
 
 Before gunicorn starts, the entrypoint records and verifies an encryption-key canary: a fixed known plaintext encrypted with the configured encryption key and stored in the privacyIDEA configuration table under the reserved key `__enckey_canary_v1`. The canary is written once, when it is absent, and an existing row is never replaced.
@@ -401,14 +409,17 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The six declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the canary and scheduler checks' image:
+The eight declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the image-dependent checks:
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
 bash tools/openspec/run.sh validate --archived
 bash tests/test-release-input.sh
 bash tests/test-compose-secrets.sh
-make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next two checks
+bash tests/test-compose-hardening.sh --no-image   # renders both stacks, needs no image
+bash tests/test-healthcheck-probe.sh
+make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next three checks
+bash tests/test-compose-hardening.sh
 bash tests/test-enckey-canary.sh
 bash tests/test-pi-cron.sh
 ```
