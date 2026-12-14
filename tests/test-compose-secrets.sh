@@ -22,6 +22,32 @@ set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# The exact refusal diagnostics the contract requires. The lock refusal names the
+# path only; a creation failure names no manual removal; an unmarked staging
+# directory is refused as not owned.
+lock_held_refusal="[ERROR] another run holds secrets/.lock. Refusing to change any file. If no run is active, remove it by hand: rm -rf secrets/.lock"
+lock_create_refusal="[ERROR] could not create secrets/.lock. Refusing to change any file."
+staging_unowned_refusal="[ERROR] secrets/.make is not owned by make secrets. Refusing to change any file."
+
+# Run a command under a wall-clock bound without depending on GNU timeout, so a
+# regression that blocks on a non-regular marker fails the check instead of
+# hanging it.
+run_bounded() {
+  local limit="$1"
+  shift
+  local pid watcher rc
+
+  "$@" &
+  pid=$!
+  ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) &
+  watcher=$!
+  wait "$pid"
+  rc=$?
+  kill "$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
+  return "$rc"
+}
+
 passed=0
 failed=0
 work_dir="$(mktemp -d)"
@@ -108,10 +134,12 @@ expect_env_path() {
   local service="$3"
   local key="$4"
   local expected="$5"
-  local actual
 
-  actual="$(jq -r --arg svc "$service" --arg key "$key" '.services[$svc].environment[$key] // empty' "$rendered")"
-  if [ "$actual" != "$expected" ]; then
+  # Compared inside jq: a shell capture strips trailing line feeds and would
+  # accept a value that differs from the expected one only by them.
+  if ! jq -e --arg svc "$service" --arg key "$key" --arg expected "$expected" \
+    '(.services[$svc].environment // {}) | has($key) and .[$key] == $expected' \
+    "$rendered" >/dev/null 2>&1; then
     fail "$file: service '$service' variable '$key' should be '$expected', got a different value"
     return 1
   fi
@@ -151,11 +179,33 @@ check_secret_files() {
   fi
 }
 
+# Compare one grant's rendered target exactly. The rendered target field itself
+# is compared: an absent, null or non-string target is a failure, never a reason
+# to fall back to the default path.
+expect_grant_target() {
+  local file="$1"
+  local rendered="$2"
+  local service="$3"
+  local source="$4"
+
+  if ! jq -e --arg svc "$service" --arg src "$source" --arg expected "/run/secrets/$source" '
+    [.services[$svc].secrets[]? | select(.source == $src) | .target] as $targets
+    | ($targets | length) == 1
+      and (($targets[0] | type) == "string")
+      and ($targets[0] == $expected)
+  ' "$rendered" >/dev/null 2>&1; then
+    fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
+    return 1
+  fi
+  pass
+  return 0
+}
+
 check_grants() {
   local file="$1"
   local rendered="$2"
   local expected_grants="$3"
-  local service expected actual pair source target
+  local service expected actual pair source
 
   for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
     expected=""
@@ -169,12 +219,7 @@ check_grants() {
       continue
     fi
     for source in $expected; do
-      target="$(jq -r --arg svc "$service" --arg src "$source" '.services[$svc].secrets[]? | select(.source == $src) | .target // empty' "$rendered")"
-      if [ "$target" != "/run/secrets/$source" ]; then
-        fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
-        continue
-      fi
-      pass
+      expect_grant_target "$file" "$rendered" "$service" "$source" || continue
     done
     if ! jq -e --arg svc "$service" \
       '([.services[$svc].secrets[]? | "/run/secrets/" + .source] | sort) == ([.services[$svc].environment // {} | to_entries[] | select(.value | type == "string" and startswith("/run/secrets/")) | .value] | sort)' \
@@ -250,13 +295,43 @@ check_stack() {
 # value, a renamed mount target or a whitespace-containing target must name the
 # file, service or key and the expected form, and must never echo the value or
 # any part of the rendered target.
+# Run one expectation helper in a subshell and require exactly one diagnostic
+# line, the safe file/service/key message. The helper's counters stay isolated,
+# and a diagnostic that echoed the observed value would add a line and fail.
+expect_exact_failure() {
+  local subject="$1"
+  local expected="$2"
+  shift 2
+  local err="$work_dir/diagnostics/last.err"
+  local out="$work_dir/diagnostics/last.out"
+
+  if ( "$@" ) >"$out" 2>"$err"; then
+    fail "diagnostics: $subject was accepted"
+    return
+  fi
+  if [ -s "$out" ]; then
+    fail "diagnostics: $subject wrote to stdout instead of only the safe diagnostic"
+    return
+  fi
+  if [ "$(wc -l <"$err")" -ne 1 ] || [ "$(cat "$err")" != "[FAIL] $expected" ]; then
+    fail "diagnostics: $subject did not produce exactly the expected file/service/key diagnostic"
+    return
+  fi
+  pass
+}
+
+# Negative cases for the diagnostics themselves: a failure caused by an inline
+# value, a renamed mount target, a whitespace-containing target, a grant with no
+# rendered target or a rendered reference that ends in a line feed must name the
+# file, service or key and the expected form, in exactly one line, and must never
+# echo the value or any part of the rendered target.
 check_diagnostics() {
   local tmp="$work_dir/diagnostics"
   local marker="cst-synthetic-marker-51f0c8"
   local file="$tmp/docker-compose.yml"
   local rendered="$tmp/rendered.json"
   local output
-  local grants="pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password"
+  local grant_diagnostic
 
   rm -rf "$tmp"
   mkdir -p "$tmp/secrets"
@@ -276,20 +351,16 @@ check_diagnostics() {
     pass
   fi
 
+  grant_diagnostic="$file: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'"
+
   sed "s|      - pi_admin_password$|      - source: pi_admin_password\n        target: renamed_admin_password|" \
     "$repo_root/docker-compose.yml" >"$file"
   if ! render "$file" "$rendered"; then
     fail "diagnostics: the renamed-target compose file did not render"
     return
   fi
-  output="$( ( check_grants "$file" "$rendered" "$grants" ) 2>&1 )"
-  if ! printf '%s' "$output" | grep -q "does not mount at"; then
-    fail "diagnostics: a renamed mount target was not reported"
-  elif printf '%s' "$output" | grep -q "renamed_admin_password"; then
-    fail "diagnostics: a failure printed the rendered mount target"
-  else
-    pass
-  fi
+  expect_exact_failure "a renamed mount target" "$grant_diagnostic" \
+    expect_grant_target "$file" "$rendered" pi pi_admin_password
 
   sed "s|      - pi_admin_password$|      - source: pi_admin_password\n        target: 'SYNTHETIC-MARKER suffix'|" \
     "$repo_root/docker-compose.yml" >"$file"
@@ -297,14 +368,42 @@ check_diagnostics() {
     fail "diagnostics: the whitespace-target compose file did not render"
     return
   fi
-  output="$( ( check_grants "$file" "$rendered" "$grants" ) 2>&1 )"
-  if ! printf '%s' "$output" | grep -q "does not mount at"; then
-    fail "diagnostics: a whitespace-containing target was not reported"
-  elif printf '%s' "$output" | grep -Eq "SYNTHETIC-MARKER|suffix"; then
-    fail "diagnostics: a whitespace-containing target leaked into the failure output"
-  else
-    pass
+  expect_exact_failure "a whitespace-containing target" "$grant_diagnostic" \
+    expect_grant_target "$file" "$rendered" pi pi_admin_password
+
+  # A grant target whose only defect is a trailing line feed: the exact jq
+  # comparison must reject it, and the diagnostic must not echo the line feed.
+  sed "s|      - pi_admin_password\$|      - source: pi_admin_password\n        target: \"/run/secrets/pi_admin_password\\\\n\"|" \
+    "$repo_root/docker-compose.yml" >"$file"
+  if ! render "$file" "$rendered"; then
+    fail "diagnostics: the line-feed-target compose file did not render"
+    return
   fi
+  expect_exact_failure "a grant target ending in a line feed" "$grant_diagnostic" \
+    expect_grant_target "$file" "$rendered" pi pi_admin_password
+
+  # The same defect on a *_FILE value.
+  sed "s|      - PI_PEPPER_FILE=/run/secrets/pi_pepper\$|      - \"PI_PEPPER_FILE=/run/secrets/pi_pepper\\\\n\"|" \
+    "$repo_root/docker-compose.yml" >"$file"
+  if ! render "$file" "$rendered"; then
+    fail "diagnostics: the line-feed-value compose file did not render"
+    return
+  fi
+  expect_exact_failure "a secret file variable ending in a line feed" \
+    "$file: service 'pi' variable 'PI_PEPPER_FILE' should be '/run/secrets/pi_pepper', got a different value" \
+    expect_env_path "$file" "$rendered" pi PI_PEPPER_FILE /run/secrets/pi_pepper
+
+  # A rendered grant with no target, or a non-string target, must fail rather
+  # than fall back to the default path.
+  printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password"}],"environment":{}}}}' >"$tmp/absent.json"
+  expect_exact_failure "a grant with no rendered target" \
+    "$tmp/absent.json: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'" \
+    expect_grant_target "$tmp/absent.json" "$tmp/absent.json" pi pi_admin_password
+
+  printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password","target":12}],"environment":{}}}}' >"$tmp/nonstring.json"
+  expect_exact_failure "a grant with a non-string rendered target" \
+    "$tmp/nonstring.json: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'" \
+    expect_grant_target "$tmp/nonstring.json" "$tmp/nonstring.json" pi pi_admin_password
 }
 
 # Generation and cleanup cases, including the single-lock rule: a live or
@@ -315,7 +414,7 @@ check_generation() {
   local work="$1"
   local snapshot="$2"
   local dir="$work/secrets"
-  local id recipe unchanged remaining
+  local id recipe unchanged remaining real_mkdir
 
   mkdir -p "$snapshot"
 
@@ -382,8 +481,8 @@ check_generation() {
     printf '%s\n' "$$" >"$dir/.lock/pid"
     if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$work/lock-live.log" 2>&1; then
       fail "make $recipe: a live lock was not refused"
-    elif ! grep -q 'rm -rf secrets/.lock' "$work/lock-live.log"; then
-      fail "make $recipe: the live-lock refusal does not name the manual removal"
+    elif ! grep -qxF "$lock_held_refusal" "$work/lock-live.log"; then
+      fail "make $recipe: the live-lock refusal is not the exact path-only diagnostic"
     elif [ ! -f "$dir/.lock/pid" ] || [ "$(cat "$dir/.lock/pid")" != "$$" ]; then
       fail "make $recipe: a refused contender changed the live lock"
     else
@@ -405,8 +504,8 @@ check_generation() {
     printf '%s\n' "999999" >"$dir/.lock/pid"
     if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$work/lock-dead.log" 2>&1; then
       fail "make $recipe: a dead-PID lock was recovered automatically"
-    elif ! grep -q 'rm -rf secrets/.lock' "$work/lock-dead.log"; then
-      fail "make $recipe: the dead-PID refusal does not name the manual removal"
+    elif ! grep -qxF "$lock_held_refusal" "$work/lock-dead.log"; then
+      fail "make $recipe: the dead-PID refusal is not the exact path-only diagnostic"
     elif [ ! -f "$dir/.lock/pid" ] || [ "$(cat "$dir/.lock/pid")" != "999999" ]; then
       fail "make $recipe: a refused contender changed the dead-PID lock"
     else
@@ -422,6 +521,76 @@ check_generation() {
     fi
     rm -rf "$dir/.lock"
   done
+
+  # The refusal is chosen from the acquisition result, not from a later path
+  # check: a lock released between the failed creation and the refusal is still
+  # reported as a held lock, never as a creation error.
+  mkdir -p "$work/shims"
+  cat >"$work/shims/mkdir" <<'SHIM'
+#!/usr/bin/env bash
+last="${!#}"
+if [ "${last##*/}" = ".lock" ]; then
+  error="$("$CONTEND_REAL_MKDIR" "$@" 2>&1)"
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    rm -rf "$last"
+    printf '%s\n' "$error" >&2
+    exit "$status"
+  fi
+  exit 0
+fi
+exec "$CONTEND_REAL_MKDIR" "$@"
+SHIM
+  chmod +x "$work/shims/mkdir"
+  real_mkdir="$(command -v mkdir)"
+  mkdir "$dir/.lock"
+  printf '%s\n' "999999" >"$dir/.lock/pid"
+  if ( cd "$work" && PATH="$work/shims:$PATH" CONTEND_REAL_MKDIR="$real_mkdir" \
+      make --no-print-directory -s secrets ) >"$work/lock-released.log" 2>&1; then
+    fail "make secrets: a lock released before the refusal was reported as a creation error"
+  elif ! grep -qxF "$lock_held_refusal" "$work/lock-released.log"; then
+    fail "make secrets: a released lock was not reported with the exact path-only refusal"
+  else
+    pass
+  fi
+  rm -rf "$dir/.lock"
+
+  # Interrupted acquisition: the lock exists without an owner PID. Both targets
+  # must refuse it with the same path-only diagnostic, write nothing inside it and
+  # leave the secrets alone; the operator's removal lets the next run proceed.
+  for recipe in secrets cleanup-secrets; do
+    mkdir "$dir/.lock"
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$work/lock-empty.log" 2>&1; then
+      fail "make $recipe: an empty lock was not refused"
+    elif ! grep -qxF "$lock_held_refusal" "$work/lock-empty.log"; then
+      fail "make $recipe: the empty-lock refusal is not the exact path-only diagnostic"
+    elif [ ! -d "$dir/.lock" ] || [ -L "$dir/.lock" ]; then
+      fail "make $recipe: the empty lock disappeared instead of being left in place"
+    elif [ -n "$(ls -A "$dir/.lock")" ]; then
+      fail "make $recipe: a refused contender wrote inside the empty lock"
+    else
+      unchanged=1
+      for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+        cmp -s "$snapshot/$id" "$dir/$id" || unchanged=0
+      done
+      if [ "$unchanged" != "1" ]; then
+        fail "make $recipe: a refused contender changed a secret file"
+      else
+        pass
+      fi
+    fi
+    rm -rf "$dir/.lock"
+  done
+
+  mkdir "$dir/.lock"
+  rm -rf "$dir/.lock"
+  if ! ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
+    fail "make secrets: manual removal of an empty lock did not let the next run proceed"
+  elif [ -e "$dir/.lock" ]; then
+    fail "make secrets: the lock was not released after a successful run"
+  else
+    pass
+  fi
 
   if [ -e "$dir/.lock.recover" ]; then
     fail "make secrets: a .lock.recover directory was created"
@@ -459,21 +628,355 @@ check_generation() {
   fi
   chmod 700 "$dir"
 
-  printf 'x' >"$dir/.pi_pepper.ABC123"
-  mkdir "$dir/.lock.ABC123"
-  mkdir "$dir/.lock.recover"
+  # Operator files whose names collide with the old temporary prefixes, and
+  # staging left behind by an interrupted run in the reserved location.
+  printf 'operator backup\n' >"$dir/.pi_pepper.operator-backup"
+  printf 'operator notes\n' >"$dir/.lock.operator-notes"
+  printf 'make notes\n' >"$dir/.make-notes"
   printf 'keep me\n' >"$dir/operator-note"
+  if [ "$(cat "$dir/.make/owner" 2>/dev/null)" != "make-owned" ]; then
+    fail "make secrets: the reserved staging location carries no ownership marker"
+  else
+    pass
+  fi
+  printf 'x' >"$dir/.make/pi_secret_key.ABC123"
   if ! ( cd "$work" && make --no-print-directory -s cleanup-secrets ) >/dev/null 2>&1; then
     fail "make cleanup-secrets: failed"
   else
-    remaining="$(find "$dir" -mindepth 1 -not -name operator-note | wc -l)"
+    remaining="$(find "$dir" -mindepth 1 -maxdepth 1 \
+      -not -name operator-note \
+      -not -name .pi_pepper.operator-backup \
+      -not -name .lock.operator-notes \
+      -not -name .make-notes | wc -l)"
     if [ "$remaining" != "0" ]; then
       fail "make cleanup-secrets: $remaining artifact(s) remain under secrets/"
-    elif [ ! -f "$dir/operator-note" ]; then
-      fail "make cleanup-secrets: an unrelated file was deleted"
+    elif [ -e "$dir/.make" ]; then
+      fail "make cleanup-secrets: the reserved staging location was not removed"
+    elif [ ! -f "$dir/operator-note" ] || [ "$(cat "$dir/operator-note")" != "keep me" ]; then
+      fail "make cleanup-secrets: an unrelated operator file was deleted or changed"
+    elif [ ! -f "$dir/.pi_pepper.operator-backup" ] || [ "$(cat "$dir/.pi_pepper.operator-backup")" != "operator backup" ]; then
+      fail "make cleanup-secrets: an operator file with a secret-ID prefix was deleted or changed"
+    elif [ ! -f "$dir/.lock.operator-notes" ] || [ "$(cat "$dir/.lock.operator-notes")" != "operator notes" ]; then
+      fail "make cleanup-secrets: an operator file with a lock-name prefix was deleted or changed"
+    elif [ ! -f "$dir/.make-notes" ] || [ "$(cat "$dir/.make-notes")" != "make notes" ]; then
+      fail "make cleanup-secrets: an operator file whose name starts with the staging location was deleted or changed"
     else
       pass
     fi
+  fi
+}
+
+# A symlink or non-directory secret location, or the same at the reserved
+# staging location, is refused by both targets before anything is written or
+# deleted through it: the link and the files in its target stay unchanged.
+check_symlinked_locations() {
+  local work="$1"
+  local dir="$work/secrets"
+  local target="$work/target"
+  local recipe log
+
+  rm -rf "$dir" "$target"
+  mkdir -p "$target"
+  printf 'keep pepper\n' >"$target/pi_pepper"
+  printf 'keep db\n' >"$target/pi_db_password"
+  ln -s "$target" "$dir"
+
+  for recipe in secrets cleanup-secrets; do
+    log="$work/symlink-directory-$recipe.log"
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$log" 2>&1; then
+      fail "make $recipe: a symlinked secrets/ was accepted"
+    elif ! grep -q 'exists and is not a directory' "$log"; then
+      fail "make $recipe: the symlinked secrets/ refusal did not name the directory"
+    elif [ ! -L "$dir" ]; then
+      fail "make $recipe: the secrets/ symlink was replaced"
+    elif [ ! -f "$target/pi_pepper" ] || [ "$(cat "$target/pi_pepper")" != "keep pepper" ]; then
+      fail "make $recipe: a file inside a symlinked secrets/ target was changed"
+    elif [ ! -f "$target/pi_db_password" ] || [ "$(cat "$target/pi_db_password")" != "keep db" ]; then
+      fail "make $recipe: a file inside a symlinked secrets/ target was changed"
+    else
+      pass
+    fi
+  done
+
+  rm -f "$dir" "$target/pi_pepper" "$target/pi_db_password"
+  mkdir -p "$dir"
+  printf 'keep key\n' >"$target/pi_secret_key"
+  ln -s "$target" "$dir/.make"
+
+  for recipe in secrets cleanup-secrets; do
+    log="$work/symlink-staging-$recipe.log"
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$log" 2>&1; then
+      fail "make $recipe: a symlinked secrets/.make was accepted"
+    elif ! grep -q 'secrets/.make exists and is not a directory' "$log"; then
+      fail "make $recipe: the symlinked secrets/.make refusal did not name it"
+    elif [ ! -L "$dir/.make" ]; then
+      fail "make $recipe: the secrets/.make symlink was replaced"
+    elif [ ! -f "$target/pi_secret_key" ] || [ "$(cat "$target/pi_secret_key")" != "keep key" ]; then
+      fail "make $recipe: a file inside a symlinked secrets/.make target was changed"
+    else
+      pass
+    fi
+  done
+}
+
+# Two contenders on an empty-but-existing secrets/ are released onto the
+# acquisition together. `mkdir` and `mv` shims hold the lock creation and any
+# staged rename until both contenders have arrived, so the interleaving is
+# forced rather than timed, and every rename that reaches the lock path records
+# whether its destination holds more than the owner's PID.
+# The reserved staging location belongs to make only when it carries the marker
+# generation writes when it creates it. A pre-existing operator directory there,
+# or a regular file at that path, is refused by both targets and left untouched,
+# and no secret file is written or deleted.
+check_staging_ownership() {
+  local work="$1"
+  local dir="$work/secrets"
+  local snapshot="$work/snapshot"
+  local id recipe unchanged real_mkdir
+
+  mkdir -p "$snapshot"
+  if ! ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
+    fail "make secrets: could not prepare the staging-ownership fixture"
+    return
+  fi
+
+  rm -rf "$dir/.make"
+  mkdir "$dir/.make"
+  printf 'keep this operator file\n' >"$dir/.make/operator-sentinel"
+  for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+    cp -p "$dir/$id" "$snapshot/$id"
+  done
+
+  for recipe in secrets cleanup-secrets; do
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$work/unowned-$recipe.log" 2>&1; then
+      fail "make $recipe: an operator directory at secrets/.make was accepted"
+    elif ! grep -qxF "$staging_unowned_refusal" "$work/unowned-$recipe.log"; then
+      fail "make $recipe: the unowned staging refusal is not the exact diagnostic"
+    elif [ ! -f "$dir/.make/operator-sentinel" ] || [ "$(cat "$dir/.make/operator-sentinel")" != "keep this operator file" ]; then
+      fail "make $recipe: the operator directory or its contents were changed"
+    elif [ -e "$dir/.make/owner" ]; then
+      fail "make $recipe: a run claimed an operator directory as make-owned"
+    else
+      unchanged=1
+      for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+        cmp -s "$snapshot/$id" "$dir/$id" || unchanged=0
+      done
+      if [ "$unchanged" != "1" ]; then
+        fail "make $recipe: a refused run changed a secret file"
+      else
+        pass
+      fi
+    fi
+  done
+
+  rm -rf "$dir/.make"
+  printf 'not a directory\n' >"$dir/.make"
+  for recipe in secrets cleanup-secrets; do
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$work/regular-$recipe.log" 2>&1; then
+      fail "make $recipe: a regular file at secrets/.make was accepted"
+    elif ! grep -qxF "[ERROR] secrets/.make exists and is not a directory. Refusing to change any file." "$work/regular-$recipe.log"; then
+      fail "make $recipe: the regular-file refusal is not the exact diagnostic"
+    elif [ ! -f "$dir/.make" ] || [ "$(cat "$dir/.make")" != "not a directory" ]; then
+      fail "make $recipe: the regular file at secrets/.make was changed"
+    else
+      unchanged=1
+      for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+        cmp -s "$snapshot/$id" "$dir/$id" || unchanged=0
+      done
+      if [ "$unchanged" != "1" ]; then
+        fail "make $recipe: a refused run changed a secret file"
+      else
+        pass
+      fi
+    fi
+  done
+  rm -f "$dir/.make"
+
+  # A marker that is not the exact regular file generation writes is not
+  # ownership: a symlink, a FIFO (which must not be opened) and malformed bytes
+  # are each refused by both targets, leaving the directory and every secret file
+  # untouched. Each run is bounded so a regression that reads a FIFO fails here
+  # instead of hanging the check.
+  printf 'make-owned\n' >"$work/marker-target"
+  for variant in symlink fifo missing-newline extra-bytes; do
+    rm -rf "$dir/.make"
+    mkdir "$dir/.make"
+    printf 'keep this operator file\n' >"$dir/.make/operator-sentinel"
+    case "$variant" in
+      symlink) ln -s "$work/marker-target" "$dir/.make/owner" ;;
+      fifo) mkfifo "$dir/.make/owner" ;;
+      missing-newline) printf 'make-owned' >"$dir/.make/owner" ;;
+      extra-bytes) printf 'make-owned\nextra\n' >"$dir/.make/owner" ;;
+    esac
+    for recipe in secrets cleanup-secrets; do
+      if run_bounded 20 make -C "$work" --no-print-directory -s "$recipe" >"$work/marker-$variant-$recipe.log" 2>&1; then
+        fail "make $recipe: a $variant marker at secrets/.make was accepted as ownership"
+      elif ! grep -qxF "$staging_unowned_refusal" "$work/marker-$variant-$recipe.log"; then
+        fail "make $recipe: the $variant marker refusal is not the exact diagnostic"
+      elif [ ! -f "$dir/.make/operator-sentinel" ] || [ "$(cat "$dir/.make/operator-sentinel")" != "keep this operator file" ]; then
+        fail "make $recipe: the $variant marker case changed the operator directory"
+      else
+        unchanged=1
+        for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+          cmp -s "$snapshot/$id" "$dir/$id" || unchanged=0
+        done
+        if [ "$unchanged" != "1" ]; then
+          fail "make $recipe: the $variant marker case changed a secret file"
+        else
+          pass
+        fi
+      fi
+    done
+  done
+  rm -rf "$dir/.make"
+
+  # A lock that cannot be created while no lock exists is a creation error, not a
+  # held lock, and names no manual removal. Only the lock creation is made to fail,
+  # so the case does not depend on the runner's identity or privileges.
+  mkdir -p "$work/create-shims"
+  cat >"$work/create-shims/mkdir" <<'SHIM'
+#!/usr/bin/env bash
+last="${!#}"
+if [ "${last##*/}" = ".lock" ]; then
+  printf "mkdir: cannot create directory '%s': Permission denied\n" "$last" >&2
+  exit 1
+fi
+exec "$CONTEND_REAL_MKDIR" "$@"
+SHIM
+  chmod +x "$work/create-shims/mkdir"
+  real_mkdir="$(command -v mkdir)"
+  if ( cd "$work" && PATH="$work/create-shims:$PATH" CONTEND_REAL_MKDIR="$real_mkdir" \
+      make --no-print-directory -s secrets ) >"$work/lock-create.log" 2>&1; then
+    fail "make secrets: an uncreatable lock was accepted"
+  elif ! grep -qxF "$lock_create_refusal" "$work/lock-create.log"; then
+    fail "make secrets: a lock creation failure is not reported as a creation error"
+  elif grep -q 'rm -rf secrets/.lock' "$work/lock-create.log"; then
+    fail "make secrets: a lock creation failure names the manual removal"
+  elif [ -e "$dir/.lock" ]; then
+    fail "make secrets: a failed lock creation left a lock behind"
+  else
+    pass
+  fi
+}
+
+check_simultaneous_acquisition() {
+  local work="$1"
+  local shims="$work/shims"
+  local barrier="$work/barrier"
+  local log="$work/evidence.log"
+  local real_mkdir real_mv
+  local i rc winners=0 refusals=0
+  local -a pids=() rcs=()
+
+  rm -rf "$shims" "$barrier" "$work/secrets"
+  rm -f "$work/contender-"*.log "$work/rc-"*
+  mkdir -p "$shims" "$barrier/mkdir" "$barrier/mv" "$work/secrets"
+  chmod 700 "$work/secrets"
+  : >"$log"
+  real_mkdir="$(command -v mkdir)"
+  real_mv="$(command -v mv)"
+
+  cat >"$shims/mkdir" <<'SHIM'
+#!/usr/bin/env bash
+# Record the attempt, run the creation, and hold the winning run inside the
+# acquisition until the other contender's creation has finished. The winner
+# therefore cannot release the lock before the loser has tried it, so the two
+# creations provably overlap and exactly one can succeed; no timing is relied on.
+last="${!#}"
+if [ "${last##*/}" = ".lock" ] && [ -n "${CONTEND_BARRIER:-}" ]; then
+  if [ "${CONTEND_ID:-1}" = "1" ]; then other=2; else other=1; fi
+  : >"$CONTEND_BARRIER/mkdir/$$"
+  "$CONTEND_REAL_MKDIR" "$@"
+  status=$?
+  printf 'mkdir_simultaneous status=%s\n' "$status" >>"$CONTEND_LOG"
+  : >"$CONTEND_BARRIER/mkdir/done.$$"
+  if [ "$status" -eq 0 ]; then
+    # Hold the winning acquisition until the losing recipe has entirely exited,
+    # so the loser's refusal is printed while this run still owns the lock and
+    # before it records its PID. A timeout is recorded as a failure.
+    i=0
+    while [ ! -e "$CONTEND_RC_DIR/rc-$other" ] && [ "$i" -lt 400 ]; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+    if [ ! -e "$CONTEND_RC_DIR/rc-$other" ]; then
+      printf 'barrier_timeout=1\n' >>"$CONTEND_LOG"
+    fi
+    printf 'lock_entries_before_pid=%s\n' "$(find "$last" -mindepth 1 -maxdepth 1 | wc -l)" >>"$CONTEND_LOG"
+  fi
+  exit "$status"
+fi
+exec "$CONTEND_REAL_MKDIR" "$@"
+SHIM
+
+  cat >"$shims/mv" <<'SHIM'
+#!/usr/bin/env bash
+# Hold a rename onto the lock path until both contenders are at it, then record
+# what the destination holds: more than the owner's PID means a run wrote inside
+# a live lock.
+last="${!#}"
+if [ "${last##*/}" = ".lock" ] && [ -n "${CONTEND_BARRIER:-}" ]; then
+  : >"$CONTEND_BARRIER/mv/$$"
+  i=0
+  while [ "$(find "$CONTEND_BARRIER/mv" -mindepth 1 -maxdepth 1 | wc -l)" -lt 2 ] && [ "$i" -lt 200 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  "$CONTEND_REAL_MV" "$@"
+  status=$?
+  if [ -d "$last" ]; then
+    nested="$(find "$last" -mindepth 1 -maxdepth 1 -not -name pid | wc -l)"
+    printf 'mv_staged_rename nested=%s\n' "$nested" >>"$CONTEND_LOG"
+  fi
+  exit "$status"
+fi
+exec "$CONTEND_REAL_MV" "$@"
+SHIM
+  chmod +x "$shims/mkdir" "$shims/mv"
+
+  for i in 1 2; do
+    { ( cd "$work" && PATH="$shims:$PATH" \
+        CONTEND_BARRIER="$barrier" CONTEND_LOG="$log" CONTEND_ID="$i" CONTEND_RC_DIR="$work" \
+        CONTEND_REAL_MKDIR="$real_mkdir" CONTEND_REAL_MV="$real_mv" \
+        make --no-print-directory -s secrets ) >"$work/contender-$i.log" 2>&1
+      echo "$?" >"$work/rc-$i"
+    } &
+    pids+=("$!")
+  done
+
+  for pid in "${pids[@]}"; do
+    wait "$pid"
+  done
+
+  for i in 1 2; do
+    rc="$(cat "$work/rc-$i" 2>/dev/null || echo missing)"
+    rcs+=("$rc")
+    if [ "$rc" = "0" ]; then
+      winners=$((winners + 1))
+    else
+      refusals=$((refusals + 1))
+      if ! grep -qxF "$lock_held_refusal" "$work/contender-$i.log"; then
+        fail "make secrets: a simultaneous contender was refused without the exact path-only diagnostic"
+      fi
+    fi
+  done
+
+  if [ "$winners" != "1" ]; then
+    fail "make secrets: simultaneous acquisition produced $winners winner(s) instead of exactly one (contender exits: ${rcs[*]})"
+  elif [ "$refusals" -lt 1 ]; then
+    fail "make secrets: simultaneous acquisition produced no refusal"
+  elif grep -q 'barrier_timeout' "$log"; then
+    fail "make secrets: the contender barrier timed out instead of observing the loser's exit"
+  elif ! grep -q 'lock_entries_before_pid=0' "$log"; then
+    fail "make secrets: the lock was not empty after the loser exited and before the winner recorded its PID"
+  elif grep -q 'nested=[1-9]' "$log"; then
+    fail "make secrets: a losing contender wrote inside the winner's lock"
+  elif grep -q 'mv_staged_rename' "$log"; then
+    fail "make secrets: acquisition renamed a staged directory onto the lock"
+  elif [ -e "$work/secrets/.lock" ]; then
+    fail "make secrets: the lock was not released after simultaneous acquisition"
+  else
+    pass
   fi
 }
 
@@ -538,6 +1041,18 @@ main() {
   mkdir -p "$tmp/generation"
   cp "$repo_root/Makefile" "$tmp/generation/Makefile"
   check_generation "$tmp/generation" "$tmp/snapshot"
+
+  mkdir -p "$tmp/staging"
+  cp "$repo_root/Makefile" "$tmp/staging/Makefile"
+  check_staging_ownership "$tmp/staging"
+
+  mkdir -p "$tmp/locations"
+  cp "$repo_root/Makefile" "$tmp/locations/Makefile"
+  check_symlinked_locations "$tmp/locations"
+
+  mkdir -p "$tmp/contend"
+  cp "$repo_root/Makefile" "$tmp/contend/Makefile"
+  check_simultaneous_acquisition "$tmp/contend"
 
   if [ "$failed" -ne 0 ]; then
     printf '%d passed, %d failed\n' "$passed" "$failed" >&2

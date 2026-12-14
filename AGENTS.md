@@ -8,21 +8,20 @@ A Docker image that packages privacyIDEA (installed from PyPI) on `python:3.14-s
 
 ## Commands that matter
 
-From `Makefile` (default target is `help`, Makefile:173):
+From `Makefile` (default target is `help`, Makefile:205):
 
 ```bash
-make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:85)
-make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:146)
-make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:90)
-make cleanup-secrets # delete the seven secrets/ files and leftover staging under the same lock (Makefile:148)
+make build           # docker build -t $(IMAGE):$(IMAGE_TAG) .  (Makefile:114)
+make run             # build + secrets, then docker compose -f docker-compose.yml up --no-build pi (Makefile:183)
+make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:120)
+make cleanup-secrets # delete the seven secrets/ files and the make-owned secrets/.make staging under the same lock (Makefile:197)
 make backup          # scripts/backup.sh: one verified archive under backups/ (ARGS="--encrypt" to encrypt)
 make restore         # scripts/restore.sh FILE=<archive>: install a verified archive (ARGS="--force" to replace, ARGS="--secrets-only" to seed the archived secrets)
-make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:168)
-make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:171)
-make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:88)
+make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:220)
+make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:223)
 ```
 
-`make run` needs `make secrets` for a direct `docker compose up` and requires container-structure-test on PATH for `make test`. The compose stack has no inline defaults: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` and passes `*_FILE` variables. `make secrets` and `make cleanup-secrets` share exactly one `secrets/.lock` owner-PID lock: a run refuses whenever it exists, live or dead, and only its owner or the operator removes it. There is no automatic staleness test and no `.lock.recover` directory, so an interrupted run's lock is cleared by hand with `rm -rf secrets/.lock`. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`, because retained database volumes keep their first-initialization passwords.
+`make run` needs `make secrets` for a direct `docker compose up` and requires container-structure-test on PATH for `make test`. The compose stack has no inline defaults: `docker-compose.yml` mounts seven files under the git-ignored `secrets/` and passes `*_FILE` variables. `make secrets` and `make cleanup-secrets` share exactly one `secrets/.lock` owner-PID lock, created in a single step, so a run either owns it outright or is refused and never writes inside a live lock. The owner records its PID but a refused run reads nothing inside the lock and reports the path only. A run refuses whenever it exists, live or dead, and only its owner or the operator removes it; there is no automatic staleness test and no `.lock.recover` directory, so an interrupted run's lock is cleared by hand with `rm -rf secrets/.lock` after both targets are stopped. Generation stages every temporary in its own reserved directory, `secrets/.make/`, and marks it with a `make-owned` marker in `secrets/.make/owner`; `make cleanup-secrets` deletes exactly the seven files and that marked staging directory, so operator files under `secrets/` — including ones whose names begin with a secret ID or with `.lock` — are left in place, a directory at `secrets/.make/` without the marker is refused and preserved, and a symlinked or non-directory `secrets/` or `secrets/.make/` is refused before anything is changed. After `make cleanup-secrets` or deleting `secrets/`, run `docker compose down -v` before `make run`, because retained database volumes keep their first-initialization passwords.
 
 CI pipeline in `.github/workflows/ci.yml` (pull requests only, no secrets):
 
@@ -63,7 +62,7 @@ Dockerfile                 multi-stage build; venv at /opt/privacyidea, nobody, 
 docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); secrets come from seven files under secrets/ through *_FILE variables; publishes 8080, 8081 and loopback-only 3306/3307
 docker-compose-test.yml    test stack: pi-app (build with PI_VERSION=main) + sut running ./run-tests.sh (docker-compose-test.yml:1–19); keeps inline values as the CI fixture
 docker-compose-backup-test.yml  round-trip fixture: named /data/privacyidea volume plus a profiled MariaDB service, so the backup/restore check can address the data volume and the external-database path; not a supported deployment
-Makefile                   build/push/run/secrets/backup/restore/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs
+Makefile                   build/push/run/secrets/backup/restore/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs, staged in secrets/.make/ under the shared lock
 scripts/                   backup.sh: verified archive of the database, keys, marker and required secrets; restore.sh: verify-then-install restore with force gates; both read the stack from PI_COMPOSE_FILE
 backups/                   git-ignored archives written by make backup (0700 directory, 0600 files); never committed or built into the image
 secrets/                   generated, git-ignored dev secret files (0700 directory, 0644 files); never committed or built into the image
