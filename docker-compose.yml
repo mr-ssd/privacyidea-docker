@@ -59,6 +59,9 @@ services:
     profiles: ["cron"]
     build: .
     image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
+    # Stable node name: pi.cfg derives PI_NODE from HOSTNAME, and a periodic
+    # task configured for node "pi-cron" in the web UI runs here.
+    hostname: pi-cron
     environment:
       - PI_CRON_MODE=true
       - PI_DB_VENDOR=mariadb

@@ -41,6 +41,8 @@ REFUSAL_MARKER="[pi-cron] refused: web bootstrap incomplete"
 AUDIT_REFUSAL="[pi-cron] audit refused: invalid rotation arguments"
 STOPPING_LINE="[pi-cron] stopping: task=periodic unfinished; waiting for completion"
 
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
 WORKDIR=$(mktemp -d)
 chmod 755 "$WORKDIR"
 STARTED_AT=$(date +%s)
@@ -127,9 +129,10 @@ touch_volume_file() {
 # The web role performs the first bootstrap; the scheduler itself never does.
 bootstrap_volume() {
     local volume="$1" name="${PREFIX}-web" deadline
+    shift
     dk run -d --name "$name" -v "${volume}:/data/privacyidea" \
         -e PI_SECRET_KEY="$SECRET_KEY_VALUE" \
-        -e PI_PEPPER="$PEPPER_VALUE" "$IMAGE" >/dev/null \
+        -e PI_PEPPER="$PEPPER_VALUE" "$@" "$IMAGE" >/dev/null \
         || fail "starting the web role to bootstrap the volume failed"
     deadline=$(( $(date +%s) + 120 ))
     while :; do
@@ -152,7 +155,7 @@ run_scheduler() {
     # run_scheduler <name> <volume> [extra docker run args...]
     local name="$1" volume="$2"
     shift 2
-    dk run -d --name "$name" -v "${volume}:/data/privacyidea" \
+    dk run -d --name "$name" --hostname pi-cron -v "${volume}:/data/privacyidea" \
         -e PI_SECRET_KEY="$SECRET_KEY_VALUE" \
         -e PI_PEPPER="$PEPPER_VALUE" \
         -e PI_CRON_MODE=true "$@" "$IMAGE" >/dev/null \
@@ -163,7 +166,7 @@ run_scheduler_foreground() {
     # Prints nothing; the caller captures stdout/stderr.
     local name="$1" volume="$2"
     shift 2
-    timeout "$HELPER_TIMEOUT" docker run --rm --name "$name" \
+    timeout "$HELPER_TIMEOUT" docker run --rm --name "$name" --hostname pi-cron \
         -v "${volume}:/data/privacyidea" \
         -e PI_SECRET_KEY="$SECRET_KEY_VALUE" \
         -e PI_PEPPER="$PEPPER_VALUE" \
@@ -235,6 +238,25 @@ wait_task_in_flight() {
         fi
         sleep 0.2
     done
+}
+
+stop_while_task_runs() {
+    # Catch a periodic task in flight and stop the container during it. The
+    # task lasts a few seconds, so a slow detection can let it finish first and
+    # the scheduler would take its idle branch; retry the next minute instead.
+    local name="$1" volume="$2" grace="$3" attempt
+    for attempt in 1 2 3; do
+        dk rm -f "$name" >/dev/null 2>&1 || true
+        run_scheduler "$name" "$volume"
+        if wait_task_in_flight "$name" "$MINUTE_LIMIT"; then
+            dk stop --time "$grace" "$name" >/dev/null 2>&1 || true
+            capture_logs "$name"
+            if grep -Fq "$STOPPING_LINE" "$(logs_file "$name")"; then
+                return 0
+            fi
+        fi
+    done
+    return 1
 }
 
 assert_no_secret_leak() {
@@ -312,11 +334,186 @@ audit_rows() {
         "import sqlite3;c=sqlite3.connect('/data/privacyidea/privacyidea.db');print(c.execute('SELECT count(*) FROM pidea_audit').fetchone()[0])"
 }
 
+seed_periodic_task() {
+    local volume="$1" name="$2"
+    timeout "$HELPER_TIMEOUT" docker run --rm -i --name "${PREFIX}-helper-ptask" \
+        -v "${volume}:/data/privacyidea" \
+        --entrypoint /opt/privacyidea/bin/python "$IMAGE" - "$name" <<'PY'
+import datetime
+import sqlite3
+import sys
+
+name = sys.argv[1]
+connection = sqlite3.connect("/data/privacyidea/privacyidea.db")
+now = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
+cursor = connection.execute(
+    "INSERT INTO periodictask (name, active, retry_if_failed, interval, nodes, taskmodule, ordering, last_update)"
+    " VALUES (?, 1, 0, '* * * * *', 'pi-cron', 'eventcounter', 0, ?)",
+    (name, now.strftime("%Y-%m-%d %H:%M:%S")),
+)
+task_id = cursor.lastrowid
+for key, value in (("event_counter", "pi_cron_probe"), ("stats_key", "pi_cron_probe")):
+    connection.execute(
+        "INSERT INTO periodictaskoption (periodictask_id, key, value) VALUES (?, ?, ?)",
+        (task_id, key, value),
+    )
+connection.commit()
+PY
+}
+
+last_run_count() {
+    local volume="$1"
+    timeout "$HELPER_TIMEOUT" docker run --rm --name "${PREFIX}-helper-lastrun" \
+        -v "${volume}:/data/privacyidea" \
+        --entrypoint /opt/privacyidea/bin/python "$IMAGE" -c \
+        "import sqlite3;c=sqlite3.connect('/data/privacyidea/privacyidea.db');print(c.execute(\"SELECT count(*) FROM periodictasklastrun WHERE node='pi-cron'\").fetchone()[0])"
+}
+
 # Preflight: the check runs against an image it does not build.
 if ! dk image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "image $IMAGE not found; run make build IMAGE=privacyidea IMAGE_TAG=test" >&2
     exit 1
 fi
+
+# ---------------------------------------------------------------------------
+scenario "the scheduler mechanism self-checks"
+SELF_STATUS=0
+dk run --rm -i --name "${PREFIX}-self" \
+    -v "${repo_root}/rootfs/usr/local/bin/pi-cron.py:/pi-cron.py:ro" \
+    --entrypoint /opt/privacyidea/bin/python "$IMAGE" - <<'PY' || SELF_STATUS=$?
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import time
+from datetime import datetime, timezone
+
+spec = importlib.util.spec_from_file_location("pi_cron", "/pi-cron.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+# A tick with three tasks due at the same instant must run all three exactly
+# once, not drop the ones that lost the tie.
+now = datetime(2026, 1, 1, 3, 0, 0, tzinfo=timezone.utc)
+tasks = [
+    module.Task("periodic", True, module.Spec("minute"), ["true"]),
+    module.Task("challenge", True, module.Spec("hour"), ["true"]),
+    module.Task("audit", True, module.Spec("daily", hour=3), ["true"]),
+]
+for task in tasks:
+    task.due = now
+ran = []
+for _ in range(4):
+    module.dispatch_due(tasks, now, 100.0, 5, True,
+                        runner=lambda task, timeout, allowed: ran.append(task.name))
+assert ran == ["periodic", "challenge", "audit"], ran
+assert module.dispatch_due(tasks, now, 100.0, 5, True, runner=lambda *a: None) is None
+
+# A supplied empty or whitespace-only audit toggle refuses rotation.
+for blank in ("", "   "):
+    os.environ["PI_CRON_AUDIT_ROTATE"] = blank
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        settings = module.audit_settings()
+    assert settings.enabled is False, repr(blank)
+    assert "audit refused: invalid rotation arguments" in output.getvalue()
+del os.environ["PI_CRON_AUDIT_ROTATE"]
+
+# Hour 0 is a valid audit hour; an invalid interval falls back to 02:00 UTC.
+os.environ["PI_CRON_AUDIT_HOUR"] = "0"
+os.environ.pop("PI_CRON_AUDIT_INTERVAL", None)
+_, built = module.build_tasks()
+audit = next(task for task in built if task.name == "audit")
+assert audit.spec.kind == "daily" and audit.spec.hour == 0, audit.spec
+os.environ["PI_CRON_AUDIT_HOUR"] = "7"
+os.environ["PI_CRON_AUDIT_INTERVAL"] = "nonsense"
+output = io.StringIO()
+with contextlib.redirect_stdout(output):
+    _, built = module.build_tasks()
+audit = next(task for task in built if task.name == "audit")
+assert audit.spec.kind == "daily" and audit.spec.hour == 2, audit.spec
+assert "using 02:00Z" in output.getvalue(), output.getvalue()
+del os.environ["PI_CRON_AUDIT_INTERVAL"]
+del os.environ["PI_CRON_AUDIT_HOUR"]
+
+# The container writer is matched as exact entries in a rendered list.
+assert module.audit_writer_allowed({
+    "PI_AUDIT_MODULE": module.CONTAINER_AUDIT_MODULE,
+    "PI_AUDIT_CONTAINER_WRITE": [module.SQL_AUDIT_MODULE, "privacyidea.lib.auditmodules.loggeraudit"],
+})
+assert not module.audit_writer_allowed({
+    "PI_AUDIT_MODULE": module.CONTAINER_AUDIT_MODULE,
+    "PI_AUDIT_CONTAINER_WRITE": ["privacyidea.lib.auditmodules.loggeraudit"],
+})
+assert module.audit_writer_allowed({"PI_AUDIT_MODULE": module.SQL_AUDIT_MODULE})
+
+# The database URI travels over stdin, never argv.
+captured = {}
+class Result:
+    returncode = 0
+real_run = module.subprocess.run
+def fake_run(args, **kwargs):
+    captured["args"] = args
+    captured["input"] = kwargs.get("input", "")
+    return Result()
+module.subprocess.run = fake_run
+marker = "SYNTHETIC-URI-MARKER"
+os.environ["PI_SKIP_BOOTSTRAP"] = "true"
+module.readiness("sqlite:///file:/tmp/probe.db?mode=ro&marker=" + marker)
+module.subprocess.run = real_run
+assert marker not in " ".join(captured["args"]), captured["args"]
+assert marker in captured["input"], captured["input"]
+
+# Output is drained while the child runs: 1 MiB does not hit the timeout.
+noisy = module.Task("noisy", True, module.Spec("minute"),
+                    ["/bin/bash", "-c", "yes x | head -c 1048576"])
+output = io.StringIO()
+started = time.monotonic()
+with contextlib.redirect_stdout(output):
+    module.run_task(noisy, 5, True)
+assert time.monotonic() - started < 5, time.monotonic() - started
+assert "outcome=ok" in output.getvalue(), output.getvalue()
+
+# A descendant holding the output pipe cannot outlive the task deadline.
+leaky = module.Task("leaky", True, module.Spec("minute"),
+                    ["/bin/bash", "-c", "sleep 3 & echo started"])
+output = io.StringIO()
+started = time.monotonic()
+with contextlib.redirect_stdout(output):
+    module.run_task(leaky, 1, True)
+assert time.monotonic() - started < 4, time.monotonic() - started
+assert "outcome=timeout" in output.getvalue(), output.getvalue()
+
+# Rotation needs a web parity record that matches the scheduler's render.
+record_dir = tempfile.mkdtemp()
+os.environ["PI_DATA_DIR"] = record_dir
+namespace = {
+    "PI_AUDIT_MODULE": module.SQL_AUDIT_MODULE,
+    "PI_AUDIT_CONTAINER_WRITE": [module.SQL_AUDIT_MODULE],
+    "PI_AUDIT_NO_SIGN": False,
+    "PI_ENCFILE": "/data/privacyidea/keys/encfile",
+    "PI_AUDIT_KEY_PRIVATE": "/data/privacyidea/keys/private.pem",
+    "PI_AUDIT_KEY_PUBLIC": "/data/privacyidea/keys/public.pem",
+}
+assert module.rotation_allowed(namespace) is False
+with open(os.path.join(record_dir, module.PARITY_FILE_NAME), "w", encoding="utf-8") as handle:
+    json.dump(module.audit_signature(namespace), handle)
+assert module.rotation_allowed(namespace) is True
+mismatch = dict(namespace)
+mismatch["PI_AUDIT_KEY_PRIVATE"] = "/other/private.pem"
+assert module.rotation_allowed(mismatch) is False
+assert module.rotation_allowed(dict(namespace, PI_AUDIT_MODULE="privacyidea.lib.auditmodules.loggeraudit")) is False
+
+# Interval deadlines use the monotonic clock.
+interval = module.Task("interval", True, module.Spec("interval", minutes=1), ["true"], due_mono=50.0)
+module.advance_after_dispatch(interval, datetime.now(timezone.utc), 50.0)
+assert interval.due_mono == 110.0, interval.due_mono
+
+print("scheduler self-test ok", flush=True)
+PY
+assert_status "$SELF_STATUS" 0 "the scheduler mechanism self-checks failed"
 
 VOL_DATA="${PREFIX}-data"
 new_volume "$VOL_DATA"
@@ -402,16 +599,11 @@ dk rm -f "$C_TIMEOUT" >/dev/null 2>&1 || true
 # ---------------------------------------------------------------------------
 scenario "a stop inside the grace period lets the running task finish with status 0"
 C_GRACE="${PREFIX}-grace"
-run_scheduler "$C_GRACE" "$VOL_DATA"
-if ! wait_task_in_flight "$C_GRACE" "$MINUTE_LIMIT"; then
+if ! stop_while_task_runs "$C_GRACE" "$VOL_DATA" 20; then
     capture_logs "$C_GRACE"
-    fail "no periodic task started at a minute boundary"
+    fail "no periodic task was caught at a minute boundary"
 fi
-dk stop --time 20 "$C_GRACE" >/dev/null 2>&1 || true
 assert_status "$(exit_code "$C_GRACE")" 0 "a stop inside the grace period did not exit with status 0"
-capture_logs "$C_GRACE"
-assert_contains "$(logs_file "$C_GRACE")" "$STOPPING_LINE" \
-    "the stop did not report the running task before letting it finish"
 assert_contains "$(logs_file "$C_GRACE")" "task=periodic outcome=ok rc=0" \
     "the running task did not report its completion"
 dk rm -f "$C_GRACE" >/dev/null 2>&1 || true
@@ -419,16 +611,11 @@ dk rm -f "$C_GRACE" >/dev/null 2>&1 || true
 # ---------------------------------------------------------------------------
 scenario "a task killed by the grace period is reported unfinished with exit 137"
 C_EXPIRE="${PREFIX}-expire"
-run_scheduler "$C_EXPIRE" "$VOL_DATA"
-if ! wait_task_in_flight "$C_EXPIRE" "$MINUTE_LIMIT"; then
+if ! stop_while_task_runs "$C_EXPIRE" "$VOL_DATA" 1; then
     capture_logs "$C_EXPIRE"
-    fail "no periodic task started at a minute boundary"
+    fail "no periodic task was caught at a minute boundary"
 fi
-dk stop --time 1 "$C_EXPIRE" >/dev/null 2>&1 || true
 assert_status "$(exit_code "$C_EXPIRE")" 137 "grace expiry did not exit with status 137"
-capture_logs "$C_EXPIRE"
-assert_contains "$(logs_file "$C_EXPIRE")" "$STOPPING_LINE" \
-    "grace expiry did not flush the unfinished line"
 assert_count "$(logs_file "$C_EXPIRE")" "task=periodic outcome=ok rc=0" 0 \
     "grace expiry reported a completion for the killed task"
 dk rm -f "$C_EXPIRE" >/dev/null 2>&1 || true
@@ -488,13 +675,42 @@ dk rm -f "$C_DELEGATE" >/dev/null 2>&1 || true
 touch_volume_file "$VOL_DATA" /data/privacyidea/.privacyidea_initialized
 
 # ---------------------------------------------------------------------------
+scenario "an explicit SQLite URI with query options is read without creating a database"
+C_URI="${PREFIX}-uri"
+run_scheduler "$C_URI" "$VOL_DATA" \
+    -e SQLALCHEMY_DATABASE_URI="sqlite+pysqlite:////data/privacyidea/privacyidea.db?timeout=10"
+if ! wait_log "$C_URI" "[pi-cron] start timezone=UTC" 40; then
+    capture_logs "$C_URI"
+    fail "an explicit sqlite+pysqlite URI with a query option did not start"
+fi
+dk stop --time 20 "$C_URI" >/dev/null 2>&1 || true
+dk rm -f "$C_URI" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "a failed render write refuses with the fixed line, not a stale config"
+STALE_STATUS=0
+STALE_OUTPUT=$(timeout "$HELPER_TIMEOUT" docker run --rm --name "${PREFIX}-render-fail" \
+    -v "${VOL_DATA}:/data/privacyidea" \
+    -e PI_SECRET_KEY="$SECRET_KEY_VALUE" -e PI_PEPPER="$PEPPER_VALUE" -e PI_CRON_MODE=true \
+    --entrypoint /bin/bash "$IMAGE" -c \
+    'printf "STALE = 1\n" > /etc/privacyidea/pi.cfg; chmod 0400 /etc/privacyidea/pi.cfg; chmod 0500 /etc/privacyidea; exec /usr/local/bin/privacyidea_entrypoint.sh' 2>&1) \
+    || STALE_STATUS=$?
+printf '%s\n' "$STALE_OUTPUT" >"${WORKDIR}/render-fail.log"
+assert_status "$STALE_STATUS" 1 "a failed render write did not exit with status 1"
+assert_contains "${WORKDIR}/render-fail.log" "$REFUSAL_CONFIG" \
+    "a failed render write did not print the fixed configuration refusal"
+assert_not_contains "${WORKDIR}/render-fail.log" "[pi-cron] start timezone=UTC" \
+    "a failed render write reached the start line"
+assert_not_contains "${WORKDIR}/render-fail.log" "does not exist" \
+    "a failed render write leaked a raw helper diagnostic"
+
+# ---------------------------------------------------------------------------
 scenario "audit rotation deletes down to the low watermark and reports the count"
 reset_audit "$VOL_DATA"
 seed_audit_watermark "$VOL_DATA" 12
 assert_equals "$(audit_rows "$VOL_DATA")" "12" "seeding the audit table failed"
 C_ROTATE="${PREFIX}-rotate"
 run_scheduler "$C_ROTATE" "$VOL_DATA" \
-    -e PI_CRON_PERIODIC_TASKS=false \
     -e PI_CRON_AUDIT_INTERVAL=1m \
     -e PI_CRON_AUDIT_HIGHWATERMARK=10 \
     -e PI_CRON_AUDIT_LOWWATERMARK=5
@@ -505,6 +721,8 @@ fi
 capture_logs "$C_ROTATE"
 assert_contains "$(logs_file "$C_ROTATE")" "rows_deleted=7" \
     "the rotation did not report the seven deleted rows"
+assert_contains "$(logs_file "$C_ROTATE")" "task=periodic outcome=ok rc=0" \
+    "the periodic task did not run alongside the rotation"
 assert_equals "$(audit_rows "$VOL_DATA")" "5" \
     "the audit table did not fall to the low watermark"
 dk stop --time 20 "$C_ROTATE" >/dev/null 2>&1 || true
@@ -514,7 +732,6 @@ dk rm -f "$C_ROTATE" >/dev/null 2>&1 || true
 scenario "a table at or below the high watermark is reported with count 0"
 C_BELOW="${PREFIX}-below"
 run_scheduler "$C_BELOW" "$VOL_DATA" \
-    -e PI_CRON_PERIODIC_TASKS=false \
     -e PI_CRON_AUDIT_INTERVAL=1m
 if ! wait_log "$C_BELOW" "task=audit outcome=nothing-to-rotate rc=0" "$MINUTE_LIMIT"; then
     capture_logs "$C_BELOW"
@@ -523,10 +740,34 @@ fi
 capture_logs "$C_BELOW"
 assert_contains "$(logs_file "$C_BELOW")" "rows_deleted=0" \
     "the below-watermark run did not report count 0"
+assert_contains "$(logs_file "$C_BELOW")" "task=periodic outcome=ok rc=0" \
+    "the periodic task did not run alongside the below-watermark rotation"
 assert_equals "$(audit_rows "$VOL_DATA")" "5" \
     "a below-watermark table was changed"
 dk stop --time 20 "$C_BELOW" >/dev/null 2>&1 || true
 dk rm -f "$C_BELOW" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "a table exactly at the high watermark is reported with count 0"
+reset_audit "$VOL_DATA"
+seed_audit_watermark "$VOL_DATA" 10
+assert_equals "$(audit_rows "$VOL_DATA")" "10" "seeding the equal-watermark table failed"
+C_EQUAL="${PREFIX}-equal"
+run_scheduler "$C_EQUAL" "$VOL_DATA" \
+    -e PI_CRON_AUDIT_INTERVAL=1m \
+    -e PI_CRON_AUDIT_HIGHWATERMARK=10 \
+    -e PI_CRON_AUDIT_LOWWATERMARK=5
+if ! wait_log "$C_EQUAL" "task=audit outcome=nothing-to-rotate rc=0" "$MINUTE_LIMIT"; then
+    capture_logs "$C_EQUAL"
+    fail "a table exactly at the high watermark was not reported as nothing to rotate"
+fi
+capture_logs "$C_EQUAL"
+assert_contains "$(logs_file "$C_EQUAL")" "rows_deleted=0" \
+    "the equal-watermark run did not report count 0"
+assert_equals "$(audit_rows "$VOL_DATA")" "10" \
+    "a table exactly at the high watermark was changed"
+dk stop --time 20 "$C_EQUAL" >/dev/null 2>&1 || true
+dk rm -f "$C_EQUAL" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
 scenario "age retention deletes every row older than the cutoff and keeps younger rows"
@@ -535,7 +776,6 @@ seed_audit_age "$VOL_DATA"
 assert_equals "$(audit_rows "$VOL_DATA")" "12" "seeding the age fixture failed"
 C_AGE="${PREFIX}-age"
 run_scheduler "$C_AGE" "$VOL_DATA" \
-    -e PI_CRON_PERIODIC_TASKS=false \
     -e PI_CRON_AUDIT_INTERVAL=1m \
     -e PI_CRON_AUDIT_AGE=3
 if ! wait_log "$C_AGE" "task=audit outcome=ok rc=0" "$MINUTE_LIMIT"; then
@@ -545,6 +785,8 @@ fi
 capture_logs "$C_AGE"
 assert_contains "$(logs_file "$C_AGE")" "rows_deleted=3" \
     "age retention did not report the three deleted rows"
+assert_contains "$(logs_file "$C_AGE")" "task=periodic outcome=ok rc=0" \
+    "the periodic task did not run alongside the age rotation"
 assert_equals "$(audit_rows "$VOL_DATA")" "9" \
     "age retention did not keep the younger rows"
 dk stop --time 20 "$C_AGE" >/dev/null 2>&1 || true
@@ -648,6 +890,55 @@ dk stop --time 20 "$C_NONSQL" >/dev/null 2>&1 || true
 dk rm -f "$C_NONSQL" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
+scenario "a web-only audit writer override keeps rotation disabled"
+VOL_PARITY="${PREFIX}-parity"
+new_volume "$VOL_PARITY"
+bootstrap_volume "$VOL_PARITY" -e PI_AUDIT_MODULE=privacyidea.lib.auditmodules.loggeraudit
+seed_audit_watermark "$VOL_PARITY" 12
+C_PARITY="${PREFIX}-parity-run"
+run_scheduler "$C_PARITY" "$VOL_PARITY" \
+    -e PI_CRON_AUDIT_INTERVAL=1m \
+    -e PI_CRON_AUDIT_HIGHWATERMARK=10 \
+    -e PI_CRON_AUDIT_LOWWATERMARK=5
+if ! wait_log "$C_PARITY" "task=audit outcome=nothing-to-rotate" "$MINUTE_LIMIT"; then
+    capture_logs "$C_PARITY"
+    fail "a web-only writer override did not disable rotation"
+fi
+capture_logs "$C_PARITY"
+assert_contains "$(logs_file "$C_PARITY")" "rows_deleted=0" \
+    "the mismatched rotation did not report count 0"
+assert_count "$(logs_file "$C_PARITY")" "task=audit outcome=ok rc=0" 0 \
+    "the mismatched rotation launched the SQL command"
+assert_contains "$(logs_file "$C_PARITY")" "task=periodic outcome=ok rc=0" \
+    "periodic tasks did not continue after the parity mismatch"
+assert_equals "$(audit_rows "$VOL_PARITY")" "12" \
+    "a web-only writer override deleted historical SQL rows"
+dk stop --time 20 "$C_PARITY" >/dev/null 2>&1 || true
+dk rm -f "$C_PARITY" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "a periodic task assigned to the pi-cron node really executes"
+seed_periodic_task "$VOL_DATA" "pi-cron probe ${PREFIX}"
+C_NODE="${PREFIX}-node"
+run_scheduler "$C_NODE" "$VOL_DATA"
+if ! wait_log "$C_NODE" "[pi-cron] start timezone=UTC" 40; then
+    capture_logs "$C_NODE"
+    fail "the scheduler did not start for the periodic-task scenario"
+fi
+NODE_RUNS=0
+for _ in $(seq 1 100); do
+    NODE_RUNS=$(last_run_count "$VOL_DATA")
+    [ "$NODE_RUNS" -gt 0 ] && break
+    sleep 1
+done
+[ "$NODE_RUNS" -gt 0 ] || {
+    capture_logs "$C_NODE"
+    fail "a periodic task assigned to node pi-cron never recorded a run"
+}
+dk stop --time 20 "$C_NODE" >/dev/null 2>&1 || true
+dk rm -f "$C_NODE" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
 scenario "the scheduler render accepts file-delivered secrets"
 SECRETS_DIR="${WORKDIR}/secrets"
 mkdir -p "$SECRETS_DIR"
@@ -656,7 +947,7 @@ printf '%s' "$SECRET_KEY_VALUE" >"$SECRETS_DIR/pi_secret_key"
 printf '%s' "$PEPPER_VALUE" >"$SECRETS_DIR/pi_pepper"
 chmod 644 "$SECRETS_DIR/pi_secret_key" "$SECRETS_DIR/pi_pepper"
 C_FILES="${PREFIX}-files"
-dk run -d --name "$C_FILES" -v "${VOL_DATA}:/data/privacyidea" \
+dk run -d --name "$C_FILES" --hostname pi-cron -v "${VOL_DATA}:/data/privacyidea" \
     -v "${SECRETS_DIR}:/secrets:ro" \
     -e PI_SECRET_KEY_FILE=/secrets/pi_secret_key \
     -e PI_PEPPER_FILE=/secrets/pi_pepper \

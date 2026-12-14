@@ -216,13 +216,13 @@ Toggles accept `1`, `true` and `yes` (case-insensitive) as true. Only an absent 
 | user-lock purge | daily at 03:00 |
 | authentication-log cleanup | daily at 03:00, only for a positive `PI_CRON_AUTHLOG_AGE` |
 
-Periodic tasks configured in the privacyIDEA web UI start executing once the scheduler runs: each minute it calls `privacyidea-cron run_scheduled`, which runs the tasks whose node name matches this container's `PI_NODE` (from `HOSTNAME`). A task that is delayed keeps at most one pending occurrence; missed occurrences are not replayed.
+Periodic tasks configured in the privacyIDEA web UI start executing once the scheduler runs: each minute it calls `privacyidea-cron run_scheduled`, which runs the tasks whose node name matches this container's `PI_NODE` (from `HOSTNAME`). The shipped `pi-cron` service sets `hostname: pi-cron`, so a periodic task is assigned to the scheduler by configuring it for node **`pi-cron`** in the web UI; a task left on another node never runs here. A task that is delayed keeps at most one pending occurrence; missed occurrences are not replayed, and a task that shares a tick with the every-minute periodic run is not skipped — both run, one after the other.
 
 ### Audit rotation
 
 Audit rotation deletes old rows from the database audit table permanently; it never rotates or truncates a log file. With no `PI_CRON_AUDIT_AGE`, the run deletes the oldest rows down to `PI_CRON_AUDIT_LOWWATERMARK` when the table exceeds `PI_CRON_AUDIT_HIGHWATERMARK`. With a positive `PI_CRON_AUDIT_AGE`, every row older than that cutoff is deleted and the watermarks are ignored. `PI_CRON_AUDIT_CHUNKSIZE` only limits the batch size. Every run reports what it deleted.
 
-Rotation runs only when the web role's rendered audit writer is the SQL audit module, or a container audit writer that lists that SQL module; the scheduler shares the web role's audit module and signing settings, and a web-only override it cannot reproduce keeps rotation disabled. A non-database audit writer reports `nothing-to-rotate` even when an old audit table exists. Invalid rotation arguments (an invalid toggle, age, watermark or chunk size, or a watermark pair that is not low below high) disable rotation alone for the run with `audit refused: invalid rotation arguments`; the other tasks keep running. Deleted audit rows are not recoverable without a backup.
+Rotation runs only when the web role's rendered audit writer is the SQL audit module, or a container audit writer whose rendered writer list names that SQL module, **and** when the scheduler's own render matches the web role's rendered audit writer, signing settings and key paths. The web role records that parity in `PI_DATA_DIR/.pi_cron_audit_settings` on every start; a web-only audit override that the scheduler cannot reproduce leaves the record different and keeps rotation disabled rather than deleting through the wrong writer. A non-database audit writer reports `nothing-to-rotate` even when an old audit table exists. Invalid rotation arguments (an invalid or blank toggle, age, watermark or chunk size, or a watermark pair that is not low below high) disable rotation alone for the run with `audit refused: invalid rotation arguments`; the other tasks keep running. Deleted audit rows are not recoverable without a backup.
 
 ### Single instance
 
@@ -401,7 +401,7 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The seven declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the canary and scheduler checks' image:
+The six declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the canary and scheduler checks' image:
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict

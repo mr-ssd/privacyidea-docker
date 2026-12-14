@@ -22,11 +22,11 @@ The same published image SHALL provide a maintenance scheduler role, selected on
 - **THEN** it creates no tables, keys or admin user, runs no schema upgrade, installs no encryption-key canary and does not mark the data directory as initialized
 
 ### Requirement: Scheduled maintenance tasks run on a UTC schedule
-The scheduler role SHALL run the documented task set at fixed UTC schedules: periodic tasks every minute, challenge cleanup hourly, audit rotation daily at 02:00, and the remembered-device, authcache, metrics, IP-block and user-lock cleanups daily at 03:00. The first slot SHALL be the next boundary after readiness.
+The scheduler role SHALL run the documented task set at fixed UTC schedules: periodic tasks every minute, challenge cleanup hourly, audit rotation daily at 02:00, and the remembered-device, authcache, metrics, IP-block and user-lock cleanups daily at 03:00. The first slot SHALL be the next boundary after readiness. It SHALL execute the periodic tasks that target its node name, and the shipped stack SHALL give the scheduler a stable node name an operator can select in the web UI.
 
 #### Scenario: Periodic tasks run every minute
-- **WHEN** a privacyIDEA periodic task targets this container's node name and the scheduler is ready
-- **THEN** the periodic-task run is attempted once a minute, starting at the next minute boundary
+- **WHEN** a privacyIDEA periodic task targets the scheduler's node name (node `pi-cron` in the shipped stack) and the scheduler is ready
+- **THEN** the periodic-task run is attempted once a minute, starting at the next minute boundary, and a task that really targets that node executes
 
 #### Scenario: Challenge cleanup runs hourly
 - **WHEN** the scheduler reaches the top of an hour
@@ -34,11 +34,11 @@ The scheduler role SHALL run the documented task set at fixed UTC schedules: per
 
 #### Scenario: Audit rotation runs daily
 - **WHEN** the scheduler reaches 02:00 UTC and no audit interval is configured
-- **THEN** audit rotation runs once for that day
+- **THEN** audit rotation runs once for that day, even when the every-minute periodic run is also due at that instant
 
 #### Scenario: The daily cleanup group runs at 03:00
 - **WHEN** the scheduler reaches 03:00 UTC
-- **THEN** the remembered-device, authcache, metrics, IP-block and user-lock cleanups each run once
+- **THEN** the remembered-device, authcache, metrics, IP-block and user-lock cleanups each run once, even when another task is due at the same instant
 
 #### Scenario: Schedules use UTC
 - **WHEN** the host or container local time zone differs from UTC
@@ -79,12 +79,16 @@ Audit rotation SHALL be enabled by default and delete old rows from the database
 - **WHEN** audit rotation is switched off with a valid off value and retention inputs are also set
 - **THEN** no rotation runs, the retention inputs are unused, and the off switch is not reported as an invalid argument
 
-### Requirement: Maintenance tasks can be enabled or disabled individually
-Each maintenance task SHALL have its own boolean setting that defaults to enabled. A task with its setting disabled SHALL NOT run. Authentication-log cleanup SHALL run only when `PI_CRON_AUTHLOG_AGE` is a positive number of days; unset or `0` SHALL keep the log forever.
+### Requirement: Maintenance tasks can be enabled or disabled
+The periodic, challenge, audit, remembered-device, authcache and metrics tasks SHALL each have their own boolean setting that defaults to enabled. The IP-block and user-lock purges SHALL share the single `PI_CRON_CONDITIONAL_ACCESS_PURGE` setting. A task whose setting is disabled SHALL NOT run. Authentication-log cleanup SHALL have no separate boolean: it SHALL run only when `PI_CRON_AUTHLOG_AGE` is a positive number of days, and unset or `0` SHALL keep the log forever.
 
 #### Scenario: A disabled task never runs
 - **WHEN** a task's setting is disabled
 - **THEN** its scheduled time passes without the task running, and the other tasks still run
+
+#### Scenario: The conditional-access purges share one setting
+- **WHEN** `PI_CRON_CONDITIONAL_ACCESS_PURGE` is disabled
+- **THEN** both the IP-block purge and the user-lock purge skip their 03:00 slot
 
 #### Scenario: Authentication-log cleanup is off by default
 - **WHEN** `PI_CRON_AUTHLOG_AGE` is unset or `0`

@@ -14,6 +14,7 @@ an encryption key, a password or a database URI.
 """
 import datetime
 import fcntl
+import json
 import os
 import re
 import signal
@@ -28,6 +29,7 @@ CONTAINER_AUDIT_MODULE = "privacyidea.lib.auditmodules.containeraudit"
 READINESS_TABLES = {"config", "token", "periodictask"}
 READINESS_TIMEOUT = 30
 DEFAULT_TASK_TIMEOUT = 3600
+PARITY_FILE_NAME = ".pi_cron_audit_settings"
 
 STARTED_AT = time.monotonic()
 CONFIGURATION_REFUSAL = "[pi-cron] refused: configuration or required secret unavailable"
@@ -87,19 +89,39 @@ def parse_positive_int(name, default):
     return parsed
 
 
-def parse_duration_minutes(name):
-    """Parse a positive whole-minute duration with an optional m/h/d suffix."""
-    value = env_value(name)
+def parse_audit_hour():
+    """PI_CRON_AUDIT_HOUR is an hour of day, so 0 is valid."""
+    value = env_value("PI_CRON_AUDIT_HOUR")
     if value is None:
+        return 2
+    try:
+        parsed = int(value, 10)
+    except ValueError:
+        log("[pi-cron] warning: invalid PI_CRON_AUDIT_HOUR; using 2")
+        return 2
+    if 0 <= parsed <= 23:
+        return parsed
+    log("[pi-cron] warning: invalid PI_CRON_AUDIT_HOUR; using 2")
+    return 2
+
+
+def parse_duration_minutes(name):
+    """Parse a positive whole-minute duration with an optional m/h/d suffix.
+
+    Returns None for an absent value and False for a supplied invalid one, so
+    the caller can distinguish "not configured" from "refused".
+    """
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
         return None
-    match = re.fullmatch(r"(\d+)\s*([mhd]?)", value.lower())
+    match = re.fullmatch(r"(\d+)\s*([mhd]?)", raw.strip().lower())
     if not match:
-        log("[pi-cron] warning: invalid %s; using 1440" % name)
-        return None
+        log("[pi-cron] warning: invalid %s; using 02:00Z" % name)
+        return False
     minutes = int(match.group(1), 10) * {"": 1, "m": 1, "h": 60, "d": 1440}[match.group(2)]
     if minutes <= 0:
-        log("[pi-cron] warning: invalid %s; using 1440" % name)
-        return None
+        log("[pi-cron] warning: invalid %s; using 02:00Z" % name)
+        return False
     return minutes
 
 
@@ -125,9 +147,9 @@ class Spec:
     kind: str
     hour: int = 2
     minutes: int = 0
-    anchor: datetime.datetime = None
 
     def next_after(self, now):
+        """Next wall-clock occurrence strictly after now (not for intervals)."""
         if self.kind == "minute":
             boundary = now.replace(second=0, microsecond=0)
             if boundary <= now:
@@ -138,25 +160,10 @@ class Spec:
             if boundary <= now:
                 boundary += datetime.timedelta(hours=1)
             return boundary
-        if self.kind == "daily":
-            boundary = now.replace(hour=self.hour, minute=0, second=0, microsecond=0)
-            if boundary <= now:
-                boundary += datetime.timedelta(days=1)
-            return boundary
-        # interval: measured from the scheduler start, one full interval later
-        boundary = self.anchor
-        while boundary <= now:
-            boundary += datetime.timedelta(minutes=self.minutes)
+        boundary = now.replace(hour=self.hour, minute=0, second=0, microsecond=0)
+        if boundary <= now:
+            boundary += datetime.timedelta(days=1)
         return boundary
-
-    def advance(self, due, now):
-        if self.kind == "interval":
-            boundary = due
-            step = datetime.timedelta(minutes=self.minutes)
-            while boundary <= now:
-                boundary += step
-            return boundary
-        return self.next_after(now)
 
     def describe(self):
         if self.kind == "minute":
@@ -175,6 +182,7 @@ class Task:
     spec: Spec
     command: list
     due: datetime.datetime = field(default=None)
+    due_mono: float = field(default=None)
 
 
 @dataclass
@@ -189,12 +197,15 @@ class AuditRetention:
 def audit_settings():
     """Audit enablement and retention are fail-closed.
 
-    A supplied invalid audit toggle, or a blank or malformed active age,
-    watermark or chunk size, disables rotation alone. A valid off switch
-    ignores the retention inputs.
+    A supplied invalid audit toggle, including an empty or whitespace-only
+    value, or a blank or malformed active age, watermark or chunk size,
+    disables rotation alone. A valid off switch ignores the retention inputs.
     """
-    toggle = env_value("PI_CRON_AUDIT_ROTATE")
-    if toggle is not None:
+    if "PI_CRON_AUDIT_ROTATE" in os.environ:
+        toggle = (os.environ.get("PI_CRON_AUDIT_ROTATE") or "").strip()
+        if not toggle:
+            log("[pi-cron] audit refused: invalid rotation arguments")
+            return AuditRetention(enabled=False)
         lowered = toggle.lower()
         if lowered in ("0", "false", "no"):
             return AuditRetention(enabled=False)
@@ -240,7 +251,7 @@ def audit_settings():
 
 
 def rendered_config():
-    """Return (uri, audit_writer_evidence) from the rendered pi.cfg."""
+    """Return (uri, rendered namespace) from the rendered pi.cfg."""
     path = os.environ.get("PRIVACYIDEA_CONFIGFILE") or os.path.join(
         os.environ.get("PI_CFG_DIR", "/etc/privacyidea"),
         os.environ.get("PI_CFG_FILE", "pi.cfg"),
@@ -257,6 +268,15 @@ def rendered_config():
     return uri, namespace
 
 
+def _writer_list(value):
+    """Normalize the rendered PI_AUDIT_CONTAINER_WRITE to a list of exact names."""
+    if isinstance(value, (list, tuple)):
+        return [str(member).strip() for member in value if str(member).strip()]
+    if isinstance(value, str):
+        return [member.strip() for member in value.split(",") if member.strip()]
+    return None
+
+
 def audit_writer_allowed(namespace):
     """Only the exact SQL writer, or the exact container writer whose rendered
     member list contains the SQL writer, may rotate. Nothing is inferred from
@@ -265,11 +285,41 @@ def audit_writer_allowed(namespace):
     if module == SQL_AUDIT_MODULE:
         return True
     if module == CONTAINER_AUDIT_MODULE:
-        writers = namespace.get("PI_AUDIT_CONTAINER_WRITE")
-        if isinstance(writers, str):
-            members = [member.strip() for member in re.split(r"[,\s]+", writers) if member.strip()]
-            return SQL_AUDIT_MODULE in members
+        return SQL_AUDIT_MODULE in (_writer_list(namespace.get("PI_AUDIT_CONTAINER_WRITE")) or [])
     return False
+
+
+def audit_signature(namespace):
+    """The effective audit writer and signing settings of a rendered config."""
+    return {
+        "module": namespace.get("PI_AUDIT_MODULE"),
+        "writers": _writer_list(namespace.get("PI_AUDIT_CONTAINER_WRITE")),
+        "no_sign": bool(namespace.get("PI_AUDIT_NO_SIGN")),
+        "encfile": namespace.get("PI_ENCFILE"),
+        "key_private": namespace.get("PI_AUDIT_KEY_PRIVATE"),
+        "key_public": namespace.get("PI_AUDIT_KEY_PUBLIC"),
+    }
+
+
+def web_audit_signature():
+    """The audit settings record the web role rendered, if it is available."""
+    path = os.path.join(os.environ.get("PI_DATA_DIR", "/data/privacyidea"), PARITY_FILE_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def rotation_allowed(namespace):
+    """Rotation needs writer evidence that matches the web role's own render."""
+    if not audit_writer_allowed(namespace):
+        return False
+    record = web_audit_signature()
+    if record is None:
+        return False
+    return record == audit_signature(namespace)
 
 
 def acquire_lock():
@@ -290,15 +340,36 @@ def acquire_lock():
 
 
 READINESS_CODE = r"""
+import os
 import sys
-from sqlalchemy import create_engine, inspect
 
-uri = sys.argv[1]
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import make_url
+
+uri = sys.stdin.readline().rstrip("\n")
+try:
+    url = make_url(uri)
+except Exception:
+    print("unavailable", flush=True)
+    sys.exit(3)
+
+sqlite = url.get_backend_name() == "sqlite"
+if sqlite:
+    database = url.database
+    if database and database != ":memory:":
+        # The image renders sqlite:////${PI_DATA_DIR}/..., so the parsed path
+        # may carry more than one leading slash; normalize it for a file URI.
+        path = os.path.abspath("/" + database.lstrip("/"))
+        query = dict(url.query)
+        query["mode"] = "ro"
+        query["uri"] = "true"
+        url = url.set(database="file:" + path, query=query)
+    uri = url.render_as_string(hide_password=False)
+
 try:
     names = set(inspect(create_engine(uri)).get_table_names())
 except Exception as exception:
     message = str(exception)
-    sqlite = uri.startswith("sqlite:")
     missing_file = "unable to open database file" in message or "No such file" in message
     if sqlite and missing_file:
         print("missing-file", flush=True)
@@ -306,8 +377,7 @@ except Exception as exception:
     print("unavailable", flush=True)
     sys.exit(3)
 required = {"config", "token", "periodictask"}
-missing = required - names
-if missing:
+if required - names:
     print("missing-tables", flush=True)
     sys.exit(2)
 print("ready", flush=True)
@@ -315,26 +385,13 @@ sys.exit(0)
 """
 
 
-def readonly_uri(uri):
-    """Open a file-backed SQLite database read-only so it is never created.
-
-    The image renders the SQLite URI as ``sqlite:////${PI_DATA_DIR}/...``, so
-    the path may carry more than the usual leading slash; normalize it before
-    building the file URI.
-    """
-    if uri.startswith("sqlite:") and "mode=ro" not in uri:
-        path = "/" + uri[len("sqlite:"):].lstrip("/")
-        return "sqlite:///file:" + path + "?mode=ro&uri=true"
-    return uri
-
-
 def readiness(uri):
-    probe_uri = readonly_uri(uri)
     try:
         result = subprocess.run(
-            [sys.executable, "-c", READINESS_CODE, probe_uri],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, timeout=READINESS_TIMEOUT,
+            [sys.executable, "-c", READINESS_CODE],
+            input=uri + "\n",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=READINESS_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
         refuse("[pi-cron] refused: database readiness probe exceeded %ds" % READINESS_TIMEOUT)
@@ -367,14 +424,17 @@ def build_tasks():
     retention = audit_settings()
 
     interval_minutes = parse_duration_minutes("PI_CRON_AUDIT_INTERVAL")
-    hour = parse_positive_int("PI_CRON_AUDIT_HOUR", 2)
-    if hour > 23:
-        log("[pi-cron] warning: invalid PI_CRON_AUDIT_HOUR; using 2")
+    if interval_minutes is False:
+        # A supplied invalid interval falls back to 02:00 UTC, even when an
+        # hour was also configured.
         hour = 2
-    if interval_minutes is not None and env_value("PI_CRON_AUDIT_HOUR") is not None:
-        log("[pi-cron] warning: PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR")
+        interval_minutes = None
+    else:
+        hour = parse_audit_hour()
+        if interval_minutes is not None and env_value("PI_CRON_AUDIT_HOUR") is not None:
+            log("[pi-cron] warning: PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR")
     if interval_minutes is not None:
-        audit_spec = Spec("interval", minutes=interval_minutes, anchor=datetime.datetime.now(UTC))
+        audit_spec = Spec("interval", minutes=interval_minutes)
     else:
         audit_spec = Spec("daily", hour=hour)
 
@@ -429,6 +489,41 @@ def audit_rows_deleted(output):
     return sum(counts)
 
 
+def kill_process_group(child):
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            child.kill()
+        except OSError:
+            pass
+
+
+def drain_child(child, limit):
+    """Read both pipes without letting an inherited pipe hold the scheduler."""
+    try:
+        return child.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        for stream in (child.stdout, child.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+        try:
+            child.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            try:
+                child.kill()
+            except OSError:
+                pass
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        return "", ""
+
+
 def run_task(task, timeout, audit_allowed):
     started = time.monotonic()
     if task.name == "audit" and not audit_allowed:
@@ -449,29 +544,24 @@ def run_task(task, timeout, audit_allowed):
         return
 
     global stopping_logged
+    deadline = started + timeout
     timed_out = False
+    stdout = stderr = ""
     while True:
-        returncode = child.poll()
-        if returncode is not None:
-            break
-        elapsed = time.monotonic() - started
-        if elapsed > timeout:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except OSError:
-                try:
-                    child.kill()
-                except OSError:
-                    pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            kill_process_group(child)
             timed_out = True
-            child.wait()
+            stdout, stderr = drain_child(child, 5)
             break
-        if stopping and not stopping_logged:
-            stopping_logged = True
-            log("[pi-cron] stopping: task=%s unfinished; waiting for completion" % task.name)
-        time.sleep(0.1)
+        try:
+            stdout, stderr = child.communicate(timeout=min(0.5, remaining))
+            break
+        except subprocess.TimeoutExpired:
+            if stopping and not stopping_logged:
+                stopping_logged = True
+                log("[pi-cron] stopping: task=%s unfinished; waiting for completion" % task.name)
 
-    stdout, stderr = child.communicate()
     duration_ms = int((time.monotonic() - started) * 1000)
     if timed_out:
         log("[pi-cron] warning: task=%s exceeded timeout=%ss" % (task.name, timeout))
@@ -479,6 +569,7 @@ def run_task(task, timeout, audit_allowed):
             task.name, duration_ms))
         return
 
+    returncode = child.returncode
     if task.name == "audit" and returncode == 0:
         combined = (stdout or "") + (stderr or "")
         deleted = audit_rows_deleted(combined)
@@ -498,6 +589,64 @@ def run_task(task, timeout, audit_allowed):
         task.name, outcome, returncode, duration_ms))
 
 
+def is_due(task, now, now_mono):
+    if not task.enabled:
+        return False
+    if task.spec.kind == "interval":
+        return task.due_mono <= now_mono
+    return task.due <= now
+
+
+def due_sort_key(task, tasks, now, now_mono):
+    if task.spec.kind == "interval":
+        projected = now + datetime.timedelta(seconds=task.due_mono - now_mono)
+    else:
+        projected = task.due
+    return (projected, tasks.index(task))
+
+
+def advance_after_dispatch(task, now, now_mono):
+    """Advance only the task that just ran; every other due task stays pending."""
+    if task.spec.kind == "interval":
+        step = task.spec.minutes * 60
+        while task.due_mono <= now_mono:
+            task.due_mono += step
+    else:
+        task.due = task.spec.next_after(now)
+
+
+def dispatch_due(tasks, now, now_mono, timeout, audit_allowed, runner=run_task):
+    due_tasks = [task for task in tasks if is_due(task, now, now_mono)]
+    if not due_tasks:
+        return None
+    due_tasks.sort(key=lambda task: due_sort_key(task, tasks, now, now_mono))
+    task = due_tasks[0]
+    advance_after_dispatch(task, now, now_mono)
+    runner(task, timeout, audit_allowed)
+    return task.name
+
+
+def seconds_until_due(tasks, now, now_mono):
+    waits = []
+    for task in tasks:
+        if not task.enabled:
+            continue
+        if task.spec.kind == "interval":
+            waits.append(task.due_mono - now_mono)
+        else:
+            waits.append((task.due - now).total_seconds())
+    return min(waits) if waits else 0.2
+
+
+def initialise_schedule(tasks, now, now_mono):
+    for task in tasks:
+        if task.spec.kind == "interval":
+            # The first interval slot is one full interval after scheduler start.
+            task.due_mono = now_mono + task.spec.minutes * 60
+        else:
+            task.due = task.spec.next_after(now)
+
+
 def main():
     global stopping
     signal.signal(signal.SIGTERM, on_term)
@@ -506,38 +655,24 @@ def main():
     lock_descriptor = acquire_lock()
     uri, namespace = rendered_config()
     timeout, tasks = build_tasks()
-    audit_allowed = audit_writer_allowed(namespace)
+    audit_allowed = rotation_allowed(namespace)
     readiness(uri)
 
     now = datetime.datetime.now(UTC)
-    for task in tasks:
-        task.due = task.spec.next_after(now)
+    now_mono = time.monotonic()
+    initialise_schedule(tasks, now, now_mono)
     log(start_line(tasks))
 
     try:
         while not stopping:
             now = datetime.datetime.now(UTC)
-            due_tasks = [task for task in tasks if task.enabled and task.due <= now]
-            if not due_tasks:
-                sleep_for = 0.2
-                enabled = [task for task in tasks if task.enabled]
-                if enabled:
-                    next_due = min(task.due for task in enabled)
-                    sleep_for = min(0.2, max(0.0, (next_due - now).total_seconds()))
-                time.sleep(sleep_for)
-                continue
-            due_tasks.sort(key=lambda task: (task.due, tasks.index(task)))
-            task = due_tasks[0]
-            task.due = task.spec.advance(task.due, now)
-            run_task(task, timeout, audit_allowed)
+            now_mono = time.monotonic()
+            dispatched = dispatch_due(tasks, now, now_mono, timeout, audit_allowed)
             if stopping:
                 os.close(lock_descriptor)
                 sys.exit(0)
-            # Coalesce: a delayed child keeps at most one pending occurrence per task.
-            now = datetime.datetime.now(UTC)
-            for other in tasks:
-                if other.enabled:
-                    other.due = other.spec.advance(other.due, now)
+            if dispatched is None:
+                time.sleep(min(0.2, max(0.0, seconds_until_due(tasks, now, now_mono))))
     finally:
         try:
             os.close(lock_descriptor)

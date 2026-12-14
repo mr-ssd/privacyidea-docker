@@ -6,33 +6,36 @@ set -e
 # Source the common functions used by PrivacyIDEA scripts.
 source /usr/local/bin/_privacyidea_common.sh
 
-# Start the scheduler role. It renders the same configuration the web role uses
-# but runs no hook, mount copy, bootstrap, schema upgrade or canary step, and
-# then hands off to the scheduler through exec as a direct child of tini.
+# Start the scheduler role. The configuration is rendered exactly once in an
+# explicit errexit shell that also hands the resolved secrets to this shell, so
+# no failure (including a helper's direct exit) can be masked by a later
+# success, and no stale non-empty pi.cfg can pass the check. It runs no hook,
+# mount copy, bootstrap, schema upgrade or canary step, then hands off to the
+# scheduler through exec as a direct child of tini.
 function run_cron_role {
-    local render_status=0
+    local target="${PI_CFG_DIR}/${PI_CFG_FILE}"
+    local render_dump=""
 
-    # Validate in a subshell first: the shared helpers exit directly on a
-    # refusal, and that exit must become the fixed scheduler refusal instead of
-    # ending this shell with their raw message. The second call runs in this
-    # shell so the resolved secrets are exported to the scheduler process.
-    if ! ( _PRIVACYIDEA_RENDER_ONLY=true . configure_privacyidea.sh ) >/dev/null 2>&1; then
-        render_status=1
-    fi
-    if [ "$render_status" -ne 0 ] || [ ! -s "${PI_CFG_DIR}/${PI_CFG_FILE}" ]; then
+    if ! rm -f "$target" 2>/dev/null; then
         echo "[pi-cron] refused: configuration or required secret unavailable" >&2
         exit 1
     fi
-    _PRIVACYIDEA_RENDER_ONLY=true . configure_privacyidea.sh >/dev/null 2>&1 || {
-        echo "[pi-cron] refused: configuration or required secret unavailable" >&2
-        exit 1
-    }
-    if [ ! -s "${PI_CFG_DIR}/${PI_CFG_FILE}" ]; then
+    if ! render_dump=$(bash -c 'set -e; export _PRIVACYIDEA_RENDER_ONLY=true; . /usr/local/bin/configure_privacyidea.sh >/dev/null 2>&1; declare -p PI_SECRET_KEY PI_PEPPER' 2>/dev/null); then
         echo "[pi-cron] refused: configuration or required secret unavailable" >&2
         exit 1
     fi
+    if [ ! -s "$target" ]; then
+        echo "[pi-cron] refused: configuration or required secret unavailable" >&2
+        exit 1
+    fi
+    if ! eval "$render_dump"; then
+        echo "[pi-cron] refused: configuration or required secret unavailable" >&2
+        exit 1
+    fi
+    unset PI_SECRET_KEY_FILE PI_PEPPER_FILE PI_DB_PASSWORD_FILE PI_ADMIN_PASSWORD_FILE
+    unset _PRIVACYIDEA_RENDER_ONLY
 
-    export PRIVACYIDEA_CONFIGFILE="${PI_CFG_DIR}/${PI_CFG_FILE}"
+    export PRIVACYIDEA_CONFIGFILE="$target"
     exec /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py
 }
 
@@ -43,6 +46,8 @@ function main {
     if [ "${PI_CRON_MODE:-}" = "true" ]; then
         run_cron_role
     fi
+    # A cron-only render switch never changes the web role's startup.
+    unset _PRIVACYIDEA_RENDER_ONLY
 
     # Print a message indicating how to SSH into the container.
     echo "[PrivacyIDEA] To SSH into this container, run: \"docker exec -it ${HOSTNAME} /bin/bash\"."

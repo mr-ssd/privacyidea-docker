@@ -4,6 +4,10 @@ set -e
 # Source common functions and variables
 source /usr/local/bin/_privacyidea_common.sh
 
+# The scheduler's parity record has the same name as PARITY_FILE_NAME in
+# rootfs/usr/local/bin/pi-cron.py.
+PI_CRON_PARITY_FILE_NAME="${PI_CRON_PARITY_FILE_NAME:-.pi_cron_audit_settings}"
+
 # This script configures PrivacyIDEA: generates config, creates DB tables,
 # encryption keys, audit keys, and admin user. Returns to entrypoint which
 # then exec's into gunicorn.
@@ -321,17 +325,57 @@ function render_privacyidea_config {
     generate_pi_config
 }
 
+# Record the audit writer and signing settings the web role actually rendered,
+# so the scheduler role can require web parity before it deletes audit rows.
+# A write failure leaves rotation disabled; it must not stop the web role.
+function write_cron_audit_parity {
+    local target="${PI_DATA_DIR}/${PI_CRON_PARITY_FILE_NAME}"
+    python3 - "$target" "${PI_CFG_DIR}/${PI_CFG_FILE}" <<'PY' || true
+import json
+import os
+import sys
+
+target, config_path = sys.argv[1], sys.argv[2]
+namespace = {"__name__": "pi_cfg"}
+with open(config_path, "r", encoding="utf-8") as handle:
+    exec(compile(handle.read(), config_path, "exec"), namespace)
+
+writers = namespace.get("PI_AUDIT_CONTAINER_WRITE")
+if isinstance(writers, (list, tuple)):
+    writers = [str(member).strip() for member in writers if str(member).strip()]
+elif isinstance(writers, str):
+    writers = [member.strip() for member in writers.split(",") if member.strip()]
+else:
+    writers = None
+
+record = {
+    "module": namespace.get("PI_AUDIT_MODULE"),
+    "writers": writers,
+    "no_sign": bool(namespace.get("PI_AUDIT_NO_SIGN")),
+    "encfile": namespace.get("PI_ENCFILE"),
+    "key_private": namespace.get("PI_AUDIT_KEY_PRIVATE"),
+    "key_public": namespace.get("PI_AUDIT_KEY_PUBLIC"),
+}
+temporary = target + ".tmp"
+with open(temporary, "w", encoding="utf-8") as handle:
+    json.dump(record, handle, sort_keys=True, separators=(",", ":"))
+os.chmod(temporary, 0o644)
+os.replace(temporary, target)
+PY
+}
+
 # Prepare the web role: render the configuration, then run the bootstrap,
-# key creation and optional schema upgrade.
+# key creation and optional schema upgrade, then record the audit parity.
 function configure_privacyidea {
     render_privacyidea_config
     prestart_privacyidea
+    write_cron_audit_parity
 }
 
 # The scheduler role sources this file with the internal render-only switch, so
 # it gets the same secret resolution and template render without the bootstrap
 # steps above. Every other caller keeps the web role's behaviour unchanged.
-if [ "${_PRIVACYIDEA_RENDER_ONLY:-}" = "true" ]; then
+if [ "${_PRIVACYIDEA_RENDER_ONLY:-}" = "true" ] && [ "${PI_CRON_MODE:-}" = "true" ]; then
     render_privacyidea_config
 else
     configure_privacyidea

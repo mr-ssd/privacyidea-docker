@@ -1033,15 +1033,37 @@ main() {
   fi
 
   if render_profile "docker-compose.yml" "$tmp/cron.json"; then
-    # A deployment without the scheduler keeps passing: the cron-profile
-    # coverage applies whenever the service is rendered, and its absence is not
-    # a secret-contract failure.
-    if [ -n "$(jq -r '.services["pi-cron"] // empty' "$tmp/cron.json")" ]; then
     check_stack "docker-compose.yml (cron profile)" "$tmp/cron.json" \
       "pi_admin_password pi_db_password pi_db_root_password pi_pepper pi_secret_key wp_db_password wp_db_root_password" \
       "pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-cron=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" \
       "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-cron:PI_CRON_MODE=true pi-cron:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-cron:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-cron:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-cron:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
     expect_names "docker-compose.yml" "scheduler image" "$(jq -r '.services["pi-cron"].image // empty' "$tmp/cron.json")" "privacyidea:dev"
+    # The scheduler service itself is part of the contract: presence, opt-in
+    # profile, inherited web volume, stop grace period and database ordering.
+    if [ "$(jq -r '[.services["pi-cron"].profiles[]?] | join(",")' "$tmp/cron.json")" != "cron" ]; then
+      fail "docker-compose.yml: the pi-cron service is missing or its 'cron' profile is not exactly ['cron']"
+    else
+      pass
+    fi
+    if [ "$(jq -r '[.services["pi-cron"].volumes_from[]?] | join(",")' "$tmp/cron.json")" != "pi" ]; then
+      fail "docker-compose.yml: the pi-cron service does not inherit exactly the web service volume (volumes_from: [pi])"
+    else
+      pass
+    fi
+    if [ "$(jq -r '.services["pi-cron"].stop_grace_period // empty' "$tmp/cron.json")" != "2m0s" ]; then
+      fail "docker-compose.yml: the pi-cron service does not render the two-minute stop grace period"
+    else
+      pass
+    fi
+    if [ "$(jq -r '.services["pi-cron"].depends_on["pi-db"].condition // empty' "$tmp/cron.json")" != "service_healthy" ]; then
+      fail "docker-compose.yml: the pi-cron service does not depend on a healthy database"
+    else
+      pass
+    fi
+    if [ "$(jq -r '.services["pi-cron"].hostname // empty' "$tmp/cron.json")" != "pi-cron" ]; then
+      fail "docker-compose.yml: the pi-cron service does not set the stable 'pi-cron' node hostname"
+    else
+      pass
     fi
   fi
 
