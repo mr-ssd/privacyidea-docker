@@ -17,11 +17,16 @@
 # or raw renderer output.
 #
 # --no-image runs the render-only half, which is what the image-free CI job and
-# a checkout without a built image use.
+# a checkout without a built image use. Rendering needs Docker Compose 2.19 or
+# newer: `config --format json` and the `--profile '*'` wildcard both work on the
+# v2.19.0 release (verified 2026-12-14, and on v5.6.0).
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-work_dir="$(mktemp -d)"
+if ! work_dir="$(mktemp -d)"; then
+  printf '[FATAL] cannot create a work directory under TMPDIR; refusing to write any fixture\n' >&2
+  exit 1
+fi
 trap 'rm -rf "$work_dir"' EXIT
 
 required_files="docker-compose.yml example/docker-compose-posgresql.yml"
@@ -120,14 +125,12 @@ render() {
 # neither a required operator file nor the fixture fails closed, so a new stack
 # cannot be added without being classified.
 inventory() {
-  local tracked="$work_dir/tracked-files" path base seen_operator=0 seen_example=0
-  shopt -s nocasematch
+  local tracked="$work_dir/tracked-files" path base lower seen_operator=0 seen_example=0
 
   # NUL-delimited: `git ls-files` quotes a non-ASCII path in its display form,
   # and reading that quoting literally would skip the candidate. The redirect
   # preserves the command's exit status for the failure test.
   if ! ( cd "$repo_root" && git ls-files -z ) >"$tracked"; then
-    shopt -u nocasematch
     fail "inventory: git ls-files failed; cannot list the tracked compose files"
     return 1
   fi
@@ -136,7 +139,11 @@ inventory() {
   while IFS= read -r -d '' path; do
     [ -n "$path" ] || continue
     base="${path##*/}"
-    if [[ "$base" != *compose* ]] || { [[ "$base" != *.yml ]] && [[ "$base" != *.yaml ]]; }; then
+    # Candidate detection is case-insensitive (`compose` at any depth, `.yml`
+    # or `.yaml`), but classification below compares the approved paths
+    # exactly: `Docker-Compose-Test.YML` is a candidate, not this fixture.
+    lower="${base,,}"
+    if [[ "$lower" != *compose* ]] || { [[ "$lower" != *.yml ]] && [[ "$lower" != *.yaml ]]; }; then
       continue
     fi
     case "$path" in
@@ -153,7 +160,6 @@ inventory() {
         ;;
     esac
   done <"$tracked"
-  shopt -u nocasematch
 
   if [ "$seen_operator" -ne 1 ]; then
     fail "inventory: required operator file 'docker-compose.yml' is not tracked"

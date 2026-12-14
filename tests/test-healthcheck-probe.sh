@@ -16,7 +16,10 @@ set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 probe_path="$repo_root/rootfs/usr/local/bin/privacyidea_healthcheck.sh"
-work_dir="$(mktemp -d)"
+if ! work_dir="$(mktemp -d)"; then
+  printf '[FATAL] cannot create a work directory under TMPDIR; refusing to write any fixture\n' >&2
+  exit 1
+fi
 server_pids=()
 
 cleanup() {
@@ -66,23 +69,29 @@ with socket.socket() as sock:
 PY
 }
 
-# Serve one fixed status for every request on loopback, standing in for a
-# privacyIDEA listener without bootstrapping an image.
+# Serve readiness at the real path only, standing in for a privacyIDEA listener
+# without bootstrapping an image. Every request is recorded so the check proves
+# the probe asked for `/healthz/readyz` and that a refused configuration issued
+# no request at all.
 start_server() {
   local port="$1"
   local code="$2"
+  local log="$3"
 
-  python3 - "$port" "$code" <<'PY' &
+  python3 - "$port" "$code" "$log" <<'PY' &
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 port = int(sys.argv[1])
 code = int(sys.argv[2])
+log = sys.argv[3]
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(code)
+        with open(log, "a") as handle:
+            handle.write(self.path + "\n")
+        self.send_response(code if self.path == "/healthz/readyz" else 404)
         self.end_headers()
         self.wfile.write(b"probe fixture")
 
@@ -97,9 +106,8 @@ PY
 
 wait_for_listener() {
   local port="$1"
-  local attempt
 
-  for attempt in $(seq 1 100); do
+  for _ in $(seq 1 100); do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
       return 0
     fi
@@ -133,8 +141,10 @@ expect_probe() {
 
 ready_port="$(free_port)"
 throttled_port="$(free_port)"
-start_server "$ready_port" 200
-start_server "$throttled_port" 503
+ready_log="$work_dir/ready-requests.log"
+throttled_log="$work_dir/throttled-requests.log"
+start_server "$ready_port" 200 "$ready_log"
+start_server "$throttled_port" 503 "$throttled_log"
 if ! wait_for_listener "$ready_port" || ! wait_for_listener "$throttled_port"; then
   fail "the fixture listeners did not start"
   printf '%s assertions passed, %s failed\n' "$passed" "$failed"
@@ -149,8 +159,21 @@ expect_probe "an unreachable proxy is bypassed" 0 "is ready" \
   GUNICORN_PORT="$ready_port" http_proxy="http://192.0.2.1:9" HTTPS_PROXY="http://192.0.2.1:9" ALL_PROXY="http://192.0.2.1:9"
 expect_probe "an unusable TMPDIR still probes" 0 "is ready" \
   GUNICORN_PORT="$ready_port" TMPDIR="$work_dir/absent-tmpdir"
+
+# The four successful probes requested the readiness path exactly, and nothing
+# else. A probe fixed to another path would have failed above with HTTP 404.
+ready_requests="$(cat "$ready_log")"
+if [ "$(printf '%s\n' "$ready_requests" | grep -c '^/healthz/readyz$')" -ne 4 ] ||
+  printf '%s\n' "$ready_requests" | grep -qv '^/healthz/readyz$'; then
+  fail "the ready fixture saw requests other than four GET /healthz/readyz"
+else
+  pass
+fi
+
 expect_probe "a non-200 answer fails the probe" 1 "answered HTTP '503'" GUNICORN_PORT="$throttled_port"
 expect_probe "an unbound port fails the probe" 1 "failed (curl exit 7)" GUNICORN_PORT="$(free_port)"
+
+refusals_before="$(wc -l <"$ready_log")"
 expect_probe "a capability-refusing Unix socket is refused" 1 "refusing to probe" \
   GUNICORN_BIND="/run/gunicorn.sock"
 expect_probe "a foreign bind host is refused" 1 "refusing to probe" \
@@ -161,6 +184,11 @@ expect_probe "an oversized bind port is refused" 1 "refusing to probe" \
 expect_probe "an empty GUNICORN_PORT is refused" 1 "refusing to probe" GUNICORN_PORT=""
 expect_probe "a foreign GUNICORN_HOST is refused" 1 "refusing to probe" \
   GUNICORN_HOST="192.0.2.10" GUNICORN_PORT="$ready_port"
+if [ "$(wc -l <"$ready_log")" -ne "$refusals_before" ]; then
+  fail "a refused listener configuration issued a request anyway"
+else
+  pass
+fi
 
 printf '%s assertions passed, %s failed\n' "$passed" "$failed"
 if [ "$failed" -ne 0 ]; then

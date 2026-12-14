@@ -11,7 +11,10 @@ set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 check_script="$repo_root/tests/test-compose-hardening.sh"
-work_dir="$(mktemp -d)"
+if ! work_dir="$(mktemp -d)"; then
+  printf '[FATAL] cannot create a work directory under TMPDIR; refusing to write any fixture\n' >&2
+  exit 1
+fi
 scratch="$work_dir/repo"
 real_docker="$(command -v docker)"
 
@@ -36,7 +39,7 @@ reset_fixtures() {
   cp "$repo_root/docker-compose.yml" "$scratch/docker-compose.yml"
   cp "$repo_root/example/docker-compose-posgresql.yml" \
     "$scratch/example/docker-compose-posgresql.yml"
-  rm -f "$scratch/example/docker-compose-café.yml"
+  rm -f "$scratch/example/docker-compose-café.yml" "$scratch/Docker-Compose-Test.YML"
   ( cd "$scratch" && git add -A )
 }
 
@@ -147,9 +150,113 @@ expect_result "a non-ASCII compose basename is refused" 1 \
   "unclassified compose file 'example/docker-compose-café.yml'" --no-image
 reset_fixtures
 
+# 4b. Candidate detection is case-insensitive, classification is exact: a
+# case-variant fixture name is a candidate, not this repository's fixture.
+printf 'services: {}\n' >"$scratch/Docker-Compose-Test.YML"
+( cd "$scratch" && git add -A )
+expect_result "a case-variant fixture name is refused" 1 \
+  "unclassified compose file 'Docker-Compose-Test.YML'" --no-image
+reset_fixtures
+
 # 5. A render error is reported, not treated as absent.
 printf 'services: [\n' >"$scratch/example/docker-compose-posgresql.yml"
 expect_result "a broken required compose file is refused" 1 "rendering failed" --no-image
+reset_fixtures
+
+# 5b. An unusable TMPDIR must fail before any fixture is written.
+expect_env_result "an unusable TMPDIR fails before any fixture" 1 "cannot create a work directory" \
+  TMPDIR=/nonexistent/absent
+
+# 5c. Policy violations each name the file, the service and the rule.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '    cap_drop:\n      - "ALL"\n'
+assert needle in text
+path.write_text(text.replace(needle, "", 1))
+PY
+expect_result "a removed capability drop is refused" 1 "does not drop every capability" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '    cap_drop:\n      - "ALL"\n'
+assert needle in text
+path.write_text(text.replace(needle, needle + '    cap_add:\n      - "SYS_ADMIN"\n', 1))
+PY
+expect_result "an added capability is refused" 1 "declares a capability addition" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '  pi-db:\n'
+assert needle in text
+path.write_text(text.replace(needle, needle + '    cap_add:\n      - "SYS_ADMIN"\n', 1))
+PY
+expect_result "a capability added to a named exception is refused" 1 "declares a capability addition" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "  pi:\n    build: .\n"
+assert needle in text
+path.write_text(text.replace(needle, "  pi:\n    privileged: true\n    build: .\n", 1))
+PY
+expect_result "privileged mode is refused" 1 "sets privileged: true" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "      interval: 30s\n"
+assert needle in text
+path.write_text(text.replace(needle, "      interval: 60s\n", 1))
+PY
+expect_result "a changed probe timing is refused" 1 "probe timings 30s/5s/3/30s" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = '        max-file: "5"\n'
+assert needle in text
+path.write_text(text.replace(needle, '        max-file: "3"\n', 1))
+PY
+expect_result "a changed logging option is refused" 1 "does not bound its logs at max-file 5" --no-image
+reset_fixtures
+
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+start = text.index("  wp:\n")
+end = text.index("\nsecrets:\n", start)
+path.write_text(text[:start] + text[end + 1:])
+PY
+expect_result "a missing expected service is refused" 1 "expected service 'wp' is missing" --no-image
 reset_fixtures
 
 # 6. Image durations are compared exactly, not floored: 30.5 s must not pass

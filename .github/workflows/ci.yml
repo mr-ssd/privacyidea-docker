@@ -102,8 +102,9 @@ jobs:
         run: bash tests/test-compose-secrets.sh
 
   # Render-only check: it needs no image, build or secret, so it stays out of
-  # the image matrix. `config --format json` requires Compose 2.19 or newer,
-  # which the runner image provides.
+  # the image matrix. `config --format json` and the `--profile '*'` wildcard
+  # used to find profile-gated services both work on Compose 2.19 (verified on
+  # the v2.19.0 release), which the runner image far exceeds.
   compose-hardening:
     name: Compose hardening contract
     runs-on: ubuntu-24.04

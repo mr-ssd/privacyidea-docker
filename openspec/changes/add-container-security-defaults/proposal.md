@@ -14,7 +14,7 @@ The settings that close this gap lie in compose, in image metadata and in the pr
 - `example/docker-compose-posgresql.yml`: the same treatment for `privacyidea`; its `postgresql` service is one of the named exceptions, so it keeps its image's capability defaults and gains the escalation refusal and the log bound.
 - `structure-tests.yaml`: asserts the probe executable the healthcheck depends on (`/usr/local/bin/privacyidea_healthcheck.sh` present and executable, and `curl` present) — the only facts about the healthcheck container-structure-test can observe.
 - `tests/test-compose-hardening.sh` (new): the declared `compose-hardening` check. It inventories tracked YAML files whose **basename** contains `compose` at any depth, requires `docker-compose.yml` and `example/docker-compose-posgresql.yml`, excludes only `docker-compose-test.yml` as the fixture, renders them with `docker compose config --format json`, inspects the image with `docker inspect`, and fails closed — naming the path, the service and the rule — on an unclassified candidate, an inventory or render error, a missing expected service or any policy violation. A `--no-image` mode serves the render-only CI job.
-- `.github/workflows/ci.yml`: a render-only `compose-hardening` job that builds nothing and opens no secret file, plus a step in each architecture's test job that runs the check against the built image and compares its healthcheck metadata with the rendered compose probes after normalising inspect nanoseconds.
+- `.github/workflows/ci.yml`: a render-only `compose-hardening` job that builds nothing and opens no secret file, a render-only fail-closed cases step, an image-free `healthcheck-probe` job for the shipped probe, plus a step in each architecture's test job that runs the check against the built image and compares its healthcheck metadata with the rendered compose probes after normalising inspect nanoseconds.
 - `README.md`, `AGENTS.md`, `docs/project-profile.md`, `CLAUDE.md`: document the runtime defaults, the listener-aware healthcheck and what an operator sees in `docker ps`/`docker compose ps`, replace the working rule that says the healthcheck does not exist, and list the sixth declared check with its image prerequisite.
 - `design.md`: the Solution Architect's record of the probe contract, the capability policy, the check's inventory scope, the alternatives rejected and rollback; every artifact here is aligned to it.
 
@@ -28,7 +28,7 @@ None.
 
 - `compose-deployment`: adds the privilege-escalation and privileged-mode refusal, the capability drop with its named measured exceptions and the ban on capability additions, the per-service log rotation bound, the `pi`/`privacyidea` readiness healthcheck that matches the image probe, and the declared fail-closed compose hardening check with its file inventory.
 - `container-build`: adds the image's `HEALTHCHECK`, the shared listener-aware probe and its bounded request contract, and the executable the structure test asserts.
-- `release-pipeline`: extends "Pull requests run secret-free CI gates" with the render-only compose hardening job and the per-architecture image-versus-compose probe comparison.
+- `release-pipeline`: extends "Pull requests run secret-free CI gates" with the render-only compose hardening job, its fail-closed cases, the image-free readiness probe job, and the per-architecture image-versus-compose probe comparison.
 
 ## Impact
 
