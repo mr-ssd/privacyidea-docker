@@ -29,6 +29,25 @@ lock_held_refusal="[ERROR] another run holds secrets/.lock. Refusing to change a
 lock_create_refusal="[ERROR] could not create secrets/.lock. Refusing to change any file."
 staging_unowned_refusal="[ERROR] secrets/.make is not owned by make secrets. Refusing to change any file."
 
+# Run a command under a wall-clock bound without depending on GNU timeout, so a
+# regression that blocks on a non-regular marker fails the check instead of
+# hanging it.
+run_bounded() {
+  local limit="$1"
+  shift
+  local pid watcher rc
+
+  "$@" &
+  pid=$!
+  ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) &
+  watcher=$!
+  wait "$pid"
+  rc=$?
+  kill "$watcher" 2>/dev/null
+  wait "$watcher" 2>/dev/null
+  return "$rc"
+}
+
 passed=0
 failed=0
 work_dir="$(mktemp -d)"
@@ -284,9 +303,14 @@ expect_exact_failure() {
   local expected="$2"
   shift 2
   local err="$work_dir/diagnostics/last.err"
+  local out="$work_dir/diagnostics/last.out"
 
-  if ( "$@" ) 2>"$err"; then
+  if ( "$@" ) >"$out" 2>"$err"; then
     fail "diagnostics: $subject was accepted"
+    return
+  fi
+  if [ -s "$out" ]; then
+    fail "diagnostics: $subject wrote to stdout instead of only the safe diagnostic"
     return
   fi
   if [ "$(wc -l <"$err")" -ne 1 ] || [ "$(cat "$err")" != "[FAIL] $expected" ]; then
@@ -390,7 +414,7 @@ check_generation() {
   local work="$1"
   local snapshot="$2"
   local dir="$work/secrets"
-  local id recipe unchanged remaining
+  local id recipe unchanged remaining real_mkdir
 
   mkdir -p "$snapshot"
 
@@ -498,6 +522,39 @@ check_generation() {
     rm -rf "$dir/.lock"
   done
 
+  # The refusal is chosen from the acquisition result, not from a later path
+  # check: a lock released between the failed creation and the refusal is still
+  # reported as a held lock, never as a creation error.
+  mkdir -p "$work/shims"
+  cat >"$work/shims/mkdir" <<'SHIM'
+#!/usr/bin/env bash
+last="${!#}"
+if [ "${last##*/}" = ".lock" ]; then
+  error="$("$CONTEND_REAL_MKDIR" "$@" 2>&1)"
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    rm -rf "$last"
+    printf '%s\n' "$error" >&2
+    exit "$status"
+  fi
+  exit 0
+fi
+exec "$CONTEND_REAL_MKDIR" "$@"
+SHIM
+  chmod +x "$work/shims/mkdir"
+  real_mkdir="$(command -v mkdir)"
+  mkdir "$dir/.lock"
+  printf '%s\n' "999999" >"$dir/.lock/pid"
+  if ( cd "$work" && PATH="$work/shims:$PATH" CONTEND_REAL_MKDIR="$real_mkdir" \
+      make --no-print-directory -s secrets ) >"$work/lock-released.log" 2>&1; then
+    fail "make secrets: a lock released before the refusal was reported as a creation error"
+  elif ! grep -qxF "$lock_held_refusal" "$work/lock-released.log"; then
+    fail "make secrets: a released lock was not reported with the exact path-only refusal"
+  else
+    pass
+  fi
+  rm -rf "$dir/.lock"
+
   # Interrupted acquisition: the lock exists without an owner PID. Both targets
   # must refuse it with the same path-only diagnostic, write nothing inside it and
   # leave the secrets alone; the operator's removal lets the next run proceed.
@@ -507,6 +564,8 @@ check_generation() {
       fail "make $recipe: an empty lock was not refused"
     elif ! grep -qxF "$lock_held_refusal" "$work/lock-empty.log"; then
       fail "make $recipe: the empty-lock refusal is not the exact path-only diagnostic"
+    elif [ ! -d "$dir/.lock" ] || [ -L "$dir/.lock" ]; then
+      fail "make $recipe: the empty lock disappeared instead of being left in place"
     elif [ -n "$(ls -A "$dir/.lock")" ]; then
       fail "make $recipe: a refused contender wrote inside the empty lock"
     else
@@ -673,7 +732,7 @@ check_staging_ownership() {
   local work="$1"
   local dir="$work/secrets"
   local snapshot="$work/snapshot"
-  local id recipe unchanged
+  local id recipe unchanged real_mkdir
 
   mkdir -p "$snapshot"
   if ! ( cd "$work" && make --no-print-directory -s secrets ) >/dev/null 2>&1; then
@@ -733,10 +792,61 @@ check_staging_ownership() {
   done
   rm -f "$dir/.make"
 
+  # A marker that is not the exact regular file generation writes is not
+  # ownership: a symlink, a FIFO (which must not be opened) and malformed bytes
+  # are each refused by both targets, leaving the directory and every secret file
+  # untouched. Each run is bounded so a regression that reads a FIFO fails here
+  # instead of hanging the check.
+  printf 'make-owned\n' >"$work/marker-target"
+  for variant in symlink fifo missing-newline extra-bytes; do
+    rm -rf "$dir/.make"
+    mkdir "$dir/.make"
+    printf 'keep this operator file\n' >"$dir/.make/operator-sentinel"
+    case "$variant" in
+      symlink) ln -s "$work/marker-target" "$dir/.make/owner" ;;
+      fifo) mkfifo "$dir/.make/owner" ;;
+      missing-newline) printf 'make-owned' >"$dir/.make/owner" ;;
+      extra-bytes) printf 'make-owned\nextra\n' >"$dir/.make/owner" ;;
+    esac
+    for recipe in secrets cleanup-secrets; do
+      if run_bounded 20 make -C "$work" --no-print-directory -s "$recipe" >"$work/marker-$variant-$recipe.log" 2>&1; then
+        fail "make $recipe: a $variant marker at secrets/.make was accepted as ownership"
+      elif ! grep -qxF "$staging_unowned_refusal" "$work/marker-$variant-$recipe.log"; then
+        fail "make $recipe: the $variant marker refusal is not the exact diagnostic"
+      elif [ ! -f "$dir/.make/operator-sentinel" ] || [ "$(cat "$dir/.make/operator-sentinel")" != "keep this operator file" ]; then
+        fail "make $recipe: the $variant marker case changed the operator directory"
+      else
+        unchanged=1
+        for id in pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password; do
+          cmp -s "$snapshot/$id" "$dir/$id" || unchanged=0
+        done
+        if [ "$unchanged" != "1" ]; then
+          fail "make $recipe: the $variant marker case changed a secret file"
+        else
+          pass
+        fi
+      fi
+    done
+  done
+  rm -rf "$dir/.make"
+
   # A lock that cannot be created while no lock exists is a creation error, not a
-  # held lock, and names no manual removal.
-  chmod 500 "$dir"
-  if ( cd "$work" && make --no-print-directory -s secrets ) >"$work/lock-create.log" 2>&1; then
+  # held lock, and names no manual removal. Only the lock creation is made to fail,
+  # so the case does not depend on the runner's identity or privileges.
+  mkdir -p "$work/create-shims"
+  cat >"$work/create-shims/mkdir" <<'SHIM'
+#!/usr/bin/env bash
+last="${!#}"
+if [ "${last##*/}" = ".lock" ]; then
+  printf "mkdir: cannot create directory '%s': Permission denied\n" "$last" >&2
+  exit 1
+fi
+exec "$CONTEND_REAL_MKDIR" "$@"
+SHIM
+  chmod +x "$work/create-shims/mkdir"
+  real_mkdir="$(command -v mkdir)"
+  if ( cd "$work" && PATH="$work/create-shims:$PATH" CONTEND_REAL_MKDIR="$real_mkdir" \
+      make --no-print-directory -s secrets ) >"$work/lock-create.log" 2>&1; then
     fail "make secrets: an uncreatable lock was accepted"
   elif ! grep -qxF "$lock_create_refusal" "$work/lock-create.log"; then
     fail "make secrets: a lock creation failure is not reported as a creation error"
@@ -747,7 +857,6 @@ check_staging_ownership() {
   else
     pass
   fi
-  chmod 700 "$dir"
 }
 
 check_simultaneous_acquisition() {
@@ -759,7 +868,8 @@ check_simultaneous_acquisition() {
   local i rc winners=0 refusals=0
   local -a pids=() rcs=()
 
-  rm -rf "$shims" "$barrier" "$work/secrets" "$work/contender-"*.log
+  rm -rf "$shims" "$barrier" "$work/secrets"
+  rm -f "$work/contender-"*.log "$work/rc-"*
   mkdir -p "$shims" "$barrier/mkdir" "$barrier/mv" "$work/secrets"
   chmod 700 "$work/secrets"
   : >"$log"
@@ -774,17 +884,24 @@ check_simultaneous_acquisition() {
 # creations provably overlap and exactly one can succeed; no timing is relied on.
 last="${!#}"
 if [ "${last##*/}" = ".lock" ] && [ -n "${CONTEND_BARRIER:-}" ]; then
+  if [ "${CONTEND_ID:-1}" = "1" ]; then other=2; else other=1; fi
   : >"$CONTEND_BARRIER/mkdir/$$"
   "$CONTEND_REAL_MKDIR" "$@"
   status=$?
   printf 'mkdir_simultaneous status=%s\n' "$status" >>"$CONTEND_LOG"
   : >"$CONTEND_BARRIER/mkdir/done.$$"
   if [ "$status" -eq 0 ]; then
+    # Hold the winning acquisition until the losing recipe has entirely exited,
+    # so the loser's refusal is printed while this run still owns the lock and
+    # before it records its PID. A timeout is recorded as a failure.
     i=0
-    while [ "$(find "$CONTEND_BARRIER/mkdir" -mindepth 1 -maxdepth 1 -name 'done.*' | wc -l)" -lt 2 ] && [ "$i" -lt 400 ]; do
+    while [ ! -e "$CONTEND_RC_DIR/rc-$other" ] && [ "$i" -lt 400 ]; do
       sleep 0.05
       i=$((i + 1))
     done
+    if [ ! -e "$CONTEND_RC_DIR/rc-$other" ]; then
+      printf 'barrier_timeout=1\n' >>"$CONTEND_LOG"
+    fi
     printf 'lock_entries_before_pid=%s\n' "$(find "$last" -mindepth 1 -maxdepth 1 | wc -l)" >>"$CONTEND_LOG"
   fi
   exit "$status"
@@ -818,33 +935,40 @@ SHIM
   chmod +x "$shims/mkdir" "$shims/mv"
 
   for i in 1 2; do
-    ( cd "$work" && PATH="$shims:$PATH" \
-      CONTEND_BARRIER="$barrier" CONTEND_LOG="$log" \
-      CONTEND_REAL_MKDIR="$real_mkdir" CONTEND_REAL_MV="$real_mv" \
-      make --no-print-directory -s secrets ) >"$work/contender-$i.log" 2>&1 &
+    { ( cd "$work" && PATH="$shims:$PATH" \
+        CONTEND_BARRIER="$barrier" CONTEND_LOG="$log" CONTEND_ID="$i" CONTEND_RC_DIR="$work" \
+        CONTEND_REAL_MKDIR="$real_mkdir" CONTEND_REAL_MV="$real_mv" \
+        make --no-print-directory -s secrets ) >"$work/contender-$i.log" 2>&1
+      echo "$?" >"$work/rc-$i"
+    } &
     pids+=("$!")
   done
 
+  for pid in "${pids[@]}"; do
+    wait "$pid"
+  done
+
   for i in 1 2; do
-    rc=0
-    if wait "${pids[$((i - 1))]}"; then
+    rc="$(cat "$work/rc-$i" 2>/dev/null || echo missing)"
+    rcs+=("$rc")
+    if [ "$rc" = "0" ]; then
       winners=$((winners + 1))
     else
-      rc=$?
       refusals=$((refusals + 1))
       if ! grep -qxF "$lock_held_refusal" "$work/contender-$i.log"; then
         fail "make secrets: a simultaneous contender was refused without the exact path-only diagnostic"
       fi
     fi
-    rcs+=("$rc")
   done
 
   if [ "$winners" != "1" ]; then
     fail "make secrets: simultaneous acquisition produced $winners winner(s) instead of exactly one (contender exits: ${rcs[*]})"
   elif [ "$refusals" -lt 1 ]; then
     fail "make secrets: simultaneous acquisition produced no refusal"
+  elif grep -q 'barrier_timeout' "$log"; then
+    fail "make secrets: the contender barrier timed out instead of observing the loser's exit"
   elif ! grep -q 'lock_entries_before_pid=0' "$log"; then
-    fail "make secrets: the lock was not empty while the loser refused and the winner held the acquisition"
+    fail "make secrets: the lock was not empty after the loser exited and before the winner recorded its PID"
   elif grep -q 'nested=[1-9]' "$log"; then
     fail "make secrets: a losing contender wrote inside the winner's lock"
   elif grep -q 'mv_staged_rename' "$log"; then

@@ -54,26 +54,36 @@ require_secret_directory() {
 }
 
 # The reserved staging location belongs to make only when it carries the marker
-# generation writes when it creates it. Called with the lock held, before any
-# secret file is written or deleted: an unmarked directory is left untouched.
+# generation writes when it creates it: a regular file named `owner` whose bytes
+# are exactly `make-owned` followed by one newline. The marker's type is checked
+# before any read, so a symlink, a FIFO or any other object is refused without
+# being opened, and the bytes are compared with cmp, so shell capture cannot trim
+# a difference and any read error is a refusal. Called with the lock held, before
+# any secret file is written or deleted.
 require_make_staging_location() {
-  local marker
   if [ -L "$$staging_dir" ] || [ ! -d "$$staging_dir" ]; then
     echo "[ERROR] $$staging_dir exists and is not a directory. Refusing to change any file." >&2
     exit 1
   fi
-  marker=$$(cat "$$staging_dir/owner" 2>/dev/null || true)
-  if [ "$$marker" != "make-owned" ]; then
+  if [ -L "$$staging_dir/owner" ] || [ ! -f "$$staging_dir/owner" ]; then
+    echo "[ERROR] $$staging_dir is not owned by make secrets. Refusing to change any file." >&2
+    exit 1
+  fi
+  if ! cmp -s "$$staging_dir/owner" <(printf '%s\n' make-owned); then
     echo "[ERROR] $$staging_dir is not owned by make secrets. Refusing to change any file." >&2
     exit 1
   fi
 }
 
 acquire_secret_lock() {
-  if ! mkdir -m 700 "$$lockdir" 2>/dev/null; then
-    if [ -e "$$lockdir" ] || [ -L "$$lockdir" ]; then
-      return 1
-    fi
+  local error
+  if ! error=$$(LC_ALL=C mkdir -m 700 "$$lockdir" 2>&1); then
+    # The creation's own result decides the refusal: a path that already exists is
+    # a held lock, even if its owner releases it before this run reports, while any
+    # other failure is a creation error and must not point at a manual removal.
+    case "$$error" in
+      *"File exists"*) return 1 ;;
+    esac
     echo "[ERROR] could not create $$lockdir. Refusing to change any file." >&2
     exit 1
   fi
