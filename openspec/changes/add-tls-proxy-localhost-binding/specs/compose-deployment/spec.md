@@ -6,8 +6,8 @@
 Every operator-facing compose file in this repository SHALL publish the privacyIDEA service's plain-HTTP container port on `127.0.0.1` only, so a stack started as documented cannot serve credentials or tokens in the clear on a network interface. A publish beyond loopback SHALL require an operator-written override file that the repository does not track, and the repository SHALL document that override as the one deliberate way to accept the risk.
 
 #### Scenario: The development stack publishes privacyIDEA on loopback
-- **WHEN** `docker compose config` renders `docker-compose.yml` without a profile
-- **THEN** the `pi` service publishes exactly one port, `127.0.0.1:8080`, and no published port of `pi` binds a non-loopback host address
+- **WHEN** `docker compose config` renders `docker-compose.yml` without a profile, and again with the `tls` profile enabled
+- **THEN** in both renders the `pi` service publishes exactly one port, `127.0.0.1:8080`, and no published port of `pi` binds a non-loopback host address
 
 #### Scenario: The documented example publishes privacyIDEA on loopback
 - **WHEN** `docker compose config` renders `example/docker-compose-posgresql.yml`
@@ -15,7 +15,7 @@ Every operator-facing compose file in this repository SHALL publish the privacyI
 
 #### Scenario: The documented override is the only broad publish
 - **WHEN** an operator reads the published deployment documentation
-- **THEN** it shows the `compose.override.yaml` `ports: !override` form as the only way to publish privacyIDEA beyond loopback, states that doing so serves credentials in the clear, and states that the file is the operator's own and untracked
+- **THEN** it shows the `compose.override.yaml` `ports: !override` form as the only way to publish privacyIDEA beyond loopback, states that doing so serves credentials in the clear, states that the file is the operator's own and untracked, and states the Compose version the replacement requires and what an older version does instead
 
 ### Requirement: The tls profile adds a TLS-terminating proxy service
 The development stack SHALL provide an optional `caddy` service gated by the `tls` compose profile, so enabling the profile adds a TLS-terminating reverse proxy in front of `pi` while the default stack is unchanged. The proxy SHALL run an image pinned by digest, SHALL read its site configuration from a tracked `Caddyfile` and its operator values from `caddy.env`, and SHALL publish only its client-facing host ports 80 and 443.
@@ -30,18 +30,22 @@ The development stack SHALL provide an optional `caddy` service gated by the `tl
 
 #### Scenario: Operator values carry no secret
 - **WHEN** the tracked `caddy.env.example` and `Caddyfile` are read
-- **THEN** they hold the site name, the ACME account address, the certificate-source selection and the optional staging-CA switch, and no credential, private key or token value
+- **THEN** they hold the site name, the mode, the ACME account address and the optional staging selection, and no credential, private key or token value
 
 #### Scenario: The certificate source is an operator choice
 - **WHEN** an operator reads the published deployment documentation
-- **THEN** it states that a publicly resolvable site obtains a public ACME certificate, that an internal deployment selects the local CA by name in `caddy.env`, and that the local CA's root certificate must be distributed to clients that are not on the host
+- **THEN** it states that a publicly resolvable site obtains a public ACME certificate, that an internal deployment selects the local CA by mode, and that the local CA's root certificate must be distributed to clients that are not on the host
 
-### Requirement: The proxy runs unprivileged and reaches privacyIDEA over the compose network
-The proxy SHALL bind only unprivileged container ports, so it needs no Linux capability, and SHALL reach `pi` over a compose network whose address range the repository fixes, without `pi` becoming reachable through a published port. The proxy SHALL keep the repository's service policy: the escalation refusal, every capability dropped, no capability addition, and bounded `json-file` logging.
+### Requirement: The proxy holds no capabilities and reaches privacyIDEA over one network
+The proxy SHALL declare `cap_drop: ["ALL"]`, no `cap_add` and `no-new-privileges`, SHALL keep its state in the proxy's own volumes, and SHALL bind only container ports above the privileged range, so the process needs no Linux capability whatever user it runs as. It SHALL reach `pi` over one compose network whose address range the repository fixes, without `pi` becoming reachable through a published port.
 
 #### Scenario: The proxy binds no privileged container port
 - **WHEN** the `caddy` service's listener configuration and its published ports are read
-- **THEN** its HTTP and HTTPS listeners are unprivileged container ports that map to host 80 and 443, so it runs with every capability dropped
+- **THEN** its HTTP and HTTPS listeners are container ports above the privileged range that map to host 80 and 443
+
+#### Scenario: The proxy holds no capability when it serves
+- **WHEN** the proxy runs under the stack's hardening settings
+- **THEN** `/proc/self/status` inside it reports `CapEff` and `CapBnd` of `0000000000000000` and `NoNewPrivs` of `1`, while it still binds both listeners and serves TLS
 
 #### Scenario: The proxy reaches privacyIDEA over the compose network
 - **WHEN** the `tls` profile is enabled
@@ -49,10 +53,40 @@ The proxy SHALL bind only unprivileged container ports, so it needs no Linux cap
 
 #### Scenario: Every profile is rendered and the proxy keeps the service policy
 - **WHEN** `docker compose config --profile '*'` renders `docker-compose.yml`
-- **THEN** `caddy` is rendered and declares `security_opt: ["no-new-privileges:true"]`, `cap_drop: ["ALL"]`, no `cap_add` and the bounded `json-file` logging block
+- **THEN** `caddy` declares `security_opt: ["no-new-privileges:true"]`, `cap_drop: ["ALL"]`, no `cap_add` and the bounded `json-file` logging block, and its state mounts are the proxy's own volumes
+
+### Requirement: The proxy refuses to serve without valid operator input
+The proxy SHALL validate its operator input before it opens any listener and SHALL exit non-zero, naming the rejected value, when `caddy.env` is absent or an input is invalid. The site name SHALL be one bare DNS name with no scheme, port, wildcard or empty label; the mode SHALL be one of the three the proxy accepts; and either public mode SHALL require one nonempty single-token account address.
+
+#### Scenario: The input file is absent or empty
+- **WHEN** the proxy starts with `caddy.env` absent, or with the site name empty, while the profile is enabled
+- **THEN** the container exits non-zero, names the unset site name, and neither published port ever accepts a connection
+
+#### Scenario: The site name is invalid
+- **WHEN** the site name carries a scheme, a port, a wildcard or a non-DNS character
+- **THEN** the container exits non-zero naming the value, and neither published port ever accepts a connection
+
+#### Scenario: The mode or account address is invalid
+- **WHEN** the mode is outside the accepted set, or a public mode is selected without a single-token account address
+- **THEN** the container exits non-zero naming the rejected input, and neither published port ever accepts a connection
+
+### Requirement: The proxy serves HTTPS only and never falls back
+The proxy's HTTP listener SHALL only redirect to the canonical HTTPS origin and SHALL NOT proxy or serve privacyIDEA over plaintext. Each accepted mode SHALL configure exactly one certificate issuer, and a failed public issuer SHALL produce a failed TLS handshake rather than a certificate from another issuer, so the deployment never presents a certificate the operator did not select.
+
+#### Scenario: The HTTP listener only redirects
+- **WHEN** a request arrives on the proxy's HTTP listener
+- **THEN** the response is a redirect to the canonical HTTPS origin that names no internal port, and no request is proxied from that listener
+
+#### Scenario: Each mode has one issuer
+- **WHEN** the proxy's configuration is adapted for each accepted mode
+- **THEN** each adapts with exactly one issuer — the local CA or the one public directory that mode names — and no automatic issuer selection
+
+#### Scenario: A failed public issuer does not fall back
+- **WHEN** the selected public issuer cannot be reached and no certificate is held
+- **THEN** the TLS handshake fails, no certificate from another issuer is presented, and the HTTP listener still only redirects
 
 ### Requirement: The reverse proxy's client address is an operator configuration step
-The stack SHALL NOT set privacyIDEA's `Override Authorization Clients` setting itself: no bootstrap hook, image change or compose value SHALL apply it. The deployment documentation SHALL state the setting, the fixed proxy address to enter, and what a deployment observes until it is set — a proxied request is attributed to the proxy, so client-IP-based policies and the audit log see the proxy rather than the client.
+The stack SHALL NOT set privacyIDEA's `Override Authorization Clients` setting itself: no bootstrap hook, image change or compose value SHALL apply it. The deployment documentation SHALL state the setting, the fixed proxy address to enter, where it is set, and what a deployment observes until it is set — a proxied request is attributed to the proxy, so client-IP-based policies and the audit log see the proxy rather than the client.
 
 #### Scenario: The proxy address is fixed and documented
 - **WHEN** the `tls` profile is rendered and the deployment documentation is read
@@ -60,11 +94,26 @@ The stack SHALL NOT set privacyIDEA's `Override Authorization Clients` setting i
 
 #### Scenario: The unset state is documented rather than hidden
 - **WHEN** an operator reads the deployment documentation before setting the value
-- **THEN** it states that privacyIDEA attributes proxied requests to the proxy until the setting is applied, and that the stack applies nothing automatically
+- **THEN** it states that privacyIDEA attributes proxied requests to the proxy until the setting is applied, that the stack applies nothing automatically, and where the setting is changed
 
-#### Scenario: The stack does not apply the setting
-- **WHEN** the compose files are rendered and `rootfs/` is read
-- **THEN** neither the `tls` profile nor the image applies `Override Authorization Clients`, and disabling the profile leaves no privacyIDEA setting that has to be reversed
+#### Scenario: Retiring the proxy needs the trust entry removed
+- **WHEN** an operator retires or renumbers the proxy
+- **THEN** the documentation says to remove the proxy's entry from `Override Authorization Clients` before the address is reused, keeping the entries that were there before and clearing the field if it was previously empty, because Compose never wrote that value
+
+### Requirement: The deployment prerequisites are documented
+The deployment documentation SHALL state the Compose version this stack needs to render, the higher version the replacing override needs and what an older version does instead, and the consequence of publishing only the proxy's HTTPS container port, so an operator is never told a behaviour their version does not provide.
+
+#### Scenario: The render floor is stated
+- **WHEN** an operator reads the deployment documentation
+- **THEN** it states that rendering the stack needs the Compose version that accepts the optional environment-file form, and that an older version is refused rather than silently rendered
+
+#### Scenario: The override floor is stated
+- **WHEN** an operator reads the override instructions
+- **THEN** it states the Compose version at which the replacing tag takes effect, and that older versions accept it silently and append the broad mapping beside the loopback one
+
+#### Scenario: A single-port publish is warned against
+- **WHEN** an operator publishes only the proxy's HTTPS container port on the host
+- **THEN** the documentation states that the redirect advertises the canonical HTTPS origin, so the port it names must be published or the redirect leads nowhere
 
 ### Requirement: The public base URL is an operator-settable stack value
 Both operator-facing stacks SHALL take privacyIDEA's public base URL from the environment, defaulting to `http://localhost:8080`, so a TLS deployment's token enrol and password reset links point at the proxy's public URL instead of a loopback address.
@@ -78,11 +127,15 @@ Both operator-facing stacks SHALL take privacyIDEA's public base URL from the en
 - **THEN** the rendered privacyIDEA service's `PI_BASE_URL` carries that value unchanged
 
 ### Requirement: Restated deployment facts stay in step
-The repository documentation that restates the compose service set, the published ports or the compose hardening check's scope SHALL state the loopback-only privacyIDEA publish and the optional `tls` profile after this change, so no restatement contradicts the rendered stack.
+The repository documentation that restates the compose service set, the published ports, the Compose floor or the compose hardening check's scope SHALL state the loopback-only privacyIDEA publish, the optional `tls` profile and the version floor after this change, so no restatement contradicts the rendered stack.
 
 #### Scenario: A restatement still exposes privacyIDEA
 - **WHEN** `README.md`, `AGENTS.md`, `CLAUDE.md` or `docs/project-profile.md` describes the development stack after this change
 - **THEN** it states that `pi` publishes on `127.0.0.1:8080` only and names the `tls` profile and its `caddy` service, and no such document claims that `pi` publishes `8080` on every interface
+
+#### Scenario: A restatement keeps an old floor
+- **WHEN** the deployment documentation or a document describing the render checks states the Compose version the stack needs
+- **THEN** it states the version the optional environment-file form requires, and no document still claims the older floor
 
 #### Scenario: The check's scope is restated
 - **WHEN** a document describes what the declared compose hardening check enforces
