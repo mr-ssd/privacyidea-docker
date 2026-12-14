@@ -44,7 +44,11 @@ A backup SHALL encrypt its archive with `age` when encryption is requested, and 
 
 #### Scenario: Unencrypted archive is owner-only
 - **WHEN** a backup completes without encryption
-- **THEN** the archive is readable and writable only by its owner
+- **THEN** the archive is readable and writable only by its owner from the moment it is created, and the archive directory must be owner-only or the backup refuses
+
+#### Scenario: Encrypted backup keeps plaintext off disk
+- **WHEN** a backup is encrypted
+- **THEN** the staged database, keys and secret files live in memory-backed storage that the run refuses to substitute with disk, and no plaintext archive or temporary is left behind when the run is interrupted
 
 ### Requirement: Restore verifies the archive before writing anything
 A restore SHALL extract the archive on the host into a staging location as the unprivileged invoking user, verify the manifest format version and the checksum of every member, and write nothing into the deployment or the stack's secret files until that verification succeeds. Extraction SHALL run before any privileged step, and only verified members are installed afterwards.
@@ -71,7 +75,19 @@ A restore SHALL extract the archive on the host into a staging location as the u
 
 #### Scenario: Extraction runs as the unprivileged operator
 - **WHEN** the restore extracts the archive
-- **THEN** the staging tree is created and owned by the invoking user, no member is extracted by a privileged process, and only after verification does a privileged install step copy verified members into the deployment
+- **THEN** the staging tree is created and owned by the invoking user, no member is extracted by a privileged process, only after verification does a privileged install step copy verified members into the deployment, and an invocation as host root is refused
+
+#### Scenario: Archive is read from a private snapshot
+- **WHEN** the restore verifies and extracts the archive
+- **THEN** it copies the caller's archive into its private staging directory first, and a duplicated member name or a member that is neither a regular file nor a directory is refused
+
+#### Scenario: A failed commit leaves the deployment unchanged
+- **WHEN** the archived key does not match the archived database, or an installation step fails
+- **THEN** the restore leaves the deployment's keys, secret files and database as they were, exits non-zero, and reports that nothing was replaced
+
+#### Scenario: Concurrent runs are refused
+- **WHEN** a second backup or restore starts while another run holds the archive lock
+- **THEN** the second run refuses atomically, without nesting its staging directory inside the lock, and writes nothing
 
 ### Requirement: Restore installs the archived state without silently replacing a differing key
 A restore SHALL install the archived keys, database and bootstrap marker as one unit, give the installed tree to the application user and its group so the deployment can write it, and SHALL refuse to replace an existing key file whose content differs from the archive unless the operator forces it. It SHALL leave the encryption-key canary row untouched.
@@ -84,6 +100,7 @@ A restore SHALL install the archived keys, database and bootstrap marker as one 
 #### Scenario: Installed state is owned by the application user
 - **WHEN** the restore runs with the privileges it needs to write the data volume
 - **THEN** the application user can read every installed key file and write the data directory, so the first post-restore start does not fail on ownership
+- **AND** the encryption key and the audit keypair are installed owner-read-only regardless of the modes the archive recorded
 
 #### Scenario: Restore over a deployment with a different encryption key
 - **WHEN** the target deployment's key file differs from the archived key file and no force was requested
@@ -104,6 +121,7 @@ A restore SHALL install the archived keys, database and bootstrap marker as one 
 #### Scenario: External database is restored
 - **WHEN** the archive holds a dump for an external database that holds no tables, or the operator forces the restore
 - **THEN** the restore recreates that database from the dump, and refuses with no write when the database service is not reachable
+- **AND** a forced restore reproduces the archived table set, so a table created after the backup is gone
 - **AND** it writes the keys and marker before reporting success, so the first post-restore start finds them
 
 #### Scenario: External database holding tables is not dropped
@@ -113,6 +131,7 @@ A restore SHALL install the archived keys, database and bootstrap marker as one 
 #### Scenario: Restore keeps the encryption-key canary consistent
 - **WHEN** the restore has installed the archived keys and database
 - **THEN** the key-versus-database check reports that the key matches the restored database, and the restore never deletes or rewrites the canary row
+- **AND** the SQLite check runs against a throwaway copy, so the installed database keeps the archived bytes; for an external database the check may record the instance's node identity row, exactly as the first start would
 
 ### Requirement: Restore installs the archived application secrets into the stack's secret files
 A restore SHALL install the archived `pi_secret_key`, `pi_pepper` and, for an external database, `pi_db_password` members to the host secret-file paths the rendered stack maps, refuse to replace an existing file whose value differs unless the operator forces it, and keep the secret directory accessible only to its owner.
@@ -129,8 +148,27 @@ A restore SHALL install the archived `pi_secret_key`, `pi_pepper` and, for an ex
 - **WHEN** the restore has installed the secret files
 - **THEN** the secret directory is accessible only to its owner and each installed file keeps the mode the repository's secret generation produces
 
+### Requirement: Restore can seed the archived secrets before the deployment exists
+A restore SHALL install only the archived secret members, verified as a full restore verifies them, without requiring an application container, so a rebuilt host can seed the archived database credential before a fresh external database initializes.
+
+
+#### Scenario: Secrets are restored before the deployment exists
+- **WHEN** the operator restores only the archived secret files, and no application container exists yet
+- **THEN** the tool verifies the archive as a full restore does and installs the archived secret members to the paths the rendered stack maps, so a fresh external database can initialize with the archived credential
+
+### Requirement: A restore accepts only an archive the operator trusts
+A restore SHALL treat the manifest as proof of integrity only, SHALL require the operator to establish trusted custody or independently authenticated provenance of the archive, and SHALL execute only the archive's SQL dump through the stack's database account, never an archive-supplied command.
+
+#### Scenario: Provenance is the operator's responsibility
+- **WHEN** the operator restores an archive
+- **THEN** the tooling and the runbook state that a matching checksum does not prove who produced the archive, and that the operator must take it from trusted custody or authenticate it independently first
+
+#### Scenario: Archive contents never become commands
+- **WHEN** the restore loads an external database dump
+- **THEN** the dump reaches the database client on standard input and the client runs with the stack database account's own privileges, so no member of the archive is executed as a command or passed as a client argument
+
 ### Requirement: A restored deployment serves with the archived data and keys
-After a restore, starting the deployment SHALL serve privacyIDEA with the archived database and keys, without re-running bootstrap and without regenerating key material.
+After a restore, starting the deployment SHALL serve privacyIDEA with the archived database and keys, without re-running bootstrap and without regenerating key material. A restore SHALL NOT upgrade the schema itself; the first start applies the upgrade only when the deployment's auto-update setting is enabled.
 
 #### Scenario: Restored deployment answers readiness
 - **WHEN** the restored deployment is started with the same secret values the archive was taken with
@@ -139,6 +177,10 @@ After a restore, starting the deployment SHALL serve privacyIDEA with the archiv
 #### Scenario: Restore preserves the bootstrap marker
 - **WHEN** the restored data volume already holds the archived bootstrap marker
 - **THEN** the first post-restore start skips bootstrap and does not recreate the admin or the database tables
+
+#### Scenario: Schema upgrade is left to the first start
+- **WHEN** the archived database schema is older than the running image
+- **THEN** the restore installs it unchanged and the first start applies the upgrade only when the auto-update setting is enabled, so the operator enables it and restarts when a version transition is needed
 
 ### Requirement: make targets expose backup and restore
 The repository's operator entry points SHALL expose a backup target and a restore target that take the archive path as an argument and pass operator options through, so the documented commands are the only way to run the tooling.

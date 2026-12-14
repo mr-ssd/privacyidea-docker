@@ -16,7 +16,7 @@ make run             # build + secrets, then docker compose -f docker-compose.ym
 make secrets         # create missing or empty files under secrets/, never overwrite (Makefile:90)
 make cleanup-secrets # delete the seven secrets/ files and leftover staging under the same lock (Makefile:148)
 make backup          # scripts/backup.sh: one verified archive under backups/ (ARGS="--encrypt" to encrypt)
-make restore         # scripts/restore.sh FILE=<archive>: install a verified archive (ARGS="--force")
+make restore         # scripts/restore.sh FILE=<archive>: install a verified archive (ARGS="--force" to replace, ARGS="--secrets-only" to seed the archived secrets)
 make cleanup         # docker compose stop pi pi-db, keeping volumes and secret files (Makefile:168)
 make test            # container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml (Makefile:171)
 make push            # docker push $(IMAGE):$(IMAGE_TAG) (Makefile:88)
@@ -45,7 +45,7 @@ bash tools/openspec/run.sh validate --archived            # checks: openspec-val
 bash tests/test-release-input.sh                          # checks: release-input-tests
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
-bash tests/test-backup-restore.sh                         # checks: backup-restore (needs make build IMAGE=privacyidea IMAGE_TAG=test first; BACKUP_RESTORE_VENDOR=mariadb for the external-database path)
+bash tests/test-backup-restore.sh                         # checks: backup-restore (needs make build IMAGE=privacyidea IMAGE_TAG=test and jq; BACKUP_RESTORE_VENDOR=mariadb for the external-database path)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
@@ -126,7 +126,7 @@ gunicorn tuning uses the `GUNICORN_*` variables that `rootfs/opt/privacyidea/gun
 - `/etc/privacyidea` — runtime config `pi.cfg` and TLS material; chowned to nobody (Dockerfile:42–43) but not a declared volume.
 - The image chowns `/data/privacyidea` and `/etc/privacyidea` to `nobody` at build time; bind mounts and reused named volumes do not inherit this ownership. If another UID owns a mount, `nobody` cannot write: SQLite startup fails with `PI_DATA_DIR ... is not writable`, and external-DB key/config writes fail. Use a fresh named volume (which copies ownership on first use) or pre-chown a bind mount to the `nobody` UID.
 - External DB — MariaDB/PostgreSQL via `PI_DB_VENDOR` + the `PI_DB_*` variables; reference stacks use official images (`mariadb:10.11`, `postgres:14`) with their standard env vars (docker-compose.yml:4–30).
-- Recovery lives in `scripts/backup.sh` and `scripts/restore.sh` (`make backup` / `make restore FILE=<archive>`); the runbook is `README.md` → "Backup and restore". The archive holds the database and its keys together, the bootstrap marker and the application secret files. `/data/privacyidea` is the image's anonymous volume on the shipped stacks, so `docker compose stop` (not `down`) is how a deployment is stopped without detaching the volume the archive names, and a stack with no container must be started once and stopped again.
+- Recovery lives in `scripts/backup.sh` and `scripts/restore.sh` (`make backup` / `make restore FILE=<archive>`, or `ARGS="--secrets-only"` to seed the archived secrets before a fresh external database initializes); the runbook is `README.md` → "Backup and restore" and "Recovering a rebuilt host". Both scripts need `jq` on the host. The archive holds the database and its keys together, the bootstrap marker and the application secret files. `/data/privacyidea` is the image's anonymous volume on the shipped stacks, so `docker compose stop` (not `down`) is how a deployment is stopped without detaching the volume the archive names, and a stack with no container must be started once and stopped again.
 
 ## Conventions in force
 

@@ -32,17 +32,11 @@ services:
       - pi_admin_password
     volumes:
       - backup_test_data:/data/privacyidea
-    # `required: false` keeps the database service out of the SQLite run: the
-    # check starts it explicitly for the external-database scenario.
     depends_on:
       pi-db:
         condition: service_healthy
-        required: false
 
   pi-db:
-    # Profile `db` keeps MariaDB out of the SQLite run; the check enables the
-    # profile for the external-database scenario.
-    profiles: ['db']
     image: mariadb:10.11
     environment:
       - MARIADB_DATABASE=privacyidea

@@ -59,9 +59,7 @@ BACKUPS_EXISTED=0
 # Every compose and docker call runs under the run's own project and a timeout.
 dk() { timeout "$DK_TIMEOUT" docker "$@"; }
 compose() { timeout "$HELPER_TIMEOUT" docker compose -f "$COMPOSE_FILE" "$@"; }
-# Teardown must see the profiled database service, or `down` leaves its
-# container behind and the volume cannot be removed.
-compose_down() { timeout "$HELPER_TIMEOUT" docker compose --profile db -f "$COMPOSE_FILE" down "$@"; }
+compose_down() { timeout "$HELPER_TIMEOUT" docker compose -f "$COMPOSE_FILE" down "$@"; }
 
 export COMPOSE_PROJECT_NAME="$PROJECT"
 export PI_COMPOSE_FILE="$COMPOSE_FILE"
@@ -185,7 +183,7 @@ wait_ready() {
 }
 
 start_database() {
-    compose --profile db up -d --no-build pi-db >/dev/null ||
+    compose up -d --no-build pi-db >/dev/null ||
         fail "starting the MariaDB service failed"
     local deadline=$(( $(date +%s) + WAIT_LIMIT )) container
     container=$(compose ps -aq pi-db | sed -n '1p')
@@ -247,6 +245,13 @@ archive_count() {
     else
         printf '0'
     fi
+}
+
+# The installed encryption key, read through the container so the host never
+# needs access to the 0400 file.
+read_volume_key() {
+    dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/cat "$IMAGE" \
+        /data/privacyidea/keys/encfile 2>/dev/null
 }
 
 # A fingerprint of the whole data volume, read as the application user.
@@ -441,6 +446,33 @@ chmod 755 "$WORKDIR/shim/age"
     export AGE_RECIPIENT="age1qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0"
     expect_refusal "age encryption failed" bash scripts/backup.sh --encrypt
 )
+# A working shim shows where the encrypted run stages its plaintext inputs.
+cat >"$WORKDIR/shim/age" <<'SH'
+#!/bin/sh
+out=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out=$2; shift 2 ;;
+        -r) shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -n "$out" ]; then
+    cat >"$out"
+else
+    cat >/dev/null
+fi
+SH
+chmod 755 "$WORKDIR/shim/age"
+(
+    export PATH="$WORKDIR/shim:$PATH"
+    export AGE_RECIPIENT="age1qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0"
+    bash scripts/backup.sh --encrypt >"$WORKDIR/encrypted.log" 2>&1
+) || fail "the encrypted backup with a working age shim failed"
+assert_contains "$WORKDIR/encrypted.log" "memory-backed" \
+    "an encrypted run did not stage in memory-backed storage"
+FAKE_ARCHIVE=$(tail -n 1 "$WORKDIR/encrypted.log")
+[ -f "$FAKE_ARCHIVE" ] && rm -f "$FAKE_ARCHIVE"
 COUNT_AFTER=$(archive_count)
 assert_equals "$COUNT_AFTER" "$COUNT_BEFORE" "a refused encrypted backup still wrote an archive"
 NEWER=$(find backups -maxdepth 1 -name '*.tar.gz' -newer "$ARCHIVE" 2>/dev/null || true)
@@ -484,6 +516,18 @@ ln -s /etc/passwd "$WORKDIR/link/keys/encfile"
 tar -czf "$WORKDIR/symlink.tar.gz" -C "$WORKDIR/link" keys ||
     fail "could not build the test archive"
 expect_refusal "symbolic-link" restore_run "$WORKDIR/symlink.tar.gz"
+assert_equals "$(volume_fingerprint)" "$FINGERPRINT_BEFORE" "a refused archive still wrote to the data volume"
+
+scenario "an archive with a hard-link member is refused before extraction"
+mkdir -p "$WORKDIR/hard"
+printf 'key' >"$WORKDIR/hard/encfile"
+ln "$WORKDIR/hard/encfile" "$WORKDIR/hard/link"
+mkdir -p "$WORKDIR/hard/keys"
+mv "$WORKDIR/hard/encfile" "$WORKDIR/hard/keys/encfile"
+ln "$WORKDIR/hard/keys/encfile" "$WORKDIR/hard/keys/link"
+tar -czf "$WORKDIR/hardlink.tar.gz" -C "$WORKDIR/hard" keys ||
+    fail "could not build the test archive"
+expect_refusal "hard-link" restore_run "$WORKDIR/hardlink.tar.gz"
 assert_equals "$(volume_fingerprint)" "$FINGERPRINT_BEFORE" "a refused archive still wrote to the data volume"
 
 scenario "an archive missing a required member is refused"
@@ -542,6 +586,123 @@ YAML
 expect_refusal "unsupported PI_DB_VENDOR" env PI_COMPOSE_FILE="$WORKDIR/bad-vendor.yml" bash scripts/backup.sh
 
 # ---------------------------------------------------------------------------
+scenario "an archive whose key does not decrypt its database is refused before writing"
+cp -a "$WORKDIR/good" "$WORKDIR/donor"
+chmod 600 "$WORKDIR/donor/keys/encfile"
+printf '%s' "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" >"$WORKDIR/donor/keys/encfile"
+chmod 400 "$WORKDIR/donor/keys/encfile"
+DONOR_SUM=$(cd "$WORKDIR/donor" && sha256sum keys/encfile | cut -d' ' -f1)
+sed -i "s|^[0-9a-f]*  keys/encfile\$|$DONOR_SUM  keys/encfile|" "$WORKDIR/donor/MANIFEST"
+grep -Fq -- "$DONOR_SUM  keys/encfile" "$WORKDIR/donor/MANIFEST" ||
+    fail "could not rebuild the manifest for the donor-key archive"
+rebuild_archive "$WORKDIR/donor" "$WORKDIR/donor.tar.gz"
+# The live volume carries the same donor key, so the differing-key gate passes
+# and the archive's key/database pair is what the pre-commit check must catch.
+dk run --rm --user 0 -v "$VOLUME_DATA:/data/privacyidea" -v "$WORKDIR/donor/keys:/src:ro" \
+    --entrypoint /bin/sh "$IMAGE" -c '
+        set -eu
+        cp -a /src/encfile /data/privacyidea/keys/encfile
+        chown nobody:nogroup /data/privacyidea/keys/encfile
+    ' || fail "could not install the donor key into the data volume"
+SECRET_FINGERPRINT=$(sha256sum "$SECRETS/pi_secret_key" "$SECRETS/pi_pepper" "$SECRETS/pi_db_password" 2>/dev/null | sha256sum | cut -d' ' -f1)
+KEY_FINGERPRINT=$(read_volume_key | sha256sum | cut -d' ' -f1)
+if [ "$VENDOR" = sqlite ]; then
+    # SQLite: the pair is proven in a throwaway volume before any write.
+    expect_refusal "does not decrypt the archived database" restore_run "$WORKDIR/donor.tar.gz"
+else
+    # An external database is only proven by loading and checking, so a forced
+    # run must roll the host files and keys back after the canary fails.
+    expect_refusal "does not decrypt" restore_run --force "$WORKDIR/donor.tar.gz"
+fi
+assert_equals "$(sha256sum "$SECRETS/pi_secret_key" "$SECRETS/pi_pepper" "$SECRETS/pi_db_password" 2>/dev/null | sha256sum | cut -d' ' -f1)" \
+    "$SECRET_FINGERPRINT" "a wrong-key archive changed the host secret files"
+assert_equals "$(read_volume_key | sha256sum | cut -d' ' -f1)" "$KEY_FINGERPRINT" \
+    "a wrong-key archive changed the installed key"
+# Put the archived key back so the following scenarios start from the archive.
+dk run --rm --user 0 -v "$VOLUME_DATA:/data/privacyidea" -v "$WORKDIR/good/keys:/src:ro" \
+    --entrypoint /bin/sh "$IMAGE" -c '
+        set -eu
+        cp -a /src/encfile /data/privacyidea/keys/encfile
+        chown nobody:nogroup /data/privacyidea/keys/encfile
+    ' || fail "could not restore the archived key into the data volume"
+
+scenario "unreadable existing keys are refused and left unchanged"
+dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --user 0 --entrypoint /bin/sh "$IMAGE" -c '
+    chown root:root /data/privacyidea/keys
+    chmod 700 /data/privacyidea/keys
+' || fail "could not make the installed keys unreadable"
+expect_refusal "cannot be read" restore_run "$ARCHIVE"
+dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --user 0 --entrypoint /bin/sh "$IMAGE" -c '
+    chown nobody:nogroup /data/privacyidea/keys
+    chmod 755 /data/privacyidea/keys
+' || fail "could not restore the key directory ownership"
+
+scenario "four simultaneous backups write exactly one archive"
+BEFORE_PAR=$(archive_count)
+PAR_PIDS=()
+for i in 1 2 3 4; do
+    bash scripts/backup.sh >"$WORKDIR/par$i.log" 2>&1 &
+    PAR_PIDS+=("$!")
+done
+for pid in "${PAR_PIDS[@]}"; do
+    wait "$pid" || true
+done
+AFTER_PAR=$(archive_count)
+assert_equals "$((AFTER_PAR - BEFORE_PAR))" "1" "concurrent backups did not write exactly one archive"
+if ! grep -lq "another run holds" "$WORKDIR"/par*.log; then
+    fail "concurrent backups did not report the held lock"
+fi
+[ ! -e backups/.lock ] || fail "a concurrent backup left the lock behind"
+find backups -maxdepth 1 -name '.lock.*' | grep -q . &&
+    fail "a concurrent backup nested a lock staging directory behind"
+
+scenario "the archived secrets install on a stack with non-canonical secret ids"
+QA_SECRETS="$WORKDIR/qa-secrets"
+mkdir -m 700 "$QA_SECRETS"
+for id in qa_secret_key qa_pepper qa_db_password; do
+    printf 'different-%s-value' "$id" >"$QA_SECRETS/$id"
+    chmod 644 "$QA_SECRETS/$id"
+done
+cat >"$WORKDIR/qa-secrets.yml" <<YAML
+services:
+  qa-app:
+    image: alpine:3.24
+    environment:
+      - PI_DB_VENDOR=$VENDOR
+      - PI_DB_NAME=privacyidea
+      - PI_DB_HOST=qa-db
+      - PI_DB_USER=privacyidea
+      - PI_SECRET_KEY_FILE=/run/secrets/qa_secret_key
+      - PI_PEPPER_FILE=/run/secrets/qa_pepper
+      - PI_DB_PASSWORD_FILE=/run/secrets/qa_db_password
+    secrets:
+      - qa_secret_key
+      - qa_pepper
+      - qa_db_password
+    depends_on:
+      qa-db:
+        condition: service_started
+  qa-db:
+    image: alpine:3.24
+secrets:
+  qa_secret_key:
+    file: $QA_SECRETS/qa_secret_key
+  qa_pepper:
+    file: $QA_SECRETS/qa_pepper
+  qa_db_password:
+    file: $QA_SECRETS/qa_db_password
+YAML
+expect_refusal "differing secret file" env PI_COMPOSE_FILE="$WORKDIR/qa-secrets.yml" bash scripts/restore.sh --secrets-only "$ARCHIVE"
+env PI_COMPOSE_FILE="$WORKDIR/qa-secrets.yml" bash scripts/restore.sh --secrets-only --force "$ARCHIVE" >/dev/null ||
+    fail "the secrets-only restore did not map the non-canonical secret ids"
+for pair in "qa_secret_key pi_secret_key" "qa_pepper pi_pepper" "qa_db_password pi_db_password"; do
+    set -- $pair
+    [ -f "$WORKDIR/good/secrets/$2" ] || continue
+    cmp -s "$QA_SECRETS/$1" "$WORKDIR/good/secrets/$2" ||
+        fail "the secrets-only restore did not write the archived value to $1"
+done
+
+# ---------------------------------------------------------------------------
 scenario "a differing secret file is refused and installed only when forced"
 ORIGINAL_SECRET="$WORKDIR/pepper.original"
 cp -p "$SECRETS/pi_pepper" "$ORIGINAL_SECRET"
@@ -568,10 +729,6 @@ dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --user 0 --entrypoint /bin/sh "$
     cp -a /data/privacyidea/keys.donor/encfile /data/privacyidea/keys/encfile
     chown nobody:nogroup /data/privacyidea/keys/encfile
 ' || fail "could not install a donor key"
-read_volume_key() {
-    dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/cat "$IMAGE" \
-        /data/privacyidea/keys/encfile 2>/dev/null
-}
 read_volume_key >"$WORKDIR/donor.encfile" || fail "could not read the donor key"
 expect_refusal "differing key file" restore_run "$ARCHIVE"
 read_volume_key >"$WORKDIR/after-refusal.encfile" || fail "could not read the refused key"
@@ -584,36 +741,46 @@ cmp -s "$WORKDIR/restored.encfile" "$WORKDIR/good/keys/encfile" ||
     fail "the forced restore did not install the archived key"
 
 # ---------------------------------------------------------------------------
-scenario "the host secret directory is lost, restore recreates it, and the deployment serves"
+scenario "a rebuilt host with both volumes and every secret file gone recovers in the documented order"
 compose_down >/dev/null 2>&1 || fail "removing the stack containers failed"
 dk volume rm "$VOLUME_DATA" >/dev/null 2>&1 || fail "removing the data volume failed"
 if [ "$VENDOR" = mariadb ]; then
     dk volume rm "$VOLUME_DB" >/dev/null 2>&1 || fail "removing the database volume failed"
 fi
-compose create pi-app >/dev/null || fail "creating a stopped application container failed"
-if [ "$VENDOR" = mariadb ]; then
-    start_database
-fi
 rm -rf "$SECRETS"
-STARTED=$(date +%s)
-restore_run "$ARCHIVE" >/dev/null || fail "the restore into a fresh volume failed"
-RESTORED_SECONDS=$(( $(date +%s) - STARTED ))
-echo "[timing] restore completed in ${RESTORED_SECONDS}s"
 
+# 1. The archived secrets are seeded before any database initializes, so a
+#    fresh external database adopts the archived credential.
+restore_run --secrets-only "$ARCHIVE" >/dev/null || fail "restoring the archived secrets only failed"
 MODE=$(stat -c '%a' "$SECRETS" 2>/dev/null || stat -f '%Lp' "$SECRETS")
 assert_equals "$MODE" "700" "the recreated secret directory is not private"
 for id in pi_secret_key pi_pepper; do
     cmp -s "$SECRETS/$id" "$WORKDIR/good/secrets/$id" ||
-        fail "the restore did not install the archived secret $id"
+        fail "the secrets-only restore did not install $id"
     MODE=$(stat -c '%a' "$SECRETS/$id" 2>/dev/null || stat -f '%Lp' "$SECRETS/$id")
     assert_equals "$MODE" "644" "the installed secret $id does not keep the make-secrets mode"
 done
 if [ "$VENDOR" = mariadb ]; then
     cmp -s "$SECRETS/pi_db_password" "$WORKDIR/good/secrets/pi_db_password" ||
-        fail "the restore did not install the archived database password"
+        fail "the secrets-only restore did not install the archived database password"
 fi
 
-# The volume holds the archived state, owned by the application user.
+# 2. The files the archive does not carry, as `make secrets` recreates them.
+ensure_secret_files
+
+# 3. An empty data volume and (for an external database) a fresh database that
+#    initializes with the archived credential, then the plain restore.
+compose create pi-app >/dev/null || fail "creating a stopped application container failed"
+if [ "$VENDOR" = mariadb ]; then
+    start_database
+fi
+STARTED=$(date +%s)
+restore_run "$ARCHIVE" >/dev/null || fail "the plain restore on the rebuilt host failed"
+RESTORED_SECONDS=$(( $(date +%s) - STARTED ))
+echo "[timing] restore completed in ${RESTORED_SECONDS}s"
+
+# 4. The volume holds the archived state, owned by the application user, with
+#    owner-only key files.
 dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint tar "$IMAGE" \
     -C /data/privacyidea -cf - keys .privacyidea_initialized 2>/dev/null | tar -C "$WORKDIR" -xf - ||
     fail "could not read the restored state"
@@ -623,15 +790,20 @@ for key in encfile private.pem public.pem; do
 done
 dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/sh "$IMAGE" -c '
     set -eu
+    test "$(stat -c %a /data/privacyidea/keys/encfile)" = "400"
+    test "$(stat -c %a /data/privacyidea/keys/private.pem)" = "400"
+    test "$(stat -c %a /data/privacyidea/keys/public.pem)" = "400"
     test "$(stat -c %U:%G /data/privacyidea/keys/encfile)" = "nobody:nogroup"
     test "$(stat -c %U:%G /data/privacyidea/.privacyidea_initialized)" = "nobody:nogroup"
-' || fail "the restored tree is not owned by the application user"
+' || fail "the restored tree is not owned by the application user with owner-only keys"
+if [ "$VENDOR" = sqlite ]; then
+    dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/cat "$IMAGE" \
+        /data/privacyidea/privacyidea.db >"$WORKDIR/restored.db" || fail "could not read the restored database"
+    cmp -s "$WORKDIR/restored.db" "$WORKDIR/good/privacyidea.db" ||
+        fail "the restored database differs from the archived database"
+fi
 
-# The make-secrets equivalent for the files the archive does not carry: the
-# compose stack mounts every declared secret, so a rebuilt host recreates the
-# rest before starting.
-ensure_secret_files
-
+# 5. The deployment serves with the archived data and keys.
 STARTED=$(date +%s)
 start_app
 if ! wait_ready; then
@@ -671,6 +843,37 @@ if [ "$VENDOR" = mariadb ]; then
     assert_contains "$LAST_LOG" "privacyidea" "the refusal did not name the database"
     restore_run --force "$ARCHIVE" >/dev/null ||
         fail "a forced restore over the populated database failed"
+
+    scenario "a forced restore reproduces the archived table set"
+    stage_qa_defaults
+    compose exec -T pi-db mysql --defaults-extra-file=/tmp/qa.cnf privacyidea \
+        -e 'CREATE TABLE target_only (id INT)' >/dev/null ||
+        fail "could not create the target-only table"
+    compose exec -T pi-db rm -f /tmp/qa.cnf >/dev/null 2>&1 || true
+    restore_run --force "$ARCHIVE" >/dev/null || fail "the forced restore over the extra table failed"
+    stage_qa_defaults
+    TABLES=$(compose exec -T pi-db mysql --defaults-extra-file=/tmp/qa.cnf -N -B \
+        -e 'SHOW TABLES' privacyidea) || fail "could not list the restored tables"
+    compose exec -T pi-db rm -f /tmp/qa.cnf >/dev/null 2>&1 || true
+    if printf '%s\n' "$TABLES" | grep -qx "target_only"; then
+        fail "the forced restore kept a table that is not in the archive"
+    fi
+
+    scenario "a dump that fails to load leaves the deployment unchanged"
+    cp -a "$WORKDIR/good" "$WORKDIR/broken"
+    printf 'THIS IS NOT SQL;\n' >"$WORKDIR/broken/database.sql"
+    BROKEN_SUM=$(cd "$WORKDIR/broken" && sha256sum database.sql | cut -d' ' -f1)
+    sed -i "s|^[0-9a-f]*  database.sql\$|$BROKEN_SUM  database.sql|" "$WORKDIR/broken/MANIFEST"
+    rebuild_archive "$WORKDIR/broken" "$WORKDIR/broken.tar.gz"
+    SECRET_FP=$(sha256sum "$SECRETS/pi_secret_key" "$SECRETS/pi_pepper" "$SECRETS/pi_db_password" | sha256sum | cut -d' ' -f1)
+    KEY_FP=$(read_volume_key | sha256sum | cut -d' ' -f1)
+    if restore_run "$WORKDIR/broken.tar.gz" >/dev/null 2>&1; then
+        fail "a dump that cannot load still reported success"
+    fi
+    assert_equals "$(read_volume_key | sha256sum | cut -d' ' -f1)" "$KEY_FP" \
+        "a failed load replaced the installed key"
+    assert_equals "$(sha256sum "$SECRETS/pi_secret_key" "$SECRETS/pi_pepper" "$SECRETS/pi_db_password" | sha256sum | cut -d' ' -f1)" \
+        "$SECRET_FP" "a failed load changed the host secret files"
 fi
 
 scenario "a restore refuses while another run holds the lock"

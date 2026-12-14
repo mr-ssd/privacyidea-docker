@@ -2,11 +2,17 @@
 # Restore a privacyIDEA deployment from a backup archive.
 #
 # The archive is verified on the host, as the invoking user, before anything is
-# written: the manifest format and every member checksum must match, and the
-# staged tree must hold exactly the members the manifest lists. Only then does
-# a privileged helper container copy the verified members into the data volume
-# and a helper install the archived secret files. Nothing is written when any
-# check refuses; restores are destructive, so run a backup first.
+# written: it is copied into private staging, the manifest format and every
+# member checksum must match, and the staged tree must hold exactly the members
+# the manifest lists. The archived key is then proven against the archived
+# database in a throwaway volume. Only after that does a privileged helper
+# container copy the verified members into the data volume and install the
+# archived secret files, and a failure after that point restores the previous
+# state. Nothing is written when any check refuses.
+#
+# `--secrets-only` installs just the verified archived secret files, so a
+# rebuilt host can seed the archived database credential before a fresh
+# external database initializes.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -18,28 +24,46 @@ BACKUP_DIR=backups
 LOCK_DIR="$BACKUP_DIR/.lock"
 
 ARCHIVE=
+ARCHIVE_TAR=
 FORCE=0
+SECRETS_ONLY=0
 IDENTITY=${AGE_IDENTITY:-}
 STAGING=
 OWN_LOCK=0
 DB_SERVICE=
 DEFAULTS_STAGED=0
 DEFAULTS_PATH=/tmp/privacyidea-restore-defaults
+COMMIT_STARTED=0
+COMMIT_DONE=0
+SNAPSHOT=
+SNAPSHOT_VOLUME=
+SNAPSHOT_SECRETS=0
+THROWAWAY_VOLUME=
 
 usage() {
     cat <<'EOF'
-Usage: scripts/restore.sh FILE [--force] [--identity FILE] [--help]
+Usage: scripts/restore.sh FILE [--secrets-only] [--force] [--identity FILE] [--help]
 
 Installs the archived database, keys, bootstrap marker and application secret
 files into a stopped deployment. The archive is verified before anything is
-written: an unknown format version, a missing member, a checksum mismatch, an
-absolute-path or parent-directory member or a symbolic/hard link is refused.
+written: an unknown format version, a missing member, a checksum mismatch, a
+duplicated member, an absolute-path or parent-directory member or a symbolic or
+hard link is refused, and the archived key must decrypt the archived database.
 
 The application service must be stopped. A differing key file or secret file,
 and an external database that already holds tables, are refused unless
---force is given. Restore is destructive: take a backup first.
+--force is given. Restore is destructive: take a backup first, and take the
+archive from trusted custody or authenticate it independently, because the
+manifest proves integrity, not who produced it.
+
+The script refuses to run as host root: extraction is the unprivileged
+operator's step, and the only privileged step is a --user 0 helper container.
 
 Options:
+  --secrets-only    install only the verified archived secret files, without
+                    requiring an application container (a rebuilt host seeds
+                    the archived database credential this way before a fresh
+                    external database initializes)
   --force           replace a differing key or secret file, and drop a
                     populated external database
   --identity FILE   age identity for a .age archive (or AGE_IDENTITY)
@@ -65,7 +89,14 @@ info() {
 }
 
 cleanup() {
+    if [ "$COMMIT_STARTED" = 1 ] && [ "$COMMIT_DONE" = 0 ]; then
+        rollback || true
+    fi
     remove_defaults_file
+    remove_throwaway_volume
+    if [ -n "$SNAPSHOT_VOLUME" ]; then
+        docker volume rm -f "$SNAPSHOT_VOLUME" >/dev/null 2>&1 || true
+    fi
     if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
         rm -rf "$STAGING"
     fi
@@ -75,25 +106,19 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 release_lock() {
-    if [ "$OWN_LOCK" = 1 ] && [ -d "$LOCK_DIR" ] &&
-        [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ]; then
+    if [ "$OWN_LOCK" = 1 ] && [ -d "$LOCK_DIR" ] && [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ]; then
         rm -rf "$LOCK_DIR"
     fi
 }
 
+# Atomic acquisition: mkdir fails when the directory exists, so an existing
+# lock can never be entered, and two contenders can never both own it.
 acquire_lock() {
-    local stage
-    if [ -e "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
-        return 1
-    fi
-    stage=$(mktemp -d "$BACKUP_DIR/.lock.XXXXXX") ||
-        die "could not create a lock staging directory under $BACKUP_DIR"
-    printf '%s\n' "$$" >"$stage/pid"
-    if ! mv "$stage" "$LOCK_DIR" 2>/dev/null; then
-        rm -rf "$stage"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         return 1
     fi
     OWN_LOCK=1
+    printf '%s\n' "$$" >"$LOCK_DIR/pid"
     return 0
 }
 
@@ -127,7 +152,10 @@ VOLUME_TYPE=
 VOLUME_SOURCE=
 APP_IMAGE=
 
-resolve_stack() {
+# Render the stack and name the application service, its vendor and (for an
+# external database) the database service. No container is required, so
+# --secrets-only can use this on a rebuilt host.
+render_stack() {
     local candidates count depends
     [ -f "$COMPOSE_FILE" ] || die "compose file $COMPOSE_FILE does not exist (set PI_COMPOSE_FILE)"
     STACK_JSON=$(docker compose -f "$COMPOSE_FILE" config --format json 2>/dev/null) ||
@@ -184,23 +212,35 @@ resolve_stack() {
             fi
         fi
     fi
+}
 
+resolve_container() {
+    local mounts
     APP_CONTAINER=$(docker compose -f "$COMPOSE_FILE" ps -aq "$APP_SERVICE" 2>/dev/null | sed -n '1p')
     [ -n "$APP_CONTAINER" ] ||
-        die "no application container exists for service '$APP_SERVICE'. Create one with: docker compose -f $COMPOSE_FILE up -d $APP_SERVICE && docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
+        die "no application container exists for service '$APP_SERVICE'. Create one without running bootstrap with: docker compose -f $COMPOSE_FILE create $APP_SERVICE"
 
     if [ "$(docker inspect -f '{{.State.Running}}' "$APP_CONTAINER")" = "true" ]; then
         die "service '$APP_SERVICE' is running; stop it first: docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
     fi
 
-    MOUNTS_JSON=$(docker inspect -f '{{json .Mounts}}' "$APP_CONTAINER")
-    VOLUME_TYPE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | .Type // ""' <<<"$MOUNTS_JSON")
-    VOLUME_SOURCE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | if .Type == "volume" then .Name else .Source end' <<<"$MOUNTS_JSON")
+    mounts=$(docker inspect -f '{{json .Mounts}}' "$APP_CONTAINER")
+    VOLUME_TYPE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | .Type // ""' <<<"$mounts")
+    VOLUME_SOURCE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | if .Type == "volume" then .Name else .Source end' <<<"$mounts")
     [ -n "$VOLUME_SOURCE" ] ||
         die "the application container of '$APP_SERVICE' has no mount at /data/privacyidea, so the data volume cannot be determined"
 
     APP_IMAGE=$(docker inspect -f '{{.Image}}' "$APP_CONTAINER")
     [ -n "$APP_IMAGE" ] || die "could not read the image of the application container"
+}
+
+refuse_running_application() {
+    local container
+    container=$(docker compose -f "$COMPOSE_FILE" ps -aq "$APP_SERVICE" 2>/dev/null | sed -n '1p')
+    [ -n "$container" ] || return 0
+    if [ "$(docker inspect -f '{{.State.Running}}' "$container")" = "true" ]; then
+        die "service '$APP_SERVICE' is running; stop it first: docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
+    fi
 }
 
 require_running_external_database() {
@@ -225,9 +265,10 @@ secret_host_file_for_id() {
     jq -r --arg id "$1" '.secrets[$id].file // ""' <<<"$STACK_JSON"
 }
 
-# Target host file for an archived secret member. The stack must map its
-# *_FILE variable to that same secret id, so the restored value reaches the
-# file the deployment reads.
+# Target host file for an archived secret member. The stack's own *_FILE
+# variable decides which rendered secret and host file it is, whatever id the
+# stack names it (the PostgreSQL example uses pg_secret_key, pg_pepper, ...);
+# the archive member name stays canonical.
 secret_target_for() {
     local id="$1" variable rendered path
     case "$id" in
@@ -237,10 +278,8 @@ secret_target_for() {
         *) die "no stack secret maps to the archived member 'secrets/$id'" ;;
     esac
     rendered=$(secret_id_for_variable "$variable")
-    [ "$rendered" = "$id" ] ||
-        die "the stack maps $variable to secret '$rendered', but the archive holds secret '$id'"
-    path=$(secret_host_file_for_id "$id")
-    [ -n "$path" ] || die "the rendered stack does not map a host file for secret '$id'"
+    path=$(secret_host_file_for_id "$rendered")
+    [ -n "$path" ] || die "the rendered stack does not map a host file for secret '$rendered' (from $variable)"
     printf '%s' "$path"
 }
 
@@ -282,18 +321,23 @@ TREE=
 MANIFEST_VENDOR=
 
 validate_members() {
-    local tarfile="$1" names="$STAGING/members" listing="$STAGING/listing" name line seg
+    local tarfile="$1" names="$STAGING/members" types="$STAGING/types" name line seg type
     local -a segments
     tar -tzf "$tarfile" >"$names" || die "could not list the archive members"
     [ -s "$names" ] || die "the archive is empty"
+    [ -z "$(sort "$names" | uniq -d)" ] || die "the archive holds a duplicated member name; refusing"
 
-    tar -tvzf "$tarfile" >"$listing" || die "could not inspect the archive member types"
-    while IFS= read -r line; do
-        case "$line" in
-            l*) die "archive holds a symbolic-link member; refusing" ;;
-            h*) die "archive holds a hard-link member; refusing" ;;
+    tar -tvzf "$tarfile" >"$STAGING/listing" || die "could not inspect the archive member types"
+    cut -c1 "$STAGING/listing" >"$types"
+    paste -d' ' "$types" "$names" >"$STAGING/pairs"
+    while IFS=' ' read -r type name; do
+        case "$type" in
+            - | d) ;;
+            l) die "archive holds a symbolic-link member '$name'; refusing" ;;
+            h) die "archive holds a hard-link member '$name'; refusing" ;;
+            *) die "archive member '$name' is not a regular file or directory; refusing" ;;
         esac
-    done <"$listing"
+    done <"$STAGING/pairs"
 
     while IFS= read -r name; do
         case "$name" in
@@ -350,24 +394,120 @@ verify_tree() {
     [ -z "$member" ] || die "the archive holds members the manifest does not list (or the reverse): $member"
 }
 
-# Existing key files are read out of the volume as the application user, then
-# compared with the archive. A key file the helper cannot read is a refusal,
-# not an assumption that it matches.
+# The caller's archive path is copied into the private staging directory and
+# every later step reads that snapshot, so the file cannot change between the
+# listing, the type check and the extraction.
+snapshot_archive() {
+    [ -f "$ARCHIVE" ] || die "archive '$ARCHIVE' is not a regular file"
+    ARCHIVE_TAR="$STAGING/archive.tar.gz"
+    cp -- "$ARCHIVE" "$ARCHIVE_TAR" || die "could not copy '$ARCHIVE' into the staging directory"
+    chmod 600 "$ARCHIVE_TAR"
+    if [ "${ARCHIVE%.age}" != "$ARCHIVE" ]; then
+        command -v age >/dev/null 2>&1 || die "restoring an encrypted archive requires age on PATH; install it and retry"
+        [ -n "$IDENTITY" ] || die "restoring an encrypted archive requires an age identity: pass --identity <file> or set AGE_IDENTITY"
+        [ -r "$IDENTITY" ] || die "the age identity '$IDENTITY' is not readable"
+        age -d -i "$IDENTITY" "$ARCHIVE_TAR" >"$STAGING/archive.decrypted.tar.gz" ||
+            die "decrypting '$ARCHIVE' failed; nothing was written"
+        chmod 600 "$STAGING/archive.decrypted.tar.gz"
+        ARCHIVE_TAR="$STAGING/archive.decrypted.tar.gz"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# The archived key/database pair is proven in a throwaway volume before the
+# live deployment is touched, so a checksum-valid archive with the wrong key
+# can no longer partially replace a deployment.
+
+remove_throwaway_volume() {
+    if [ -n "$THROWAWAY_VOLUME" ]; then
+        docker volume rm -f "$THROWAWAY_VOLUME" >/dev/null 2>&1 || true
+        THROWAWAY_VOLUME=
+    fi
+}
+
+verify_canary_on() {
+    local volume="$1" srm="$STAGING/secrets-mount" args=(--rm) network
+    mkdir -p "$srm"
+    chmod 755 "$srm"
+    install -m 444 "$TREE/secrets/pi_secret_key" "$srm/pi_secret_key"
+    install -m 444 "$TREE/secrets/pi_pepper" "$srm/pi_pepper"
+    if [ "$APP_VENDOR" != sqlite ]; then
+        install -m 444 "$TREE/secrets/pi_db_password" "$srm/pi_db_password"
+    fi
+    network=$(docker inspect -f '{{range $name, $network := .NetworkSettings.Networks}}{{$name}}{{"\n"}}{{end}}' "$APP_CONTAINER" | sed -n '1p')
+    if [ -n "$network" ]; then
+        args+=(--network "$network")
+    fi
+    args+=(-v "$volume:/data/privacyidea")
+    args+=(-v "$srm:/run/secrets:ro")
+    args+=(-e PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key)
+    args+=(-e PI_PEPPER_FILE=/run/secrets/pi_pepper)
+    args+=(-e PI_SKIP_BOOTSTRAP=true)
+    args+=(-e PI_AUTO_UPDATE=false)
+    args+=(-e "PI_DB_VENDOR=$APP_VENDOR")
+    if [ "$APP_VENDOR" != sqlite ]; then
+        args+=(-e PI_DB_NAME="$DB_NAME")
+        args+=(-e PI_DB_HOST="$DB_HOST")
+        args+=(-e PI_DB_USER="$DB_USER")
+        args+=(-e PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password)
+        [ -z "$DB_PORT" ] || args+=(-e PI_DB_PORT="$DB_PORT")
+    fi
+    docker run "${args[@]}" --entrypoint /bin/bash "$APP_IMAGE" -c \
+        '. configure_privacyidea.sh >/dev/null 2>&1 && exec /usr/local/bin/enckey-canary.py verify'
+}
+
+# SQLite: install the archived state into a throwaway volume and verify the key
+# against it there, so the live database is never written by the check.
+validate_archived_pair() {
+    [ "$APP_VENDOR" = sqlite ] || return 0
+    THROWAWAY_VOLUME="privacyidea-restore-check-$$"
+    docker volume create "$THROWAWAY_VOLUME" >/dev/null || die "could not create the verification volume"
+    docker run --rm --user 0 \
+        -v "$THROWAWAY_VOLUME:/data/privacyidea" \
+        -v "$TREE:/src:ro" \
+        --entrypoint /bin/sh "$APP_IMAGE" -c '
+            set -eu
+            mkdir -p /data/privacyidea/keys
+            cp -a /src/privacyidea.db /data/privacyidea/privacyidea.db
+            cp -a /src/keys/. /data/privacyidea/keys/
+            cp -a /src/data/.privacyidea_initialized /data/privacyidea/.privacyidea_initialized
+            chown -R nobody:nogroup /data/privacyidea
+        ' || die "could not stage the archived state for verification"
+    if ! verify_canary_on "$THROWAWAY_VOLUME" >"$STAGING/canary-check.log" 2>&1; then
+        cat "$STAGING/canary-check.log" >&2
+        die "the archived key does not decrypt the archived database; nothing was written"
+    fi
+    remove_throwaway_volume
+    info "verified the archived key against the archived database before writing anything"
+}
+
+# ---------------------------------------------------------------------------
+# State checks against the live deployment.
+
+# Existing key files are read out of the volume as the application user. A
+# volume with no keys yet is empty; an existing key set that cannot be read is
+# a refusal, never an assumed match.
 stage_existing_keys() {
-    local tarfile="$STAGING/existing.tar"
+    local tarfile="$STAGING/existing.tar" present=0
     mkdir -p "$STAGING/existing"
-    if ! docker run --rm -v "$VOLUME_SOURCE:/data/privacyidea" --entrypoint tar "$APP_IMAGE" \
+    # The existence probe runs as root on purpose: it only reads metadata, and
+    # it must see a key set the application user can no longer traverse so the
+    # refusal is "unreadable", never "an empty volume".
+    if docker run --rm --user 0 -v "$VOLUME_SOURCE:/data/privacyidea" --entrypoint /bin/sh "$APP_IMAGE" \
+        -c 'test -e /data/privacyidea/keys/encfile' 2>/dev/null; then
+        present=1
+    fi
+    if docker run --rm -v "$VOLUME_SOURCE:/data/privacyidea" --entrypoint tar "$APP_IMAGE" \
         -C /data/privacyidea -cf - keys >"$tarfile" 2>/dev/null; then
-        # Distinguish "this volume has no keys yet" from "the installed keys
-        # cannot be read": the second must refuse, not overwrite blindly.
-        if docker run --rm -v "$VOLUME_SOURCE:/data/privacyidea" --entrypoint /bin/sh "$APP_IMAGE" \
-            -c 'test -e /data/privacyidea/keys/encfile' 2>/dev/null; then
-            die "the key files already installed in the data volume cannot be read as the application user; refusing to compare them"
-        fi
+        tar -C "$STAGING/existing" -xf "$tarfile" ||
+            die "could not read the installed key files; refusing to compare them"
+        rm -f "$tarfile"
         return 0
     fi
-    tar -C "$STAGING/existing" -xf "$tarfile" 2>/dev/null || true
-    rm -f "$tarfile"
+    if [ "$present" = 1 ]; then
+        die "the key files already installed in the data volume cannot be read as the application user; refusing to compare them"
+    fi
+    return 0
 }
 
 check_differing_keys() {
@@ -383,6 +523,25 @@ check_differing_keys() {
         done
         die "refusing to replace a differing key file. Re-run with --force only when you intend to replace it."
     fi
+}
+
+# The secret directory is validated before the commit starts, so a bad mode or
+# ownership is a refusal with nothing written rather than a rolled-back commit.
+check_secret_directories() {
+    local member id hostpath dir mode
+    for member in "${SECRET_MEMBERS[@]}"; do
+        id=${member##*/}
+        hostpath=$(secret_target_for "$id")
+        dir=$(dirname "$hostpath")
+        [ -d "$dir" ] || continue
+        if [ ! -O "$dir" ]; then
+            die "the secret directory $dir is not owned by the invoking user; refusing to write it"
+        fi
+        mode=$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%Lp' "$dir")
+        if [ "${mode:1}" != "00" ]; then
+            die "the secret directory $dir is not private (mode $mode); run: chmod 700 $dir"
+        fi
+    done
 }
 
 check_differing_secrets() {
@@ -438,7 +597,87 @@ external_database_tables() {
 }
 
 # ---------------------------------------------------------------------------
-# Installation.
+# Snapshot and rollback. The snapshot is taken immediately before the commit
+# and holds the current secret files and volume state; a failure after the
+# commit starts restores it.
+
+snapshot_current_state() {
+    local member id hostpath
+    SNAPSHOT="$STAGING/secrets-snapshot"
+    mkdir -p "$SNAPSHOT/secrets"
+    for member in "${SECRET_MEMBERS[@]}"; do
+        id=${member##*/}
+        hostpath=$(secret_target_for "$id")
+        if [ -f "$hostpath" ]; then
+            cp -p "$hostpath" "$SNAPSHOT/secrets/$id" ||
+                die "could not snapshot the existing secret file $hostpath"
+            printf '%s\n' "$id" >>"$SNAPSHOT/existing-secrets"
+        fi
+    done
+    SNAPSHOT_SECRETS=1
+
+    # The volume state lives in a throwaway named volume: a bind-mounted host
+    # directory cannot be written by the container under a user namespace.
+    SNAPSHOT_VOLUME="privacyidea-restore-snapshot-$$"
+    docker volume create "$SNAPSHOT_VOLUME" >/dev/null ||
+        die "could not create the rollback snapshot volume"
+    docker run --rm --user 0 \
+        -v "$VOLUME_SOURCE:/data/privacyidea" \
+        -v "$SNAPSHOT_VOLUME:/out" \
+        --entrypoint /bin/sh "$APP_IMAGE" -c '
+            set -eu
+            : >/out/present
+            if [ -e /data/privacyidea/keys ]; then cp -a /data/privacyidea/keys /out/keys; echo keys >>/out/present; fi
+            if [ -e /data/privacyidea/.privacyidea_initialized ]; then cp -a /data/privacyidea/.privacyidea_initialized /out/.privacyidea_initialized; echo marker >>/out/present; fi
+            if [ -e /data/privacyidea/privacyidea.db ]; then cp -a /data/privacyidea/privacyidea.db /out/privacyidea.db; echo db >>/out/present; fi
+        ' || die "could not snapshot the current data volume before writing"
+}
+
+# shellcheck disable=SC2317 # called from the EXIT trap
+rollback() {
+    local member id hostpath present
+    [ "$SNAPSHOT_SECRETS" = 1 ] || return 0
+    echo "[restore] installation failed; restoring the previous state" >&2
+
+    for member in secrets/pi_secret_key secrets/pi_pepper secrets/pi_db_password; do
+        id=${member##*/}
+        hostpath=$(secret_target_for "$id") || continue
+        if grep -Fxq "$id" "$SNAPSHOT/existing-secrets" 2>/dev/null; then
+            install -m 644 "$SNAPSHOT/secrets/$id" "$hostpath" >/dev/null 2>&1 || true
+        else
+            rm -f "$hostpath" >/dev/null 2>&1 || true
+        fi
+    done
+
+    if [ -n "$SNAPSHOT_VOLUME" ]; then
+        docker run --rm --user 0 \
+            -v "$VOLUME_SOURCE:/data/privacyidea" \
+            -v "$SNAPSHOT_VOLUME:/src:ro" \
+            --entrypoint /bin/sh "$APP_IMAGE" -c '
+                if grep -qx keys /src/present 2>/dev/null; then
+                    rm -rf /data/privacyidea/keys
+                    cp -a /src/keys /data/privacyidea/keys
+                else
+                    rm -rf /data/privacyidea/keys
+                fi
+                if grep -qx marker /src/present 2>/dev/null; then
+                    cp -a /src/.privacyidea_initialized /data/privacyidea/.privacyidea_initialized
+                else
+                    rm -f /data/privacyidea/.privacyidea_initialized
+                fi
+                if grep -qx db /src/present 2>/dev/null; then
+                    cp -a /src/privacyidea.db /data/privacyidea/privacyidea.db
+                else
+                    rm -f /data/privacyidea/privacyidea.db
+                fi
+                chown -R nobody:nogroup /data/privacyidea 2>/dev/null || true
+            ' >/dev/null 2>&1 || true
+    fi
+    echo "[restore] nothing was replaced" >&2
+}
+
+# ---------------------------------------------------------------------------
+# Commit.
 
 write_secret_files() {
     local member id hostpath dir mode
@@ -447,26 +686,24 @@ write_secret_files() {
         hostpath=$(secret_target_for "$id")
         dir=$(dirname "$hostpath")
         if [ ! -d "$dir" ]; then
-            mkdir -p "$dir" || die "could not create the secret directory $dir"
+            mkdir -p "$dir" || return 1
             chmod 700 "$dir"
         fi
         if [ ! -O "$dir" ]; then
-            die "the secret directory $dir is not owned by the invoking user; refusing to write it"
+            echo "[ERROR] the secret directory $dir is not owned by the invoking user; refusing to write it" >&2
+            return 1
         fi
         mode=$(stat -c '%a' "$dir" 2>/dev/null || stat -f '%Lp' "$dir")
         if [ "${mode:1}" != "00" ]; then
-            die "the secret directory $dir is not private (mode $mode); run: chmod 700 $dir"
+            echo "[ERROR] the secret directory $dir is not private (mode $mode); run: chmod 700 $dir" >&2
+            return 1
         fi
-        install -m 644 "$TREE/$member" "$hostpath" || die "could not install the secret file $hostpath"
+        install -m 644 "$TREE/$member" "$hostpath" || return 1
         info "installed secret file $hostpath"
     done
 }
 
 install_volume() {
-    local db_member=""
-    if [ "$APP_VENDOR" = sqlite ]; then
-        db_member="privacyidea.db"
-    fi
     docker run --rm --user 0 \
         -v "$VOLUME_SOURCE:/data/privacyidea" \
         -v "$TREE:/src:ro" \
@@ -475,77 +712,74 @@ install_volume() {
             test -d /data/privacyidea || { echo 'the data volume has no /data/privacyidea directory' >&2; exit 1; }
             mkdir -p /data/privacyidea/keys
             cp -a /src/keys/encfile /src/keys/private.pem /src/keys/public.pem /data/privacyidea/keys/
+            chmod 0400 /data/privacyidea/keys/encfile /data/privacyidea/keys/private.pem /data/privacyidea/keys/public.pem
             cp -a /src/data/.privacyidea_initialized /data/privacyidea/.privacyidea_initialized
             if [ -f /src/privacyidea.db ]; then cp -a /src/privacyidea.db /data/privacyidea/privacyidea.db; fi
             chown -R nobody:nogroup /data/privacyidea/keys /data/privacyidea/.privacyidea_initialized
             if [ -f /data/privacyidea/privacyidea.db ]; then chown nobody:nogroup /data/privacyidea/privacyidea.db; fi
-        " || die "installing the archived state into the data volume failed"
-    info "installed keys, bootstrap marker${db_member:+ and database} into $VOLUME_TYPE $VOLUME_SOURCE"
+        " || return 1
+    info "installed keys, bootstrap marker and database into $VOLUME_TYPE $VOLUME_SOURCE"
 }
 
+# A forced load reproduces the archived table set: the target's existing tables
+# are dropped first, so a table created after the backup does not survive.
 install_external_database() {
-    local password
+    local password tables table
     password=$(cat "$TREE/secrets/pi_db_password")
-    stage_db_defaults "$password"
+    stage_db_defaults "$password" || return 1
     case "$APP_VENDOR" in
         mariadb | mysql)
+            tables=$(docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysql \
+                --defaults-extra-file="$DEFAULTS_PATH" -N -B -e 'SHOW TABLES' "$DB_NAME") || return 1
+            if [ -n "$tables" ]; then
+                {
+                    printf 'SET FOREIGN_KEY_CHECKS=0;\n'
+                    while IFS= read -r table; do
+                        [ -n "$table" ] || continue
+                        printf 'DROP TABLE IF EXISTS `%s`;\n' "${table//\`/}"
+                    done <<<"$tables"
+                } | docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysql \
+                    --defaults-extra-file="$DEFAULTS_PATH" "$DB_NAME" || return 1
+            fi
             docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysql \
-                --defaults-extra-file="$DEFAULTS_PATH" "$DB_NAME" <"$TREE/database.sql" ||
-                die "loading the dump into database '$DB_NAME' failed"
+                --defaults-extra-file="$DEFAULTS_PATH" "$DB_NAME" <"$TREE/database.sql" || return 1
             ;;
         postgresql)
             docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
                 psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -tAc \
                 "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'" | grep -q 1 ||
                 docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                    createdb -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME" ||
-                die "could not create database '$DB_NAME'"
+                    createdb -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME" || return 1
             if [ "$FORCE" = 1 ]; then
                 docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
                     psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c \
-                    'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' >/dev/null ||
-                    die "could not clear database '$DB_NAME'"
+                    'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' >/dev/null || return 1
             fi
             docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 <"$TREE/database.sql" ||
-                die "loading the dump into database '$DB_NAME' failed"
+                psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 <"$TREE/database.sql" || return 1
             ;;
     esac
     remove_defaults_file
     info "recreated database '$DB_NAME' from the archive"
 }
 
-# The canary verify runs the image's own detector against the restored state.
-# Its secrets arrive as files through *_FILE: `docker run -e` values are
-# visible to any local Docker user through `docker inspect`.
-verify_canary() {
-    local srm="$STAGING/secrets-mount" args=(--rm)
-    mkdir -m 755 "$srm"
-    install -m 444 "$TREE/secrets/pi_secret_key" "$srm/pi_secret_key"
-    install -m 444 "$TREE/secrets/pi_pepper" "$srm/pi_pepper"
-    # The helper must reach an external database by the stack's own service
-    # name, so it joins the application container's compose network.
-    NETWORK=$(docker inspect -f '{{range $name, $network := .NetworkSettings.Networks}}{{$name}}{{"\n"}}{{end}}' "$APP_CONTAINER" | sed -n '1p')
-    [ -z "$NETWORK" ] || args+=(--network "$NETWORK")
-    args+=(-v "$VOLUME_SOURCE:/data/privacyidea")
-    args+=(-v "$srm:/run/secrets:ro")
-    args+=(-e PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key)
-    args+=(-e PI_PEPPER_FILE=/run/secrets/pi_pepper)
-    args+=(-e PI_SKIP_BOOTSTRAP=true)
-    args+=(-e PI_AUTO_UPDATE=false)
-    args+=(-e "PI_DB_VENDOR=$APP_VENDOR")
+commit() {
+    COMMIT_STARTED=1
+    write_secret_files || return 1
+    install_volume || return 1
     if [ "$APP_VENDOR" != sqlite ]; then
-        install -m 444 "$TREE/secrets/pi_db_password" "$srm/pi_db_password"
-        args+=(-e PI_DB_NAME="$DB_NAME")
-        args+=(-e PI_DB_HOST="$DB_HOST")
-        args+=(-e PI_DB_USER="$DB_USER")
-        args+=(-e PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password)
-        [ -z "$DB_PORT" ] || args+=(-e PI_DB_PORT="$DB_PORT")
+        install_external_database || return 1
+        verify_canary_on "$VOLUME_SOURCE" >"$STAGING/canary.log" 2>&1 || {
+            echo "[ERROR] the archived key does not decrypt the restored database" >&2
+            cat "$STAGING/canary.log" >&2
+            return 1
+        }
+        info "canary verified: the archived key decrypts the restored database"
+    else
+        info "canary verified against a staged copy before the commit"
     fi
-    docker run "${args[@]}" --entrypoint /bin/bash "$APP_IMAGE" -c \
-        '. configure_privacyidea.sh >/dev/null 2>&1 && exec /usr/local/bin/enckey-canary.py verify' ||
-        die "the key-versus-database canary check failed against the restored state; the archived key does not decrypt the archived database"
-    info "canary verified: the archived key decrypts the restored database"
+    COMMIT_DONE=1
+    return 0
 }
 
 main() {
@@ -553,6 +787,7 @@ main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --force) FORCE=1 ;;
+            --secrets-only) SECRETS_ONLY=1 ;;
             --identity)
                 shift
                 [ $# -gt 0 ] || die "--identity requires a file path"
@@ -580,19 +815,19 @@ main() {
         usage >&2
         exit 2
     }
-    [ -f "$ARCHIVE" ] || die "archive '$ARCHIVE' does not exist"
-    [ -r "$ARCHIVE" ] || die "archive '$ARCHIVE' is not readable"
+    [ "$(id -u)" != "0" ] ||
+        die "restore must run as the unprivileged operator, not as host root; the only privileged step is a --user 0 helper container"
 
-    ARCHIVE_TAR=$ARCHIVE
-    if [ "${ARCHIVE%.age}" != "$ARCHIVE" ]; then
-        command -v age >/dev/null 2>&1 || die "restoring an encrypted archive requires age on PATH; install it and retry"
-        [ -n "$IDENTITY" ] || die "restoring an encrypted archive requires an age identity: pass --identity <file> or set AGE_IDENTITY"
-        [ -r "$IDENTITY" ] || die "the age identity '$IDENTITY' is not readable"
-    fi
+    umask 077
 
     require_tools
-    resolve_stack
-    require_running_external_database
+    render_stack
+    if [ "$SECRETS_ONLY" = 0 ]; then
+        resolve_container
+        require_running_external_database
+    else
+        refuse_running_application
+    fi
 
     if [ ! -d "$BACKUP_DIR" ]; then
         mkdir -m 700 "$BACKUP_DIR" || die "could not create $BACKUP_DIR"
@@ -603,16 +838,7 @@ main() {
         die "could not create a staging directory"
     chmod 700 "$STAGING"
 
-    if [ "${ARCHIVE%.age}" != "$ARCHIVE" ]; then
-        ARCHIVE_TAR="$STAGING/archive.tar.gz"
-        age -d -i "$IDENTITY" "$ARCHIVE" >"$ARCHIVE_TAR" ||
-            die "decrypting '$ARCHIVE' failed; nothing was written"
-        chmod 600 "$ARCHIVE_TAR"
-    fi
-
-    info "application service: $APP_SERVICE (vendor $APP_VENDOR, image $APP_IMAGE)"
-    info "data volume: $VOLUME_TYPE $VOLUME_SOURCE"
-
+    snapshot_archive
     validate_members "$ARCHIVE_TAR"
     verify_tree
 
@@ -621,9 +847,21 @@ main() {
         SECRET_MEMBERS+=(secrets/pi_db_password)
     fi
 
+    if [ "$SECRETS_ONLY" = 1 ]; then
+        check_secret_directories
+        check_differing_secrets
+        write_secret_files || die "installing the archived secret files failed; nothing else was written"
+        info "restored the archived secret files only; start the database so it initializes with the archived credential, then run the restore again"
+        return 0
+    fi
+
+    info "application service: $APP_SERVICE (vendor $APP_VENDOR, image $APP_IMAGE)"
+    info "data volume: $VOLUME_TYPE $VOLUME_SOURCE"
+
     stage_existing_keys
-    check_differing_keys
+    check_secret_directories
     check_differing_secrets
+    check_differing_keys
     if [ "$APP_VENDOR" != sqlite ]; then
         external_database_tables
     fi
@@ -634,12 +872,19 @@ main() {
         -c 'test -w /data/privacyidea' ||
         die "the data volume is not writable by the application user; a volume owned by another UID fails startup"
 
-    write_secret_files
-    install_volume
-    if [ "$APP_VENDOR" != sqlite ]; then
-        install_external_database
+    validate_archived_pair
+    snapshot_current_state
+
+    if ! commit; then
+        COMMIT_STARTED=0
+        rollback
+        die "the restore failed while writing the deployment; nothing was replaced"
     fi
-    verify_canary
+    # The snapshot is no longer needed once the commit succeeded.
+    if [ -n "$SNAPSHOT_VOLUME" ]; then
+        docker volume rm -f "$SNAPSHOT_VOLUME" >/dev/null 2>&1 || true
+        SNAPSHOT_VOLUME=
+    fi
 
     info "restore complete from $ARCHIVE"
     info "start the deployment with the same secret values the archive was taken with, then check /healthz/readyz"

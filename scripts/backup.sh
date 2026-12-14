@@ -19,6 +19,7 @@ cd "$REPO_ROOT"
 COMPOSE_FILE=${PI_COMPOSE_FILE:-docker-compose.yml}
 BACKUP_DIR=backups
 LOCK_DIR="$BACKUP_DIR/.lock"
+backups_mode=
 
 ENCRYPT=0
 STAGING=
@@ -89,23 +90,17 @@ release_lock() {
     fi
 }
 
-# One lock protocol for backup and restore, in the Makefile's secrets/.lock
-# style: the owner stages a directory, writes its PID, then renames it into
-# place. A run refuses whenever the lock exists, live or dead; there is no
-# staleness test, so the operator removes a dead lock by hand.
+# Atomic acquisition: mkdir fails when the directory exists, so an existing
+# lock can never be entered (the staging-and-rename race could nest two runs)
+# and two contenders can never both own it. A run refuses whenever the lock
+# exists, live or dead; there is no staleness test, so the operator removes a
+# dead lock by hand.
 acquire_lock() {
-    local stage
-    if [ -e "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
-        return 1
-    fi
-    stage=$(mktemp -d "$BACKUP_DIR/.lock.XXXXXX") ||
-        die "could not create a lock staging directory under $BACKUP_DIR"
-    printf '%s\n' "$$" >"$stage/pid"
-    if ! mv "$stage" "$LOCK_DIR" 2>/dev/null; then
-        rm -rf "$stage"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         return 1
     fi
     OWN_LOCK=1
+    printf '%s\n' "$$" >"$LOCK_DIR/pid"
     return 0
 }
 
@@ -204,7 +199,7 @@ resolve_stack() {
     # as an anonymous volume), so the rendered stack renders no such volume.
     APP_CONTAINER=$(docker compose -f "$COMPOSE_FILE" ps -aq "$APP_SERVICE" 2>/dev/null | sed -n '1p')
     [ -n "$APP_CONTAINER" ] ||
-        die "no application container exists for service '$APP_SERVICE'. Create one with: docker compose -f $COMPOSE_FILE up -d $APP_SERVICE && docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
+        die "no application container exists for service '$APP_SERVICE'. Create one without running bootstrap with: docker compose -f $COMPOSE_FILE create $APP_SERVICE"
 
     if [ "$(docker inspect -f '{{.State.Running}}' "$APP_CONTAINER")" = "true" ]; then
         die "service '$APP_SERVICE' is running; stop it first: docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
@@ -313,7 +308,7 @@ stage_database() {
             rm -f "$STAGE_DIR/database.tar"
             ;;
         mariadb | mysql | postgresql)
-            password=$(cat "$(require_secret_file pi_db_password)")
+            password=$(cat "$(secret_path_for_variable PI_DB_PASSWORD_FILE)")
             stage_db_defaults "$password"
             case "$APP_VENDOR" in
                 mariadb | mysql)
@@ -323,7 +318,7 @@ stage_database() {
                     # privilege to recreate it.
                     docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysqldump \
                         --defaults-extra-file="$DEFAULTS_PATH" --single-transaction --routines --triggers \
-                        "$DB_NAME" >"$STAGE_DIR/database.sql" ||
+                        --no-tablespaces "$DB_NAME" >"$STAGE_DIR/database.sql" ||
                         die "mysqldump of database '$DB_NAME' failed in service '$DB_SERVICE'"
                     ;;
                 postgresql)
@@ -358,17 +353,26 @@ stage_keys_and_marker() {
 
 MEMBERS=()
 
-# The archive member name is fixed by format 1; the stack must map its
-# *_FILE variable to that same secret id, or the archive would hold a file the
-# deployment does not read.
+# The archive member name is fixed by format 1; the source is whatever host
+# file the application's *_FILE variable maps, so a stack that names its
+# secrets differently (the PostgreSQL example uses pg_*) still produces the
+# canonical members.
 stage_secret_file() {
-    local variable="$1" expected="$2" id path
+    local variable="$1" member="$2" id path
     id=$(secret_id_for_variable "$variable")
-    [ "$id" = "$expected" ] ||
-        die "service '$APP_SERVICE' maps $variable to secret '$id'; format 1 archives 'secrets/$expected'"
     path=$(require_secret_file "$id")
-    cp -p "$path" "$STAGE_DIR/secrets/$id" || die "could not copy the secret file for '$id'"
-    MEMBERS+=("secrets/$id")
+    cp -p "$path" "$STAGE_DIR/secrets/$member" || die "could not copy the secret file for '$id'"
+    MEMBERS+=("secrets/$member")
+}
+
+secret_path_for_variable() {
+    local id
+    id=$(secret_id_for_variable "$1")
+    require_secret_file "$id"
+}
+
+require_secret_for_variable() {
+    secret_path_for_variable "$1" >/dev/null
 }
 
 stage_secret_files() {
@@ -443,6 +447,8 @@ main() {
         shift
     done
 
+    umask 077
+
     # Encryption fails closed before anything is written.
     if [ "$ENCRYPT" = 1 ]; then
         [ -n "${AGE_RECIPIENT:-}" ] || die "--encrypt requires AGE_RECIPIENT (an age recipient such as an age1... public key)"
@@ -453,11 +459,12 @@ main() {
     resolve_stack
     require_stopped_external_database
 
-    # Every required input is checked before the first write.
-    require_secret_file pi_secret_key >/dev/null
-    require_secret_file pi_pepper >/dev/null
+    # Every required input is checked before the first write, through the
+    # variable the application declares (a stack may name the secret pg_*).
+    require_secret_for_variable PI_SECRET_KEY_FILE
+    require_secret_for_variable PI_PEPPER_FILE
     if [ "$APP_VENDOR" != sqlite ]; then
-        require_secret_file pi_db_password >/dev/null
+        require_secret_for_variable PI_DB_PASSWORD_FILE
     fi
 
     if [ ! -d "$BACKUP_DIR" ]; then
@@ -465,12 +472,32 @@ main() {
     fi
     [ -d "$BACKUP_DIR" ] || die "$BACKUP_DIR exists and is not a directory"
     [ -w "$BACKUP_DIR" ] || die "$BACKUP_DIR is not writable"
+    if [ ! -O "$BACKUP_DIR" ]; then
+        die "$BACKUP_DIR is not owned by the invoking user; refusing to write an archive another user can reach"
+    fi
+    backups_mode=$(stat -c '%a' "$BACKUP_DIR" 2>/dev/null || stat -f '%Lp' "$BACKUP_DIR")
+    if [ "${backups_mode:1}" != "00" ]; then
+        die "$BACKUP_DIR is accessible by group or others (mode $backups_mode); run: chmod 700 $BACKUP_DIR"
+    fi
 
     acquire_lock || refuse_locked
 
-    STAGING=$(mktemp -d "${TMPDIR:-/tmp}/privacyidea-backup.XXXXXX") ||
-        die "could not create a staging directory"
+    # An encrypted archive must never leave plaintext on disk, so its inputs
+    # are staged in memory; the run refuses when memory-backed storage is not
+    # available rather than silently falling back to a disk directory.
+    staging_base=${TMPDIR:-/tmp}
+    if [ "$ENCRYPT" = 1 ]; then
+        staging_base=/dev/shm
+        if [ ! -d "$staging_base" ] || [ ! -w "$staging_base" ]; then
+            die "--encrypt needs memory-backed staging and /dev/shm is not available; refusing to stage plaintext on disk"
+        fi
+    fi
+    STAGING=$(mktemp -d "$staging_base/privacyidea-backup.XXXXXX") ||
+        die "could not create a staging directory under $staging_base"
     chmod 700 "$STAGING"
+    if [ "$ENCRYPT" = 1 ]; then
+        info "staging: $staging_base (memory-backed)"
+    fi
     STAGE_DIR="$STAGING/tree"
     mkdir "$STAGE_DIR"
 
