@@ -35,6 +35,10 @@ context: |
     - actionlint on the workflows
     - bash tests/test-release-input.sh (release input accept/reject cases)
     - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.19 or newer)
+    - bash tests/test-compose-hardening.sh --no-image (compose hardening contract,
+      render-only) and bash tests/test-compose-hardening.sh against the built image
+    - bash tests/test-healthcheck-probe.sh (the shipped readiness probe against
+      local listeners)
     - docker build on amd64 and arm64
     - container-structure-test test --image privacyidea:test --config structure-tests.yaml
     - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120

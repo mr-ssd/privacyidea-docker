@@ -36,7 +36,9 @@ git_env=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE
   -u GIT_COMMON_DIR -u GIT_NAMESPACE)
 
 required_files="docker-compose.yml example/docker-compose-posgresql.yml"
-fixture_file="docker-compose-test.yml"
+# Classified CI fixtures: the integration stack and the backup/restore
+# round-trip stack. Every other compose-named file must be an operator file.
+fixture_files="docker-compose-test.yml docker-compose-backup-test.yml"
 expected_services="docker-compose.yml:pi,pi-db,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"
 probe_command="CMD /usr/local/bin/privacyidea_healthcheck.sh"
 probe_command_array='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
@@ -128,8 +130,8 @@ render() {
 }
 
 # Inventory tracked compose-named YAML by basename only. A candidate that is
-# neither a required operator file nor the fixture fails closed, so a new stack
-# cannot be added without being classified.
+# neither a required operator file nor a classified fixture fails closed, so a
+# new stack cannot be added without being classified.
 inventory() {
   local tracked="$work_dir/tracked-files" path base lower seen_operator=0 seen_example=0
 
@@ -147,8 +149,9 @@ inventory() {
     base="${path##*/}"
     # Candidate detection is case-insensitive (`compose` at any depth, `.yml`
     # or `.yaml`), but classification below compares the approved paths as
-    # literal strings (`=`, never a `case` pattern), so an inherited
-    # `nocasematch` cannot promote `Docker-Compose-Test.YML` to the fixture.
+    # literal strings (`=` and a fixed-string membership test, never a `case`
+    # pattern), so an inherited `nocasematch` cannot promote
+    # `Docker-Compose-Test.YML` to a fixture.
     lower="${base,,}"
     if [[ "$lower" != *compose* ]] || { [[ "$lower" != *.yml ]] && [[ "$lower" != *.yaml ]]; }; then
       continue
@@ -157,10 +160,10 @@ inventory() {
       seen_operator=1
     elif [ "$path" = "example/docker-compose-posgresql.yml" ]; then
       seen_example=1
-    elif [ "$path" = "$fixture_file" ]; then
+    elif printf '%s\n' $fixture_files | grep -Fxq -- "$path"; then
       :
     else
-      fail "inventory: unclassified compose file '$path'; classify it as an operator file or the fixture"
+      fail "inventory: unclassified compose file '$path'; classify it as an operator file or a classified fixture"
     fi
   done <"$tracked"
 
