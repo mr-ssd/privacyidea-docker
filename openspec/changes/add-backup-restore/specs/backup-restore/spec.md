@@ -27,6 +27,10 @@ A backup SHALL produce one archive that contains the deployment's database (the 
 - **WHEN** the stack's key directory, database password file or rendered configuration cannot be read
 - **THEN** the backup writes no archive and exits non-zero, naming the missing input
 
+#### Scenario: Backup refuses when the data volume cannot be determined
+- **WHEN** no application container exists for the stack, or no service or more than one service identifies itself as the application
+- **THEN** the backup writes no archive and exits non-zero, naming what it could not resolve and how to make it resolvable
+
 ### Requirement: Backups can be encrypted for unattended use
 A backup SHALL encrypt its archive with `age` when encryption is requested, and SHALL refuse to write anything when encryption is requested but the tool or the recipient is unavailable.
 
@@ -61,6 +65,10 @@ A restore SHALL extract the archive into a staging location, verify the manifest
 - **WHEN** the archive is an encrypted one
 - **THEN** the restore decrypts it through `age` before verification, and refuses with no write when the identity is unavailable
 
+#### Scenario: Archive member escapes the staging directory
+- **WHEN** a member is named with an absolute path, contains a parent-directory segment, or is a symbolic link
+- **THEN** the restore refuses before extracting it, writes nothing into the deployment, and names the member
+
 ### Requirement: Restore installs the archived state without silently replacing a differing key
 A restore SHALL install the archived keys, database and bootstrap marker as one unit, give the installed tree to the application user and its group so the deployment can write it, and SHALL refuse to replace an existing key file whose content differs from the archive unless the operator forces it. It SHALL leave the encryption-key canary row untouched.
 
@@ -84,6 +92,10 @@ A restore SHALL install the archived keys, database and bootstrap marker as one 
 #### Scenario: Restore refuses while the application runs
 - **WHEN** the restore is invoked while the stack's application service is running
 - **THEN** it writes nothing and exits non-zero, naming the service that must be stopped first
+
+#### Scenario: Restore refuses when the data volume cannot be determined
+- **WHEN** no application container exists for the stack, so the volume the running deployment would use cannot be named
+- **THEN** the restore writes nothing and exits non-zero, naming the missing container and the command that recreates it
 
 #### Scenario: External database is restored
 - **WHEN** the archive holds a dump for an external database
