@@ -37,7 +37,7 @@ The entrypoint SHALL replace itself with gunicorn through `exec`, so gunicorn is
 - **THEN** gunicorn serves plain HTTP on its configured bind and no TLS port is bound
 
 ### Requirement: Bootstrap runs once per data directory
-The container SHALL run privacyIDEA bootstrap — tables, keys and the admin user — only when the bootstrap marker is absent and `PI_SKIP_BOOTSTRAP` is not true; it SHALL treat itself as initialized after a first bootstrap or when bootstrap is skipped, and SHALL run the schema upgrade when `PI_AUTO_UPDATE=true` and it is initialized.
+The container SHALL run privacyIDEA bootstrap — tables, keys and the admin user — only when the bootstrap marker is absent and `PI_SKIP_BOOTSTRAP` is not true; it SHALL treat itself as initialized after a first bootstrap or when bootstrap is skipped, and SHALL run the schema upgrade when `PI_AUTO_UPDATE=true` and it is initialized. Skipping bootstrap SHALL NOT skip the encryption-key canary check.
 
 #### Scenario: First start
 - **WHEN** the bootstrap marker is absent in `${PI_DATA_DIR}` and `PI_SKIP_BOOTSTRAP` is not true
@@ -62,3 +62,57 @@ The container SHALL run privacyIDEA bootstrap — tables, keys and the admin use
 #### Scenario: Schema upgrade on restart
 - **WHEN** `PI_AUTO_UPDATE=true` and the bootstrap marker is present
 - **THEN** the schema upgrade runs before gunicorn starts
+
+#### Scenario: Skipped bootstrap on an uninitialized database
+- **WHEN** `PI_SKIP_BOOTSTRAP=true` and the database has no privacyIDEA tables
+- **THEN** no bootstrap runs, the canary cannot be recorded, and startup refuses to serve instead of starting privacyIDEA
+
+### Requirement: The encryption key canary is recorded once per database
+Before privacyIDEA serves requests, the container SHALL record a canary in the privacyIDEA configuration table under the reserved key `__enckey_canary_v1` whenever that row is absent, and SHALL leave an existing row unchanged. The canary SHALL be a fixed known plaintext encrypted with the configured encryption key. When the canary cannot be recorded, startup SHALL refuse to serve.
+
+#### Scenario: First start after bootstrap
+- **WHEN** the configuration table exists and no row holds the reserved canary key
+- **THEN** a canary encrypted with the configured key is stored before privacyIDEA starts
+
+#### Scenario: Re-run over an existing canary
+- **WHEN** a row already holds the reserved canary key
+- **THEN** its stored value is left unchanged and no new value is written, so a canary written with the original key is never replaced
+
+#### Scenario: Upgrade of an existing deployment
+- **WHEN** a database was initialized by an earlier image that recorded no canary
+- **THEN** a canary is recorded on that start even though bootstrap does not run, and later starts are verified against it
+
+#### Scenario: Canary row is not exported or imported
+- **WHEN** `pi-manage config export` runs on a database that holds the canary, or an export that explicitly supplies the reserved key is imported, on a privacyIDEA version that filters instance-internal `__` keys
+- **THEN** the reserved key is absent from the export and the importing instance neither gains nor replaces a canary row
+
+#### Scenario: Recording failure refuses startup
+- **WHEN** the canary is absent and cannot be written, because the database is unreachable or holds no configuration table
+- **THEN** startup refuses to serve: when the canary step fails, the container exits with status 2 before privacyIDEA starts, and when an enabled schema upgrade fails before the canary runs, that step's existing status 1 applies and privacyIDEA still does not start
+
+### Requirement: Startup refuses to serve when the encryption key does not match the database
+Before starting privacyIDEA, the container SHALL decrypt the stored canary with the configured encryption key and SHALL serve only when the result is the known plaintext. It SHALL exit with status 2, starting no privacyIDEA process, when the canary does not decrypt to that plaintext or the check cannot complete. When no canary exists, the verification SHALL report status 1 with a warning and the container SHALL continue starting.
+
+#### Scenario: Key matches the database
+- **WHEN** the canary decrypts to the known plaintext with the configured key
+- **THEN** privacyIDEA starts and serves requests
+
+#### Scenario: Key was swapped
+- **WHEN** the stored canary does not decrypt to the known plaintext with the configured key
+- **THEN** the container exits with status 2 before gunicorn starts, no readiness is ever served, and the message says the encryption key does not match the database
+
+#### Scenario: No canary exists
+- **WHEN** no canary row exists when the check runs
+- **THEN** `verify` reports status 1 with a warning and the container continues starting privacyIDEA
+
+#### Scenario: Check cannot complete
+- **WHEN** the database is unreachable, the encryption module fails, the configuration cannot be loaded, or the effective configuration file is missing or unreadable
+- **THEN** the canary step refuses to serve: the container exits with status 2 before gunicorn starts, no readiness is served, and no fallback configuration is used; when an enabled schema upgrade reaches the unreachable database first, that step keeps its existing status 1 and privacyIDEA still does not start
+
+#### Scenario: Verification reads the workers' configuration
+- **WHEN** `PI_CFG_DIR` or `PI_CFG_FILE` select a non-default configuration file
+- **THEN** the check reads that same file and verifies the encryption key the gunicorn workers will load
+
+#### Scenario: Check runs after bootstrap and the schema upgrade
+- **WHEN** bootstrap or the `PI_AUTO_UPDATE` schema upgrade runs in the same start
+- **THEN** the canary is recorded and verified after that work completes and before gunicorn starts

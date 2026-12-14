@@ -30,6 +30,31 @@ function main {
     # Source configure_privacyidea.sh which sets up config, DB, keys, and admin.
     . configure_privacyidea.sh
 
+    # Record the encryption-key canary when it is absent, then verify that the
+    # configured key still matches the database. Both statuses are captured
+    # explicitly so `set -e` cannot turn the status-1 warning into a refusal.
+    # A status of 2 refuses startup: no gunicorn process is started.
+    enckey_status=0
+    /usr/local/bin/enckey-canary.py install || enckey_status=$?
+    if [ "$enckey_status" -ne 0 ]; then
+        if [ "$enckey_status" -ne 2 ]; then
+            echo "[enckey-canary] ERROR: __enckey_canary_v1 command failed unexpectedly. Refusing to start." >&2
+        fi
+        exit 2
+    fi
+
+    enckey_status=0
+    /usr/local/bin/enckey-canary.py verify || enckey_status=$?
+    case "$enckey_status" in
+        0) ;;
+        1) ;;
+        2) exit 2 ;;
+        *)
+            echo "[enckey-canary] ERROR: __enckey_canary_v1 command failed unexpectedly. Refusing to start." >&2
+            exit 2
+            ;;
+    esac
+
     echo "[PrivacyIDEA] Starting privacyIDEA. To stop the container with CTRL-C, run this container with the option \"-it\"."
     echo ""
 

@@ -219,6 +219,11 @@ jobs:
           docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
           docker compose --file docker-compose-test.yml down -v
 
+      - name: Enckey canary test
+        env:
+          IMAGE: privacyidea:test
+        run: bash tests/test-enckey-canary.sh
+
       - name: Assert installed privacyIDEA version
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
