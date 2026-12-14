@@ -66,13 +66,15 @@ Supports SQLite (default), MariaDB/MySQL, and PostgreSQL. The `SQLALCHEMY_DATABA
 Defined in `structure-tests.yaml`, validates:
 - Environment variables
 - User (nobody) and workdir (/opt/privacyidea)
-- Required files and directories exist
-- Scripts have valid bash syntax
+- Required files and directories exist, including the readiness probe `/usr/local/bin/privacyidea_healthcheck.sh` and the `/usr/bin/curl` it requests with
+- Scripts have valid bash syntax (the readiness probe included)
 - Binary permissions
 
 Run with: `container-structure-test test --image mr-ssd/privacyidea:dev --config structure-tests.yaml`
 
 The compose secret contract is checked without an image or secret files: `bash tests/test-compose-secrets.sh` renders both operator compose files with a scrubbed environment (Docker Compose 2.19 or newer) and exercises `make secrets` in a throwaway copy.
+
+The compose hardening contract is checked the same way: `bash tests/test-compose-hardening.sh --no-image` inventories every tracked compose-named YAML file, renders both operator stacks, and asserts the escalation refusal, the capability drop or a named measured exception, the bounded `json-file` logging and the readiness probe on `pi`/`privacyidea`. Without `--no-image` it also compares the image's `Config.Healthcheck` metadata with the rendered compose probe after normalising inspect nanoseconds, so run `make build IMAGE=privacyidea IMAGE_TAG=test` first. It is the declared `checks:` entry `compose-hardening`.
 
 ### Integration Tests
 `docker-compose-test.yml` spins up the container and a test script (`run-tests.sh`) that waits for privacyIDEA to be ready and verifies the page title.
@@ -81,7 +83,7 @@ The compose secret contract is checked without an image or secret files: `bash t
 `bash tests/test-enckey-canary.sh` asserts the encryption-key canary exit-status contract against a built image: a fresh start serves and records the canary, a swapped key exits 2 without serving, a missing canary warns and is re-recorded, an unreadable effective configuration and an unreachable database refuse without leaking their paths or URI, a skipped bootstrap over an empty database refuses, and a `3.14.1` configuration import skips a supplied canary row. It reads `IMAGE` (default `privacyidea:test`) and does not build the image, so run `make build IMAGE=privacyidea IMAGE_TAG=test` first. It is the declared `checks:` entry `enckey-canary` and a step in the `Test amd64`/`Test arm64` CI jobs.
 
 ### CI/CD Workflow
-`.github/workflows/ci.yml` runs on pull requests only: hadolint, shellcheck, actionlint, then builds and tests amd64 and arm64 natively with no secrets or write token. The test job runs the structure test, the compose integration test, `tests/test-enckey-canary.sh`, and the installed-version assertion.
+`.github/workflows/ci.yml` runs on pull requests only: hadolint, shellcheck, actionlint, a render-only `Compose hardening contract` job that runs `tests/test-compose-hardening.sh --no-image` without building anything, then builds and tests amd64 and arm64 natively with no secrets or write token. The test job runs the structure test, the compose hardening check against the image it built, the compose integration test, `tests/test-enckey-canary.sh`, and the installed-version assertion.
 
 `.github/workflows/release.yml` runs on pushes to `main`, `v*` tags, and validated manual dispatches:
 1. Validates the ref/version and supported floor before any credential exists

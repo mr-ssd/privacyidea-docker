@@ -93,5 +93,7 @@ checks:
     run: bash tests/test-release-input.sh
   - name: compose-secrets
     run: bash tests/test-compose-secrets.sh
+  - name: compose-hardening
+    run: bash tests/test-compose-hardening.sh
   - name: enckey-canary
     run: bash tests/test-enckey-canary.sh
