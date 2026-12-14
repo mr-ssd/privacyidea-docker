@@ -1065,6 +1065,17 @@ main() {
     else
       pass
     fi
+    node_uuid="$(jq -r '.services["pi-cron"].environment.PI_NODE_UUID // empty' "$tmp/cron.json")"
+    if [ -z "$node_uuid" ] || [ "$node_uuid" = "$(jq -r '.services.pi.environment.PI_NODE_UUID // empty' "$tmp/cron.json")" ]; then
+      fail "docker-compose.yml: the pi-cron service does not carry its own PI_NODE_UUID"
+    else
+      pass
+    fi
+    if [ "$(jq -r '.services["pi-cron"].healthcheck.disable // false' "$tmp/cron.json")" != "true" ]; then
+      fail "docker-compose.yml: the pi-cron service does not disable the inherited HTTP health probe"
+    else
+      pass
+    fi
   fi
 
   if render "example/docker-compose-posgresql.yml" "$tmp/example.json"; then

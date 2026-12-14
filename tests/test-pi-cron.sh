@@ -130,7 +130,7 @@ touch_volume_file() {
 bootstrap_volume() {
     local volume="$1" name="${PREFIX}-web" deadline
     shift
-    dk run -d --name "$name" -v "${volume}:/data/privacyidea" \
+    dk run -d --name "$name" --hostname web-probe -v "${volume}:/data/privacyidea" \
         -e PI_SECRET_KEY="$SECRET_KEY_VALUE" \
         -e PI_PEPPER="$PEPPER_VALUE" "$@" "$IMAGE" >/dev/null \
         || fail "starting the web role to bootstrap the volume failed"
@@ -147,6 +147,14 @@ bootstrap_volume() {
         fi
         sleep 1
     done
+    # The parity record is published just after the marker; wait for it so a
+    # stopping bootstrap cannot race the publisher.
+    for _ in $(seq 1 20); do
+        if dk exec "$name" test -f /data/privacyidea/.pi_cron_audit_settings >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5
+    done
     dk stop --time 30 "$name" >/dev/null 2>&1 || true
     dk rm -f "$name" >/dev/null 2>&1 || true
 }
@@ -158,7 +166,8 @@ run_scheduler() {
     dk run -d --name "$name" --hostname pi-cron -v "${volume}:/data/privacyidea" \
         -e PI_SECRET_KEY="$SECRET_KEY_VALUE" \
         -e PI_PEPPER="$PEPPER_VALUE" \
-        -e PI_CRON_MODE=true "$@" "$IMAGE" >/dev/null \
+        -e PI_CRON_MODE=true \
+        -e PI_NODE_UUID=c2b7a0e4-6f1d-4a6e-9f0b-2f3c4d5e6a7b "$@" "$IMAGE" >/dev/null \
         || fail "starting the scheduler failed"
 }
 
@@ -244,14 +253,15 @@ stop_while_task_runs() {
     # Catch a periodic task in flight and stop the container during it. The
     # task lasts a few seconds, so a slow detection can let it finish first and
     # the scheduler would take its idle branch; retry the next minute instead.
-    local name="$1" volume="$2" grace="$3" attempt
+    local name="$1" volume="$2" grace="$3" expected="$4" attempt
     for attempt in 1 2 3; do
         dk rm -f "$name" >/dev/null 2>&1 || true
         run_scheduler "$name" "$volume"
         if wait_task_in_flight "$name" "$MINUTE_LIMIT"; then
             dk stop --time "$grace" "$name" >/dev/null 2>&1 || true
             capture_logs "$name"
-            if grep -Fq "$STOPPING_LINE" "$(logs_file "$name")"; then
+            if grep -Fq "$STOPPING_LINE" "$(logs_file "$name")" \
+                && [ "$(exit_code "$name")" = "$expected" ]; then
                 return 0
             fi
         fi
@@ -369,6 +379,95 @@ last_run_count() {
         "import sqlite3;c=sqlite3.connect('/data/privacyidea/privacyidea.db');print(c.execute(\"SELECT count(*) FROM periodictasklastrun WHERE node='pi-cron'\").fetchone()[0])"
 }
 
+node_names() {
+    local volume="$1"
+    timeout "$HELPER_TIMEOUT" docker run --rm --name "${PREFIX}-helper-nodes" \
+        -v "${volume}:/data/privacyidea" \
+        --entrypoint /opt/privacyidea/bin/python "$IMAGE" -c \
+        "import sqlite3;c=sqlite3.connect('/data/privacyidea/privacyidea.db');print(','.join(sorted(r[0] for r in c.execute('SELECT name FROM nodename'))))"
+}
+
+parity_module() {
+    local volume="$1"
+    timeout "$HELPER_TIMEOUT" docker run --rm --name "${PREFIX}-helper-parity" \
+        -v "${volume}:/data/privacyidea" \
+        --entrypoint /opt/privacyidea/bin/python "$IMAGE" -c \
+        "import json;print(json.load(open('/data/privacyidea/.pi_cron_audit_settings'))['module'])"
+}
+
+rewrite_parity_module() {
+    local volume="$1" module_name="$2"
+    timeout "$HELPER_TIMEOUT" docker run --rm -i --name "${PREFIX}-helper-rewrite" \
+        -v "${volume}:/data/privacyidea" \
+        --entrypoint /opt/privacyidea/bin/python "$IMAGE" - "$module_name" <<'PY'
+import json
+import os
+import sys
+
+path = "/data/privacyidea/.pi_cron_audit_settings"
+with open(path, "r", encoding="utf-8") as handle:
+    record = json.load(handle)
+record["module"] = sys.argv[1]
+temporary = path + ".rewrite"
+with open(temporary, "w", encoding="utf-8") as handle:
+    json.dump(record, handle, sort_keys=True, separators=(",", ":"))
+os.chmod(temporary, 0o600)
+os.replace(temporary, path)
+PY
+}
+
+wait_parity_module() {
+    local volume="$1" expected="$2" limit="$3" deadline current
+    deadline=$(( $(date +%s) + limit ))
+    while :; do
+        current=$(parity_module "$volume" 2>/dev/null || true)
+        [ "$current" = "$expected" ] && return 0
+        [ "$(date +%s)" -ge "$deadline" ] && return 1
+        sleep 1
+    done
+}
+
+remove_parity_record() {
+    local volume="$1"
+    timeout "$HELPER_TIMEOUT" docker run --rm --name "${PREFIX}-helper-rmparity" \
+        -v "${volume}:/data/privacyidea" --entrypoint /bin/rm "$IMAGE" \
+        -f /data/privacyidea/.pi_cron_audit_settings >/dev/null 2>&1 || true
+}
+
+make_alternate_effective_config() {
+    local volume="$1" generated="$2" alternate="$3"
+    timeout "$HELPER_TIMEOUT" docker run --rm -i --name "${PREFIX}-helper-altcfg" \
+        -v "${volume}:/data/privacyidea" \
+        --entrypoint /opt/privacyidea/bin/python "$IMAGE" - "$generated" "$alternate" <<'PY'
+import sys
+
+generated, alternate = sys.argv[1], sys.argv[2]
+lines = []
+with open(generated, "r", encoding="utf-8") as handle:
+    for line in handle:
+        if line.startswith("PI_AUDIT_MODULE"):
+            lines.append('PI_AUDIT_MODULE = "privacyidea.lib.auditmodules.loggeraudit"\n')
+        else:
+            lines.append(line)
+with open(alternate, "w", encoding="utf-8") as handle:
+    handle.writelines(lines)
+PY
+}
+
+mkdir_volume_dir() {
+    local volume="$1" path="$2"
+    timeout "$HELPER_TIMEOUT" docker run --rm --user 0 --name "${PREFIX}-helper-mkdir" \
+        -v "${volume}:/data/privacyidea" --entrypoint /bin/bash "$IMAGE" -c \
+        'mkdir -p "$1" && chown nobody:nogroup "$1"' _ "$path" >/dev/null 2>&1 \
+        || fail "creating ${path} in the data volume failed"
+}
+
+volume_dir_empty() {
+    local volume="$1" path="$2"
+    timeout "$HELPER_TIMEOUT" docker run --rm --name "${PREFIX}-helper-ls" \
+        -v "${volume}:/data/privacyidea" --entrypoint /bin/ls "$IMAGE" -A "$path"
+}
+
 # Preflight: the check runs against an image it does not build.
 if ! dk image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "image $IMAGE not found; run make build IMAGE=privacyidea IMAGE_TAG=test" >&2
@@ -438,16 +537,30 @@ assert "using 02:00Z" in output.getvalue(), output.getvalue()
 del os.environ["PI_CRON_AUDIT_INTERVAL"]
 del os.environ["PI_CRON_AUDIT_HOUR"]
 
-# The container writer is matched as exact entries in a rendered list.
-assert module.audit_writer_allowed({
-    "PI_AUDIT_MODULE": module.CONTAINER_AUDIT_MODULE,
-    "PI_AUDIT_CONTAINER_WRITE": [module.SQL_AUDIT_MODULE, "privacyidea.lib.auditmodules.loggeraudit"],
-})
-assert not module.audit_writer_allowed({
-    "PI_AUDIT_MODULE": module.CONTAINER_AUDIT_MODULE,
-    "PI_AUDIT_CONTAINER_WRITE": ["privacyidea.lib.auditmodules.loggeraudit"],
-})
-assert module.audit_writer_allowed({"PI_AUDIT_MODULE": module.SQL_AUDIT_MODULE})
+# Container writer: only a typed list of exact names is affirmative evidence.
+def signature(**overrides):
+    namespace = {
+        "PI_AUDIT_MODULE": module.SQL_AUDIT_MODULE,
+        "PI_AUDIT_CONTAINER_WRITE": None,
+        "PI_AUDIT_NO_SIGN": False,
+        "PI_ENCFILE": "/data/privacyidea/keys/encfile",
+        "PI_AUDIT_KEY_PRIVATE": "/data/privacyidea/keys/private.pem",
+        "PI_AUDIT_KEY_PUBLIC": "/data/privacyidea/keys/public.pem",
+    }
+    namespace.update(overrides)
+    return module.audit_signature_from_namespace(namespace)
+
+assert module.audit_writer_allowed(signature())
+assert module.audit_writer_allowed(signature(
+    PI_AUDIT_MODULE=module.CONTAINER_AUDIT_MODULE,
+    PI_AUDIT_CONTAINER_WRITE=[module.SQL_AUDIT_MODULE, "privacyidea.lib.auditmodules.loggeraudit"]))
+assert not module.audit_writer_allowed(signature(
+    PI_AUDIT_MODULE=module.CONTAINER_AUDIT_MODULE,
+    PI_AUDIT_CONTAINER_WRITE=["privacyidea.lib.auditmodules.loggeraudit"]))
+assert not module.audit_writer_allowed(signature(PI_AUDIT_MODULE=module.CONTAINER_AUDIT_MODULE))
+assert not module.audit_writer_allowed(signature(
+    PI_AUDIT_MODULE=module.CONTAINER_AUDIT_MODULE,
+    PI_AUDIT_CONTAINER_WRITE=module.SQL_AUDIT_MODULE))
 
 # The database URI travels over stdin, never argv.
 captured = {}
@@ -466,6 +579,19 @@ module.subprocess.run = real_run
 assert marker not in " ".join(captured["args"]), captured["args"]
 assert marker in captured["input"], captured["input"]
 
+# SQLite URLs keep their path semantics and options and become read-only.
+relative = module.readonly_database_uri("sqlite:///relative.db")
+assert "file:relative.db" in relative and "mode=ro" in relative, relative
+absolute = module.readonly_database_uri(
+    "sqlite+pysqlite:////data/privacyidea/privacyidea.db?timeout=10")
+assert "sqlite+pysqlite" in absolute and "timeout=10" in absolute, absolute
+assert "file:/data/privacyidea/privacyidea.db" in absolute, absolute
+rendered = module.readonly_database_uri("sqlite://///data/privacyidea/privacyidea.db")
+assert "file:/data/privacyidea/privacyidea.db" in rendered, rendered
+native = module.readonly_database_uri(
+    "sqlite:///file:/data/privacyidea/privacyidea.db?uri=true&mode=ro")
+assert native.count("file:") == 1 and "mode=ro" in native, native
+
 # Output is drained while the child runs: 1 MiB does not hit the timeout.
 noisy = module.Task("noisy", True, module.Spec("minute"),
                     ["/bin/bash", "-c", "yes x | head -c 1048576"])
@@ -475,6 +601,17 @@ with contextlib.redirect_stdout(output):
     module.run_task(noisy, 5, True)
 assert time.monotonic() - started < 5, time.monotonic() - started
 assert "outcome=ok" in output.getvalue(), output.getvalue()
+
+# Binary output does not raise or stall, and dispatch continues afterwards.
+binary = module.Task("binary", True, module.Spec("minute"),
+                     ["/bin/bash", "-c", "printf '\\xff\\xfe'"])
+output = io.StringIO()
+with contextlib.redirect_stdout(output):
+    module.run_task(binary, 5, True)
+assert "outcome=ok" in output.getvalue(), output.getvalue()
+binary.due = datetime.now(timezone.utc)
+assert module.dispatch_due([binary], datetime.now(timezone.utc), time.monotonic(),
+                           5, True, runner=lambda *args: None) == "binary"
 
 # A descendant holding the output pipe cannot outlive the task deadline.
 leaky = module.Task("leaky", True, module.Spec("minute"),
@@ -486,7 +623,7 @@ with contextlib.redirect_stdout(output):
 assert time.monotonic() - started < 4, time.monotonic() - started
 assert "outcome=timeout" in output.getvalue(), output.getvalue()
 
-# Rotation needs a web parity record that matches the scheduler's render.
+# A parity record must be a matching 0600 file owned by this UID.
 record_dir = tempfile.mkdtemp()
 os.environ["PI_DATA_DIR"] = record_dir
 namespace = {
@@ -497,14 +634,45 @@ namespace = {
     "PI_AUDIT_KEY_PRIVATE": "/data/privacyidea/keys/private.pem",
     "PI_AUDIT_KEY_PUBLIC": "/data/privacyidea/keys/public.pem",
 }
+record_path = os.path.join(record_dir, module.PARITY_FILE_NAME)
 assert module.rotation_allowed(namespace) is False
-with open(os.path.join(record_dir, module.PARITY_FILE_NAME), "w", encoding="utf-8") as handle:
-    json.dump(module.audit_signature(namespace), handle)
+with open(record_path, "w", encoding="utf-8") as handle:
+    json.dump(module.audit_signature_from_namespace(namespace), handle)
+os.chmod(record_path, 0o644)
+assert module.rotation_allowed(namespace) is False, "a 0644 record must be rejected"
+os.chmod(record_path, 0o600)
 assert module.rotation_allowed(namespace) is True
 mismatch = dict(namespace)
 mismatch["PI_AUDIT_KEY_PRIVATE"] = "/other/private.pem"
 assert module.rotation_allowed(mismatch) is False
-assert module.rotation_allowed(dict(namespace, PI_AUDIT_MODULE="privacyidea.lib.auditmodules.loggeraudit")) is False
+
+# A failed publication leaves no record and cannot authorize deletion.
+config_dir = tempfile.mkdtemp()
+config_path = os.path.join(config_dir, "pi.cfg")
+with open(config_path, "w", encoding="utf-8") as handle:
+    handle.write("PI_AUDIT_MODULE = %r\n" % module.SQL_AUDIT_MODULE)
+    handle.write("PI_AUDIT_CONTAINER_WRITE = [%r]\n" % module.SQL_AUDIT_MODULE)
+    handle.write("PI_AUDIT_NO_SIGN = False\n")
+    handle.write("PI_ENCFILE = '/data/privacyidea/keys/encfile'\n")
+    handle.write("PI_AUDIT_KEY_PRIVATE = '/data/privacyidea/keys/private.pem'\n")
+    handle.write("PI_AUDIT_KEY_PUBLIC = '/data/privacyidea/keys/public.pem'\n")
+read_only_dir = tempfile.mkdtemp()
+os.chmod(read_only_dir, 0o500)
+os.environ["PI_DATA_DIR"] = read_only_dir
+os.environ["PRIVACYIDEA_CONFIGFILE"] = config_path
+assert module.write_audit_parity() == 1
+assert not os.path.exists(os.path.join(read_only_dir, module.PARITY_FILE_NAME))
+os.chmod(read_only_dir, 0o700)
+
+# An oversized numeric interval falls back to 02:00 UTC.
+os.environ["PI_CRON_AUDIT_INTERVAL"] = "9" * 5000
+output = io.StringIO()
+with contextlib.redirect_stdout(output):
+    _, built = module.build_tasks()
+audit = next(task for task in built if task.name == "audit")
+assert audit.spec.kind == "daily" and audit.spec.hour == 2, audit.spec
+assert "using 02:00Z" in output.getvalue(), output.getvalue()
+del os.environ["PI_CRON_AUDIT_INTERVAL"]
 
 # Interval deadlines use the monotonic clock.
 interval = module.Task("interval", True, module.Spec("interval", minutes=1), ["true"], due_mono=50.0)
@@ -599,7 +767,7 @@ dk rm -f "$C_TIMEOUT" >/dev/null 2>&1 || true
 # ---------------------------------------------------------------------------
 scenario "a stop inside the grace period lets the running task finish with status 0"
 C_GRACE="${PREFIX}-grace"
-if ! stop_while_task_runs "$C_GRACE" "$VOL_DATA" 20; then
+if ! stop_while_task_runs "$C_GRACE" "$VOL_DATA" 20 0; then
     capture_logs "$C_GRACE"
     fail "no periodic task was caught at a minute boundary"
 fi
@@ -611,7 +779,7 @@ dk rm -f "$C_GRACE" >/dev/null 2>&1 || true
 # ---------------------------------------------------------------------------
 scenario "a task killed by the grace period is reported unfinished with exit 137"
 C_EXPIRE="${PREFIX}-expire"
-if ! stop_while_task_runs "$C_EXPIRE" "$VOL_DATA" 1; then
+if ! stop_while_task_runs "$C_EXPIRE" "$VOL_DATA" 1 137; then
     capture_logs "$C_EXPIRE"
     fail "no periodic task was caught at a minute boundary"
 fi
@@ -844,6 +1012,50 @@ for setting in PI_CRON_AUDIT_AGE=0 PI_CRON_AUDIT_CHUNKSIZE=-1 PI_CRON_AUDIT_ROTA
 done
 
 # ---------------------------------------------------------------------------
+scenario "non-audit invalid toggles and authlog age are reported"
+C_TOGGLE="${PREFIX}-toggle"
+run_scheduler "$C_TOGGLE" "$VOL_DATA" -e PI_CRON_PERIODIC_TASKS=maybe
+if ! wait_log "$C_TOGGLE" "[pi-cron] warning: invalid PI_CRON_PERIODIC_TASKS; using true" 30; then
+    capture_logs "$C_TOGGLE"
+    fail "an invalid non-audit toggle was not reported"
+fi
+if ! wait_log "$C_TOGGLE" "[pi-cron] start timezone=UTC" 20; then
+    capture_logs "$C_TOGGLE"
+    fail "the scheduler did not start after the invalid non-audit toggle"
+fi
+capture_logs "$C_TOGGLE"
+assert_contains "$(logs_file "$C_TOGGLE")" "periodic=enabled/" \
+    "the invalid non-audit toggle did not fall back to enabled"
+dk stop --time 20 "$C_TOGGLE" >/dev/null 2>&1 || true
+dk rm -f "$C_TOGGLE" >/dev/null 2>&1 || true
+C_AUTHLOG="${PREFIX}-authlog"
+run_scheduler "$C_AUTHLOG" "$VOL_DATA" -e PI_CRON_AUTHLOG_AGE=7
+if ! wait_log "$C_AUTHLOG" "[pi-cron] start timezone=UTC" 30; then
+    capture_logs "$C_AUTHLOG"
+    fail "a positive authlog age did not start the scheduler"
+fi
+capture_logs "$C_AUTHLOG"
+assert_contains "$(logs_file "$C_AUTHLOG")" "authlog=enabled/daily@03:00Z" \
+    "a positive authlog age did not enable the task"
+dk stop --time 20 "$C_AUTHLOG" >/dev/null 2>&1 || true
+dk rm -f "$C_AUTHLOG" >/dev/null 2>&1 || true
+C_AUTHLOG_BAD="${PREFIX}-authlog-bad"
+run_scheduler "$C_AUTHLOG_BAD" "$VOL_DATA" -e PI_CRON_AUTHLOG_AGE=maybe
+if ! wait_log "$C_AUTHLOG_BAD" "[pi-cron] warning: invalid PI_CRON_AUTHLOG_AGE; using 0" 30; then
+    capture_logs "$C_AUTHLOG_BAD"
+    fail "an invalid authlog age was not reported"
+fi
+if ! wait_log "$C_AUTHLOG_BAD" "[pi-cron] start timezone=UTC" 20; then
+    capture_logs "$C_AUTHLOG_BAD"
+    fail "the scheduler did not start after the invalid authlog age"
+fi
+capture_logs "$C_AUTHLOG_BAD"
+assert_contains "$(logs_file "$C_AUTHLOG_BAD")" "authlog=disabled/daily@03:00Z" \
+    "an invalid authlog age did not disable the task"
+dk stop --time 20 "$C_AUTHLOG_BAD" >/dev/null 2>&1 || true
+dk rm -f "$C_AUTHLOG_BAD" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
 scenario "a valid off switch ignores retention inputs"
 C_OFF="${PREFIX}-off"
 run_scheduler "$C_OFF" "$VOL_DATA" \
@@ -917,7 +1129,157 @@ dk stop --time 20 "$C_PARITY" >/dev/null 2>&1 || true
 dk rm -f "$C_PARITY" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
-scenario "a periodic task assigned to the pi-cron node really executes"
+scenario "a running scheduler re-checks the web audit parity before each rotation"
+reset_audit "$VOL_DATA"
+seed_audit_watermark "$VOL_DATA" 12
+C_REVOKE="${PREFIX}-revoke"
+run_scheduler "$C_REVOKE" "$VOL_DATA" \
+    -e PI_CRON_AUDIT_INTERVAL=1m \
+    -e PI_CRON_AUDIT_HIGHWATERMARK=10 \
+    -e PI_CRON_AUDIT_LOWWATERMARK=5
+if ! wait_log "$C_REVOKE" "[pi-cron] start timezone=UTC" 40; then
+    capture_logs "$C_REVOKE"
+    fail "the scheduler did not start for the revocation scenario"
+fi
+# A web restart that switches to a non-SQL writer rewrites the parity record.
+C_REVOKE_WEB="${PREFIX}-revoke-web"
+dk run -d --name "$C_REVOKE_WEB" -v "${VOL_DATA}:/data/privacyidea" \
+    -e PI_SECRET_KEY="$SECRET_KEY_VALUE" -e PI_PEPPER="$PEPPER_VALUE" \
+    -e PI_AUDIT_MODULE=privacyidea.lib.auditmodules.loggeraudit "$IMAGE" >/dev/null \
+    || fail "restarting the web role with a non-SQL writer failed"
+if ! wait_parity_module "$VOL_DATA" "privacyidea.lib.auditmodules.loggeraudit" 90; then
+    capture_logs "$C_REVOKE_WEB"
+    fail "the web restart did not publish the non-SQL writer parity record"
+fi
+dk stop --time 30 "$C_REVOKE_WEB" >/dev/null 2>&1 || true
+dk rm -f "$C_REVOKE_WEB" >/dev/null 2>&1 || true
+if ! wait_log "$C_REVOKE" "task=audit outcome=nothing-to-rotate" "$MINUTE_LIMIT"; then
+    capture_logs "$C_REVOKE"
+    fail "a running scheduler kept audit authorization after the web writer changed"
+fi
+capture_logs "$C_REVOKE"
+assert_count "$(logs_file "$C_REVOKE")" "task=audit outcome=ok rc=0" 0 \
+    "the scheduler launched SQL rotation after the web writer changed"
+assert_contains "$(logs_file "$C_REVOKE")" "task=periodic outcome=ok rc=0" \
+    "periodic tasks did not continue after the revocation"
+assert_equals "$(audit_rows "$VOL_DATA")" "12" \
+    "the revoked rotation deleted historical rows"
+dk stop --time 20 "$C_REVOKE" >/dev/null 2>&1 || true
+dk rm -f "$C_REVOKE" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "removing the web parity record revokes rotation"
+reset_audit "$VOL_DATA"
+seed_audit_watermark "$VOL_DATA" 12
+C_REMOVED="${PREFIX}-removed"
+run_scheduler "$C_REMOVED" "$VOL_DATA" \
+    -e PI_CRON_AUDIT_INTERVAL=1m \
+    -e PI_CRON_AUDIT_HIGHWATERMARK=10 \
+    -e PI_CRON_AUDIT_LOWWATERMARK=5
+if ! wait_log "$C_REMOVED" "[pi-cron] start timezone=UTC" 40; then
+    capture_logs "$C_REMOVED"
+    fail "the scheduler did not start for the removed-record scenario"
+fi
+remove_parity_record "$VOL_DATA"
+if ! wait_log "$C_REMOVED" "task=audit outcome=nothing-to-rotate" "$MINUTE_LIMIT"; then
+    capture_logs "$C_REMOVED"
+    fail "a running scheduler rotated after the parity record was removed"
+fi
+capture_logs "$C_REMOVED"
+assert_count "$(logs_file "$C_REMOVED")" "task=audit outcome=ok rc=0" 0 \
+    "the scheduler launched SQL rotation with no parity record"
+assert_equals "$(audit_rows "$VOL_DATA")" "12" \
+    "rotation with no parity record deleted historical rows"
+dk stop --time 20 "$C_REMOVED" >/dev/null 2>&1 || true
+dk rm -f "$C_REMOVED" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "the publisher attests the effective configuration, not the generated file"
+VOL_EFFECTIVE="${PREFIX}-effective"
+new_volume "$VOL_EFFECTIVE"
+mkdir_volume_dir "$VOL_EFFECTIVE" /data/privacyidea/cfg
+bootstrap_volume "$VOL_EFFECTIVE" \
+    -e PI_CFG_DIR=/data/privacyidea/cfg \
+    -e PRIVACYIDEA_CONFIGFILE=/data/privacyidea/cfg/pi.cfg
+make_alternate_effective_config "$VOL_EFFECTIVE" \
+    /data/privacyidea/cfg/pi.cfg /data/privacyidea/alt.cfg
+C_EFFECTIVE="${PREFIX}-effective-web"
+dk run -d --name "$C_EFFECTIVE" -v "${VOL_EFFECTIVE}:/data/privacyidea" \
+    -e PI_SECRET_KEY="$SECRET_KEY_VALUE" -e PI_PEPPER="$PEPPER_VALUE" \
+    -e PI_CFG_DIR=/data/privacyidea/cfg \
+    -e PRIVACYIDEA_CONFIGFILE=/data/privacyidea/alt.cfg "$IMAGE" >/dev/null \
+    || fail "the web role could not restart with an alternate effective configuration"
+if ! wait_parity_module "$VOL_EFFECTIVE" "privacyidea.lib.auditmodules.loggeraudit" 90; then
+    capture_logs "$C_EFFECTIVE"
+    fail "the publisher did not attest the effective configuration file"
+fi
+dk stop --time 30 "$C_EFFECTIVE" >/dev/null 2>&1 || true
+dk rm -f "$C_EFFECTIVE" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "a custom data directory uses the same key defaults in both roles"
+VOL_CUSTOM="${PREFIX}-custom"
+new_volume "$VOL_CUSTOM"
+mkdir_volume_dir "$VOL_CUSTOM" /data/privacyidea/customdata
+C_CUSTOM_WEB="${PREFIX}-custom-web"
+dk run -d --name "$C_CUSTOM_WEB" -v "${VOL_CUSTOM}:/data/privacyidea" \
+    -e PI_SECRET_KEY="$SECRET_KEY_VALUE" -e PI_PEPPER="$PEPPER_VALUE" \
+    -e PI_DATA_DIR=/data/privacyidea/customdata "$IMAGE" >/dev/null \
+    || fail "the web role could not bootstrap a custom data directory"
+CUSTOM_READY=0
+for _ in $(seq 1 120); do
+    if dk exec "$C_CUSTOM_WEB" test -f /data/privacyidea/customdata/.privacyidea_initialized >/dev/null 2>&1; then
+        CUSTOM_READY=1
+        break
+    fi
+    sleep 1
+done
+[ "$CUSTOM_READY" = 1 ] || fail "the web role did not bootstrap the custom data directory"
+dk stop --time 30 "$C_CUSTOM_WEB" >/dev/null 2>&1 || true
+dk rm -f "$C_CUSTOM_WEB" >/dev/null 2>&1 || true
+C_CUSTOM="${PREFIX}-custom-run"
+run_scheduler "$C_CUSTOM" "$VOL_CUSTOM" -e PI_DATA_DIR=/data/privacyidea/customdata
+if ! wait_log "$C_CUSTOM" "[pi-cron] start timezone=UTC" 40; then
+    capture_logs "$C_CUSTOM"
+    fail "the scheduler did not accept the custom data directory key defaults"
+fi
+dk stop --time 20 "$C_CUSTOM" >/dev/null 2>&1 || true
+dk rm -f "$C_CUSTOM" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "a shared configuration directory is never mutated by the scheduler"
+mkdir_volume_dir "$VOL_DATA" /data/privacyidea/sharedcfg
+C_SHARED_A="${PREFIX}-shared-a"
+run_scheduler "$C_SHARED_A" "$VOL_DATA" -e PI_CFG_DIR=/data/privacyidea/sharedcfg
+if ! wait_log "$C_SHARED_A" "[pi-cron] start timezone=UTC" 40; then
+    capture_logs "$C_SHARED_A"
+    fail "the scheduler did not start with a shared configuration directory"
+fi
+if [ -n "$(volume_dir_empty "$VOL_DATA" /data/privacyidea/sharedcfg)" ]; then
+    fail "the scheduler wrote its configuration into the shared data directory"
+fi
+C_SHARED_B="${PREFIX}-shared-b"
+run_scheduler "$C_SHARED_B" "$VOL_DATA" -e PI_CFG_DIR=/data/privacyidea/sharedcfg
+if ! wait_exit "$C_SHARED_B" 30; then
+    fail "a contender against a shared configuration directory did not exit"
+fi
+assert_status "$(exit_code "$C_SHARED_B")" 1 "the contender exited with the wrong status"
+capture_logs "$C_SHARED_B"
+assert_contains "$(logs_file "$C_SHARED_B")" "$REFUSAL_CONTENTION" \
+    "the contender did not report the held scheduler role"
+is_running "$C_SHARED_A" || fail "the first instance stopped after the contender"
+if [ -n "$(volume_dir_empty "$VOL_DATA" /data/privacyidea/sharedcfg)" ]; then
+    fail "the contender wrote into the shared data directory"
+fi
+dk stop --time 20 "$C_SHARED_A" >/dev/null 2>&1 || true
+dk rm -f "$C_SHARED_A" >/dev/null 2>&1 || true
+dk rm -f "$C_SHARED_B" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+scenario "the scheduler node and the web node stay separately selectable and a task really executes"
+NODES_BEFORE=$(node_names "$VOL_DATA")
+[ -n "$NODES_BEFORE" ] || fail "the web role registered no node name"
+WEB_NODE="${NODES_BEFORE%%,*}"
 seed_periodic_task "$VOL_DATA" "pi-cron probe ${PREFIX}"
 C_NODE="${PREFIX}-node"
 run_scheduler "$C_NODE" "$VOL_DATA"
@@ -925,6 +1287,9 @@ if ! wait_log "$C_NODE" "[pi-cron] start timezone=UTC" 40; then
     capture_logs "$C_NODE"
     fail "the scheduler did not start for the periodic-task scenario"
 fi
+NODES_AFTER=$(node_names "$VOL_DATA")
+[[ ",$NODES_AFTER," == *",pi-cron,"* ]] || fail "the scheduler did not register the pi-cron node"
+[[ ",$NODES_AFTER," == *",$WEB_NODE,"* ]] || fail "starting the scheduler replaced the web node name"
 NODE_RUNS=0
 for _ in $(seq 1 100); do
     NODE_RUNS=$(last_run_count "$VOL_DATA")
@@ -937,6 +1302,16 @@ done
 }
 dk stop --time 20 "$C_NODE" >/dev/null 2>&1 || true
 dk rm -f "$C_NODE" >/dev/null 2>&1 || true
+C_NODE_WEB="${PREFIX}-node-web"
+dk run -d --name "$C_NODE_WEB" --hostname web-probe -v "${VOL_DATA}:/data/privacyidea" \
+    -e PI_SECRET_KEY="$SECRET_KEY_VALUE" -e PI_PEPPER="$PEPPER_VALUE" "$IMAGE" >/dev/null \
+    || fail "restarting the web role for the node check failed"
+sleep 8
+dk stop --time 30 "$C_NODE_WEB" >/dev/null 2>&1 || true
+dk rm -f "$C_NODE_WEB" >/dev/null 2>&1 || true
+NODES_FINAL=$(node_names "$VOL_DATA")
+[[ ",$NODES_FINAL," == *",pi-cron,"* && ",$NODES_FINAL," == *",$WEB_NODE,"* ]] \
+    || fail "a web restart removed one of the two registered node names"
 
 # ---------------------------------------------------------------------------
 scenario "the scheduler render accepts file-delivered secrets"

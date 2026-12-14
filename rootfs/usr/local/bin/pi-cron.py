@@ -8,9 +8,9 @@ maintenance task table on UTC schedules. Every task runs in its own process
 group with a wall-clock timeout. On SIGTERM no new task starts; a running task
 is allowed to finish and the scheduler exits after it.
 
-The mechanism is specified in openspec/changes/add-pi-cron-scheduler/design.md
-and the settings in its proposal. The script must never print a secret value,
-an encryption key, a password or a database URI.
+Audit rotation is authorized afresh for every dispatch against a web-role
+parity record in the data directory. The script must never print a secret
+value, an encryption key, a password or a database URI.
 """
 import datetime
 import fcntl
@@ -18,8 +18,11 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -29,7 +32,12 @@ CONTAINER_AUDIT_MODULE = "privacyidea.lib.auditmodules.containeraudit"
 READINESS_TABLES = {"config", "token", "periodictask"}
 READINESS_TIMEOUT = 30
 DEFAULT_TASK_TIMEOUT = 3600
+MAX_INTERVAL_MINUTES = 10 * 366 * 24 * 60
+OUTPUT_LIMIT_BYTES = 64 * 1024
 PARITY_FILE_NAME = ".pi_cron_audit_settings"
+PARITY_SIGNATURE_KEYS = {
+    "module", "writers", "no_sign", "encfile", "key_private", "key_public",
+}
 
 STARTED_AT = time.monotonic()
 CONFIGURATION_REFUSAL = "[pi-cron] refused: configuration or required secret unavailable"
@@ -50,6 +58,10 @@ def log(line):
 def refuse(line):
     log(line)
     sys.exit(1)
+
+
+def data_dir():
+    return os.environ.get("PI_DATA_DIR", "/data/privacyidea")
 
 
 def env_value(name):
@@ -118,8 +130,12 @@ def parse_duration_minutes(name):
     if not match:
         log("[pi-cron] warning: invalid %s; using 02:00Z" % name)
         return False
-    minutes = int(match.group(1), 10) * {"": 1, "m": 1, "h": 60, "d": 1440}[match.group(2)]
-    if minutes <= 0:
+    try:
+        minutes = int(match.group(1), 10) * {"": 1, "m": 1, "h": 60, "d": 1440}[match.group(2)]
+    except (ValueError, OverflowError):
+        log("[pi-cron] warning: invalid %s; using 02:00Z" % name)
+        return False
+    if minutes <= 0 or minutes > MAX_INTERVAL_MINUTES:
         log("[pi-cron] warning: invalid %s; using 02:00Z" % name)
         return False
     return minutes
@@ -223,7 +239,6 @@ def audit_settings():
         retention.age = age
 
     if retention.age is None:
-        # A valid positive age replaces the watermarks; only parse them otherwise.
         high_present, high, high_valid = parse_optional_positive("PI_CRON_AUDIT_HIGHWATERMARK")
         low_present, low, low_valid = parse_optional_positive("PI_CRON_AUDIT_LOWWATERMARK")
         if high_present and not high_valid:
@@ -250,17 +265,208 @@ def audit_settings():
     return retention
 
 
-def rendered_config():
-    """Return (uri, rendered namespace) from the rendered pi.cfg."""
-    path = os.environ.get("PRIVACYIDEA_CONFIGFILE") or os.path.join(
-        os.environ.get("PI_CFG_DIR", "/etc/privacyidea"),
-        os.environ.get("PI_CFG_FILE", "pi.cfg"),
-    )
+def generated_config_path():
+    return os.path.join(os.environ.get("PI_CFG_DIR", "/etc/privacyidea"),
+                        os.environ.get("PI_CFG_FILE", "pi.cfg"))
+
+
+def effective_config_path():
+    """The file the web application actually loads.
+
+    Flask's from_pyfile resolves a relative PRIVACYIDEA_CONFIGFILE against the
+    application package directory; mirror that instead of trusting the file
+    this role generated.
+    """
+    configured = os.environ.get("PRIVACYIDEA_CONFIGFILE")
+    if configured:
+        if os.path.isabs(configured):
+            return configured
+        try:
+            import privacyidea
+        except Exception:
+            return None
+        return os.path.join(os.path.dirname(privacyidea.__file__), configured)
+    return generated_config_path()
+
+
+def load_namespace(path):
     namespace = {"__name__": "pi_cfg"}
     try:
         with open(path, "r", encoding="utf-8") as handle:
             exec(compile(handle.read(), path, "exec"), namespace)
     except (OSError, SystemExit, Exception):
+        return None
+    return namespace
+
+
+def normalize_writers(value):
+    """Return (valid, writers). Only a typed list of non-empty strings is valid."""
+    if value is None:
+        return True, None
+    if not isinstance(value, (list, tuple)):
+        return False, None
+    writers = []
+    for member in value:
+        if not isinstance(member, str):
+            return False, None
+        member = member.strip()
+        if not member:
+            return False, None
+        writers.append(member)
+    return True, writers
+
+
+def audit_signature_from_namespace(namespace):
+    """Strict signature of the effective audit settings, or None if malformed."""
+    module = namespace.get("PI_AUDIT_MODULE")
+    if not isinstance(module, str) or not module:
+        return None
+    valid, writers = normalize_writers(namespace.get("PI_AUDIT_CONTAINER_WRITE"))
+    if not valid:
+        return None
+    no_sign = namespace.get("PI_AUDIT_NO_SIGN")
+    if not isinstance(no_sign, bool):
+        return None
+    paths = {}
+    for key, name in (("encfile", "PI_ENCFILE"),
+                      ("key_private", "PI_AUDIT_KEY_PRIVATE"),
+                      ("key_public", "PI_AUDIT_KEY_PUBLIC")):
+        value = namespace.get(name)
+        if value is not None and not isinstance(value, str):
+            return None
+        paths[key] = value
+    return {
+        "module": module,
+        "writers": writers,
+        "no_sign": no_sign,
+        "encfile": paths["encfile"],
+        "key_private": paths["key_private"],
+        "key_public": paths["key_public"],
+    }
+
+
+def audit_writer_allowed(signature):
+    """Only the exact SQL writer, or the exact container writer whose typed
+    rendered list contains it, may rotate."""
+    if signature is None:
+        return False
+    module = signature.get("module")
+    if module == SQL_AUDIT_MODULE:
+        return True
+    if module == CONTAINER_AUDIT_MODULE:
+        writers = signature.get("writers")
+        return isinstance(writers, list) and SQL_AUDIT_MODULE in writers
+    return False
+
+
+def parity_path():
+    return os.path.join(data_dir(), PARITY_FILE_NAME)
+
+
+def invalidate_audit_parity():
+    try:
+        os.unlink(parity_path())
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return 1
+    return 0
+
+
+def write_audit_parity():
+    """Publish the effective web audit signature as a 0600 atomic record."""
+    config_path = effective_config_path()
+    if not config_path:
+        return 1
+    try:
+        info = os.stat(config_path)
+    except OSError:
+        return 1
+    if not stat.S_ISREG(info.st_mode):
+        return 1
+    namespace = load_namespace(config_path)
+    if namespace is None:
+        return 1
+    signature = audit_signature_from_namespace(namespace)
+    if signature is None:
+        return 1
+
+    target = parity_path()
+    payload = json.dumps(signature, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    descriptor = None
+    temporary = None
+    try:
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".pi_cron_audit.", suffix=".tmp", dir=data_dir())
+        os.fchmod(descriptor, 0o600)
+        os.write(descriptor, payload)
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = None
+        os.replace(temporary, target)
+        temporary = None
+        os.chmod(target, 0o600)
+    except OSError:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        return 1
+    return 0
+
+
+def web_audit_signature():
+    """Read the web parity record, rejecting anything but a trusted 0600 file."""
+    try:
+        info = os.lstat(parity_path())
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_uid != os.geteuid():
+        return None
+    if (info.st_mode & 0o777) != 0o600:
+        return None
+    try:
+        with open(parity_path(), "r", encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or set(record) != PARITY_SIGNATURE_KEYS:
+        return None
+    if not isinstance(record.get("module"), str) or not record["module"]:
+        return None
+    valid, writers = normalize_writers(record.get("writers"))
+    if not valid:
+        return None
+    record["writers"] = writers
+    if not isinstance(record.get("no_sign"), bool):
+        return None
+    for key in ("encfile", "key_private", "key_public"):
+        if record.get(key) is not None and not isinstance(record.get(key), str):
+            return None
+    return record
+
+
+def rotation_allowed(namespace):
+    """Re-evaluated for every audit dispatch: current web parity is required."""
+    signature = audit_signature_from_namespace(namespace)
+    if not audit_writer_allowed(signature):
+        return False
+    return web_audit_signature() == signature
+
+
+def rendered_config():
+    """Return (uri, rendered namespace) from the rendered pi.cfg."""
+    path = os.environ.get("PRIVACYIDEA_CONFIGFILE") or generated_config_path()
+    namespace = load_namespace(path)
+    if namespace is None:
         refuse(CONFIGURATION_REFUSAL)
     uri = namespace.get("SQLALCHEMY_DATABASE_URI")
     if not uri:
@@ -268,64 +474,9 @@ def rendered_config():
     return uri, namespace
 
 
-def _writer_list(value):
-    """Normalize the rendered PI_AUDIT_CONTAINER_WRITE to a list of exact names."""
-    if isinstance(value, (list, tuple)):
-        return [str(member).strip() for member in value if str(member).strip()]
-    if isinstance(value, str):
-        return [member.strip() for member in value.split(",") if member.strip()]
-    return None
-
-
-def audit_writer_allowed(namespace):
-    """Only the exact SQL writer, or the exact container writer whose rendered
-    member list contains the SQL writer, may rotate. Nothing is inferred from
-    the environment text or from a historical table."""
-    module = namespace.get("PI_AUDIT_MODULE")
-    if module == SQL_AUDIT_MODULE:
-        return True
-    if module == CONTAINER_AUDIT_MODULE:
-        return SQL_AUDIT_MODULE in (_writer_list(namespace.get("PI_AUDIT_CONTAINER_WRITE")) or [])
-    return False
-
-
-def audit_signature(namespace):
-    """The effective audit writer and signing settings of a rendered config."""
-    return {
-        "module": namespace.get("PI_AUDIT_MODULE"),
-        "writers": _writer_list(namespace.get("PI_AUDIT_CONTAINER_WRITE")),
-        "no_sign": bool(namespace.get("PI_AUDIT_NO_SIGN")),
-        "encfile": namespace.get("PI_ENCFILE"),
-        "key_private": namespace.get("PI_AUDIT_KEY_PRIVATE"),
-        "key_public": namespace.get("PI_AUDIT_KEY_PUBLIC"),
-    }
-
-
-def web_audit_signature():
-    """The audit settings record the web role rendered, if it is available."""
-    path = os.path.join(os.environ.get("PI_DATA_DIR", "/data/privacyidea"), PARITY_FILE_NAME)
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            record = json.load(handle)
-    except (OSError, ValueError):
-        return None
-    return record if isinstance(record, dict) else None
-
-
-def rotation_allowed(namespace):
-    """Rotation needs writer evidence that matches the web role's own render."""
-    if not audit_writer_allowed(namespace):
-        return False
-    record = web_audit_signature()
-    if record is None:
-        return False
-    return record == audit_signature(namespace)
-
-
 def acquire_lock():
     try:
-        descriptor = os.open(os.environ.get("PI_DATA_DIR", "/data/privacyidea"),
-                              os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        descriptor = os.open(data_dir(), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError:
         refuse("[pi-cron] refused: cannot lock data directory")
     try:
@@ -340,38 +491,17 @@ def acquire_lock():
 
 
 READINESS_CODE = r"""
-import os
 import sys
 
 from sqlalchemy import create_engine, inspect
-from sqlalchemy.engine import make_url
 
 uri = sys.stdin.readline().rstrip("\n")
-try:
-    url = make_url(uri)
-except Exception:
-    print("unavailable", flush=True)
-    sys.exit(3)
-
-sqlite = url.get_backend_name() == "sqlite"
-if sqlite:
-    database = url.database
-    if database and database != ":memory:":
-        # The image renders sqlite:////${PI_DATA_DIR}/..., so the parsed path
-        # may carry more than one leading slash; normalize it for a file URI.
-        path = os.path.abspath("/" + database.lstrip("/"))
-        query = dict(url.query)
-        query["mode"] = "ro"
-        query["uri"] = "true"
-        url = url.set(database="file:" + path, query=query)
-    uri = url.render_as_string(hide_password=False)
-
 try:
     names = set(inspect(create_engine(uri)).get_table_names())
 except Exception as exception:
     message = str(exception)
     missing_file = "unable to open database file" in message or "No such file" in message
-    if sqlite and missing_file:
+    if uri.startswith("sqlite") and missing_file:
         print("missing-file", flush=True)
         sys.exit(2)
     print("unavailable", flush=True)
@@ -385,11 +515,46 @@ sys.exit(0)
 """
 
 
+def readonly_database_uri(uri):
+    """Force read-only mode on a file-backed SQLite URL without changing its
+    path resolution: relative paths stay relative, an existing native file:
+    URI keeps its form, query options are preserved, and driver qualifiers such
+    as sqlite+pysqlite are supported."""
+    if not uri.startswith("sqlite"):
+        return uri
+    try:
+        from sqlalchemy.engine import make_url
+        url = make_url(uri)
+    except Exception:
+        return uri
+    if url.get_backend_name() != "sqlite":
+        return uri
+    database = url.database
+    if not database or database == ":memory:":
+        return uri
+    query = dict(url.query)
+    query["mode"] = "ro"
+    query["uri"] = "true"
+    if database.startswith("file:"):
+        new_database = database
+    elif database.startswith("//"):
+        # The image renders sqlite:////${PI_DATA_DIR}/..., which parses as //...
+        new_database = "file:/" + database.lstrip("/")
+    elif os.path.isabs(database):
+        new_database = "file:" + database
+    else:
+        new_database = "file:" + database
+    try:
+        return url.set(database=new_database, query=query).render_as_string(hide_password=False)
+    except Exception:
+        return uri
+
+
 def readiness(uri):
     try:
         result = subprocess.run(
             [sys.executable, "-c", READINESS_CODE],
-            input=uri + "\n",
+            input=readonly_database_uri(uri) + "\n",
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=READINESS_TIMEOUT,
         )
@@ -402,8 +567,7 @@ def readiness(uri):
     if result.returncode != 0:
         refuse("[pi-cron] refused: database unavailable")
     if os.environ.get("PI_SKIP_BOOTSTRAP", "") != "true":
-        marker = os.path.join(os.environ.get("PI_DATA_DIR", "/data/privacyidea"),
-                              ".privacyidea_initialized")
+        marker = os.path.join(data_dir(), ".privacyidea_initialized")
         if not os.path.isfile(marker):
             refuse("[pi-cron] refused: web bootstrap incomplete")
 
@@ -425,8 +589,6 @@ def build_tasks():
 
     interval_minutes = parse_duration_minutes("PI_CRON_AUDIT_INTERVAL")
     if interval_minutes is False:
-        # A supplied invalid interval falls back to 02:00 UTC, even when an
-        # hour was also configured.
         hour = 2
         interval_minutes = None
     else:
@@ -499,29 +661,17 @@ def kill_process_group(child):
             pass
 
 
-def drain_child(child, limit):
-    """Read both pipes without letting an inherited pipe hold the scheduler."""
+def _drain_stream(stream, sink):
+    """Read a pipe with a bounded buffer; binary-safe and never raises."""
     try:
-        return child.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        for stream in (child.stdout, child.stderr):
-            try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
-        try:
-            child.wait(timeout=limit)
-        except subprocess.TimeoutExpired:
-            try:
-                child.kill()
-            except OSError:
-                pass
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-        return "", ""
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            if len(sink[0]) < OUTPUT_LIMIT_BYTES:
+                sink[0] += chunk[:OUTPUT_LIMIT_BYTES - len(sink[0])]
+    except (OSError, ValueError):
+        pass
 
 
 def run_task(task, timeout, audit_allowed):
@@ -536,31 +686,66 @@ def run_task(task, timeout, audit_allowed):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
     except OSError:
         log("[pi-cron] task=%s outcome=failed rc=na duration_ms=%d rows_deleted=na" % (
             task.name, int((time.monotonic() - started) * 1000)))
         return
 
+    stdout = [b""]
+    stderr = [b""]
+    readers = []
+    for stream, sink in ((child.stdout, stdout), (child.stderr, stderr)):
+        reader = threading.Thread(target=_drain_stream, args=(stream, sink), daemon=True)
+        reader.start()
+        readers.append((reader, stream))
+
     global stopping_logged
     deadline = started + timeout
     timed_out = False
-    stdout = stderr = ""
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if child.poll() is not None:
+            break
+        if time.monotonic() >= deadline:
             kill_process_group(child)
             timed_out = True
-            stdout, stderr = drain_child(child, 5)
             break
+        if stopping and not stopping_logged:
+            stopping_logged = True
+            log("[pi-cron] stopping: task=%s unfinished; waiting for completion" % task.name)
+        time.sleep(0.1)
+
+    # Reading finishes when the direct child closes its pipes. A same-group
+    # descendant can keep them open past the task deadline, so the remaining
+    # deadline also bounds the drain; the group is killed if it expires.
+    for reader, _stream in readers:
+        remaining = max(0.0, deadline - time.monotonic())
+        reader.join(timeout=remaining + 0.1)
+    if any(reader.is_alive() for reader, _stream in readers):
+        kill_process_group(child)
+        timed_out = True
+        for reader, stream in readers:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+            reader.join(timeout=5)
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
         try:
-            stdout, stderr = child.communicate(timeout=min(0.5, remaining))
-            break
+            child.kill()
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            if stopping and not stopping_logged:
-                stopping_logged = True
-                log("[pi-cron] stopping: task=%s unfinished; waiting for completion" % task.name)
+            pass
+    for _, stream in readers:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
 
     duration_ms = int((time.monotonic() - started) * 1000)
     if timed_out:
@@ -571,7 +756,7 @@ def run_task(task, timeout, audit_allowed):
 
     returncode = child.returncode
     if task.name == "audit" and returncode == 0:
-        combined = (stdout or "") + (stderr or "")
+        combined = (stdout[0] + stderr[0]).decode("utf-8", "replace")
         deleted = audit_rows_deleted(combined)
         if deleted:
             log("[pi-cron] task=%s outcome=ok rc=0 duration_ms=%d rows_deleted=%d" % (
@@ -609,20 +794,26 @@ def advance_after_dispatch(task, now, now_mono):
     """Advance only the task that just ran; every other due task stays pending."""
     if task.spec.kind == "interval":
         step = task.spec.minutes * 60
-        while task.due_mono <= now_mono:
-            task.due_mono += step
+        if task.due_mono <= now_mono:
+            missed = int((now_mono - task.due_mono) // step) + 1
+            task.due_mono += missed * step
     else:
         task.due = task.spec.next_after(now)
 
 
 def dispatch_due(tasks, now, now_mono, timeout, audit_allowed, runner=run_task):
+    """Dispatch at most one due task; audit permission is evaluated per dispatch."""
     due_tasks = [task for task in tasks if is_due(task, now, now_mono)]
     if not due_tasks:
         return None
     due_tasks.sort(key=lambda task: due_sort_key(task, tasks, now, now_mono))
     task = due_tasks[0]
     advance_after_dispatch(task, now, now_mono)
-    runner(task, timeout, audit_allowed)
+    if task.name == "audit":
+        allowed = audit_allowed() if callable(audit_allowed) else bool(audit_allowed)
+    else:
+        allowed = True
+    runner(task, timeout, allowed)
     return task.name
 
 
@@ -641,7 +832,6 @@ def seconds_until_due(tasks, now, now_mono):
 def initialise_schedule(tasks, now, now_mono):
     for task in tasks:
         if task.spec.kind == "interval":
-            # The first interval slot is one full interval after scheduler start.
             task.due_mono = now_mono + task.spec.minutes * 60
         else:
             task.due = task.spec.next_after(now)
@@ -655,7 +845,6 @@ def main():
     lock_descriptor = acquire_lock()
     uri, namespace = rendered_config()
     timeout, tasks = build_tasks()
-    audit_allowed = rotation_allowed(namespace)
     readiness(uri)
 
     now = datetime.datetime.now(UTC)
@@ -667,7 +856,8 @@ def main():
         while not stopping:
             now = datetime.datetime.now(UTC)
             now_mono = time.monotonic()
-            dispatched = dispatch_due(tasks, now, now_mono, timeout, audit_allowed)
+            dispatched = dispatch_due(
+                tasks, now, now_mono, timeout, lambda: rotation_allowed(namespace))
             if stopping:
                 os.close(lock_descriptor)
                 sys.exit(0)
@@ -681,4 +871,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--write-audit-parity":
+        sys.exit(write_audit_parity())
+    if len(sys.argv) > 1 and sys.argv[1] == "--invalidate-audit-parity":
+        sys.exit(invalidate_audit_parity())
     main()

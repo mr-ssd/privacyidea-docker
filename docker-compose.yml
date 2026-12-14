@@ -82,11 +82,14 @@ services:
     profiles: ["cron"]
     build: .
     image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
-    # Stable node name: pi.cfg derives PI_NODE from HOSTNAME, and a periodic
-    # task configured for node "pi-cron" in the web UI runs here.
+    # Stable node identity: pi.cfg derives PI_NODE from HOSTNAME and the node
+    # row from PI_NODE_UUID, so a distinct UUID keeps the web node's name from
+    # being replaced by this role. A periodic task configured for node
+    # "pi-cron" in the web UI runs here.
     hostname: pi-cron
     environment:
       - PI_CRON_MODE=true
+      - PI_NODE_UUID=c2b7a0e4-6f1d-4a6e-9f0b-2f3c4d5e6a7b
       - PI_DB_VENDOR=mariadb
       - PI_DB_NAME=privacyidea
       - PI_DB_HOST=pi-db
@@ -119,6 +122,11 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+    # The shared image HEALTHCHECK probes HTTP on the web listener; the
+    # scheduler serves no HTTP, so it is explicitly disabled. A standalone
+    # deployment of the role must pass --no-healthcheck for the same reason.
+    healthcheck:
+      disable: true
   wp-db:
     image: mariadb:10.11
     ports:

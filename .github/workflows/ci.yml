@@ -285,6 +285,16 @@ jobs:
           IMAGE: privacyidea:test
         run: bash tests/test-backup-restore.sh
 
+      # The repository's own stack is MariaDB, so the external-database backup
+      # needs committed evidence. One unconditional amd64 step; external restore
+      # is not part of this change and the arm64 job runs the SQLite step only.
+      - name: Backup and restore round trip (MariaDB, backup only)
+        if: matrix.arch == 'amd64'
+        env:
+          IMAGE: privacyidea:test
+          BACKUP_RESTORE_VENDOR: mariadb
+        run: bash tests/test-backup-restore.sh
+
       - name: Assert installed privacyIDEA version
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
