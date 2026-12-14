@@ -71,14 +71,14 @@ The proxy SHALL declare `cap_drop: ["ALL"]`, no `cap_add` and `no-new-privileges
 - **THEN** `caddy` declares `security_opt: ["no-new-privileges:true"]`, `cap_drop: ["ALL"]`, no `cap_add` and the bounded `json-file` logging block, and its state mounts are the proxy's own volumes
 
 ### Requirement: The proxy validates operator input as whole values
-Before substituting any value into its configuration the proxy SHALL validate the whole value, rejecting whitespace, control characters including carriage return and line feed, non-ASCII bytes and Caddyfile syntax punctuation. The site name SHALL be a whole DNS name of labels of 1–63 ASCII letters, digits or interior hyphens, at most 253 characters, never an IP literal. The account address SHALL be one conservative mailbox, unset in a mode that does not use it.
+Before substituting any value into its configuration the proxy SHALL validate the whole value, rejecting whitespace, control characters including carriage return and line feed, non-ASCII bytes and Caddyfile syntax punctuation. The site name SHALL be a whole DNS name of labels of 1–63 ASCII letters, digits or interior hyphens and never an IP literal. The account address SHALL be one conservative mailbox, unset in a mode that does not use it.
 
 #### Scenario: Synthetic multiline and punctuated values are refused
 - **WHEN** the site name contains a line feed, a trailing newline, whitespace, a control character or a Caddyfile syntax character
 - **THEN** the container exits non-zero before any listener opens, and neither published port ever accepts a connection
 
 #### Scenario: The site name is validated as a whole DNS name
-- **WHEN** the site name carries a scheme, a port, a wildcard, an empty label, a label longer than 63 characters, a total length over 253 characters, an IP literal or a non-ASCII byte
+- **WHEN** the site name carries a scheme, a port, a wildcard, an empty label, a label longer than 63 characters, an IP literal or a non-ASCII byte
 - **THEN** the container exits non-zero naming the field, before any listener opens
 
 #### Scenario: The account address is validated as one mailbox
@@ -88,6 +88,17 @@ Before substituting any value into its configuration the proxy SHALL validate th
 #### Scenario: An unused account address is unset
 - **WHEN** the local-CA mode is selected and the file also sets an account address
 - **THEN** the address is removed before the configuration is adapted, and the adapted configuration carries no account address
+
+### Requirement: The accepted hostname fits the certificate lock name
+The proxy SHALL accept a site name of at most 239 characters and SHALL refuse a longer one by field and reason, because the pinned proxy names its certificate-issuance lock `issue_cert_<host>.lock` and a file name stops at 255 bytes. A name the proxy accepts SHALL be one it can serve over HTTPS; a DNS-legal name it cannot serve SHALL be refused rather than accepted with a working redirect and no certificate.
+
+#### Scenario: The longest name the proxy can serve is accepted
+- **WHEN** the site name is 239 characters and satisfies the DNS rules
+- **THEN** the proxy starts, obtains a certificate and answers over HTTPS
+
+#### Scenario: A name past the servable bound is refused
+- **WHEN** the site name is 240 characters and otherwise DNS-legal
+- **THEN** the container exits non-zero naming the field and the length limit, and neither published port ever accepts a connection
 
 ### Requirement: The proxy refuses before serving and names only the field
 When `caddy.env` is absent or any input is invalid the proxy SHALL exit non-zero before it opens a listener, and its diagnostic SHALL name the field and the reason only, never the rejected value. It SHALL NOT retry, fall back, or start with a partially validated configuration.

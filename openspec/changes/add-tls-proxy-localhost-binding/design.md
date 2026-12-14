@@ -57,14 +57,19 @@ container; keep no guard logic in the YAML, where no declared check sees it. Rej
 characters including CR/LF, non-ASCII bytes and Caddyfile syntax
 punctuation before any line-based check. Require CADDY_HOST as a whole
 DNS name — labels of 1–63 ASCII letters, digits or interior hyphens,
-total ≤253, never an IP literal — rejecting empty labels, schemes,
+total ≤239, never an IP literal — rejecting empty labels, schemes,
 ports, wildcards and non-DNS characters. Allow only CADDY_MODE values
 `internal`, `acme` or `staging`. Require CADDY_EMAIL as one conservative
 mailbox in every mode that uses it (one `@`, nonempty dot-separated
 local parts, a DNS domain) and unset it in `internal` so the unused
 snippet is never substituted with an unvalidated value. Diagnose by
-field name and reason only, never the value. Missing file or invalid
-inputs exit nonzero before serving; no retry or fallback.
+field name and reason only, never the value. Bound the total at 239
+rather than the DNS maximum of 253: Caddy names its issuance lock
+`issue_cert_<host>.lock`, a file name stops at 255 bytes, and P2b measured
+239 serving with HTTPS `200` against 240 failing with `file name too long`
+and no certificate — a 240–253 name would be accepted by DNS and served
+only as a redirect to an HTTPS origin that never answers. Missing file or
+invalid inputs exit nonzero before serving; no retry or fallback.
 
 Use one `https://{$CADDY_HOST}` site and
 [import](https://caddyserver.com/docs/caddyfile/directives/import)
@@ -104,5 +109,6 @@ and `no-new-privileges`, refused absent and invalid input before serving,
 issued from the local CA, redirected without an internal port, and
 forwarded to the stub; adaptation succeeded for all three modes. The
 whole-value guard cases and the unset-address adaptation were not part of
-P2; a guard-input probe measures them and task 2.3 quotes its results
-before approval.
+P2; the guard-input probe (P2b) measured them — 43 refusals, the 239/240
+certificate-lock boundary, and `internal` unsetting an unusable address —
+and task 2.3 quotes its results.
