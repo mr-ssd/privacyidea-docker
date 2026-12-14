@@ -49,7 +49,7 @@ The scheduler role SHALL run the documented task set at fixed UTC schedules: per
 - **THEN** that task keeps at most one pending occurrence and every missed occurrence is not replayed
 
 ### Requirement: Audit rotation deletes old audit records
-Audit rotation SHALL be enabled by default and delete old rows from the database audit table, never rotate a log file. It SHALL delete down to the low watermark when the table exceeds the high watermark, or delete rows older than `PI_CRON_AUDIT_AGE` days when set, and SHALL report what it deleted.
+Audit rotation SHALL be enabled by default and delete old rows from the database audit table, never rotate a log file. It SHALL delete down to the low watermark when the table exceeds the high watermark, or delete every row older than `PI_CRON_AUDIT_AGE` days when set, and SHALL report what it deleted. A chunk size SHALL limit only the batch size.
 
 #### Scenario: Table exceeds the high watermark
 - **WHEN** the audit table holds more rows than the configured high watermark and no age is configured
@@ -57,19 +57,27 @@ Audit rotation SHALL be enabled by default and delete old rows from the database
 
 #### Scenario: Age-based retention
 - **WHEN** `PI_CRON_AUDIT_AGE` is set to a positive number of days
-- **THEN** audit rows older than that many days are deleted and the watermarks are not used
+- **THEN** every audit row older than that cutoff is deleted, no minimum survivor count applies, and the watermarks are not used
 
 #### Scenario: Table is below the watermark
-- **WHEN** the audit table holds fewer rows than the high watermark and no age is configured
+- **WHEN** the audit table holds rows at or fewer than the high watermark and no age is configured
 - **THEN** no audit row is deleted and the run is reported as having nothing to rotate
 
 #### Scenario: Audit writer keeps no database rows
-- **WHEN** the effective audit writer does not store audit entries in the database, including a container writer that does not include the SQL writer
-- **THEN** the rotation reports that there is nothing to rotate, launches no rotation command, and the scheduler continues
+- **WHEN** the rendered effective audit writer is not the exact SQL module, or is the container module without that exact SQL module as a member of the rendered writer list
+- **THEN** the rotation reports that there is nothing to rotate, launches no rotation command even when a historical audit table exists, and the scheduler continues
+
+#### Scenario: Writer evidence is missing or ambiguous
+- **WHEN** the container writer's membership cannot be read from the rendered configuration
+- **THEN** the rotation launches no command and reports that there is nothing to rotate
 
 #### Scenario: Invalid rotation arguments are refused
-- **WHEN** an explicitly configured retention or chunk-size argument is invalid, including a watermark pair that is not ordered low below high
-- **THEN** the rotation task is reported as refused for invalid arguments, no rotation runs, and the other tasks keep running
+- **WHEN** a supplied audit toggle, active age, watermark or chunk size is invalid, including a watermark pair that is not ordered low below high
+- **THEN** rotation alone is disabled with the audit refusal, the task is marked disabled, no rotation runs with substituted defaults, and the other tasks keep running
+
+#### Scenario: A valid off switch ignores retention inputs
+- **WHEN** audit rotation is switched off with a valid off value and retention inputs are also set
+- **THEN** no rotation runs, the retention inputs are unused, and the off switch is not reported as an invalid argument
 
 ### Requirement: Maintenance tasks can be enabled or disabled individually
 Each maintenance task SHALL have its own boolean setting that defaults to enabled. A task with its setting disabled SHALL NOT run. Authentication-log cleanup SHALL run only when `PI_CRON_AUTHLOG_AGE` is a positive number of days; unset or `0` SHALL keep the log forever.
@@ -86,8 +94,8 @@ Each maintenance task SHALL have its own boolean setting that defaults to enable
 - **WHEN** `PI_CRON_AUTHLOG_AGE` is a positive number of days
 - **THEN** authentication-log entries older than that many days are deleted at 03:00 UTC daily
 
-#### Scenario: An invalid boolean is reported
-- **WHEN** a task toggle holds a value that is not a valid boolean
+#### Scenario: An invalid task toggle is reported
+- **WHEN** a task toggle other than audit rotation holds a value that is not a valid boolean
 - **THEN** the documented default applies, the invalid value is reported, and the scheduler keeps running
 
 ### Requirement: Audit rotation schedule is configurable by hour or interval
