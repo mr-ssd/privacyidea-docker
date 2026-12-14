@@ -1,0 +1,71 @@
+# Round-trip fixture for tests/test-backup-restore.sh. This is not a
+# supported deployment: it exists because neither shipped stack declares
+# /data/privacyidea (the image declares it as an anonymous volume), and the
+# check needs a data volume it can address by name and, for the
+# external-database path, a database service it can start on its own.
+#
+# The check runs it with `--no-build` against the image it already has, under
+# its own COMPOSE_PROJECT_NAME, and removes everything with `down -v`.
+services:
+  pi-app:
+    image: ${PRIVACYIDEA_IMAGE:-privacyidea:test}
+    environment:
+      # sqlite by default; BACKUP_RESTORE_DB_VENDOR=mariadb switches the same
+      # stack to the database service below.
+      - PI_DB_VENDOR=${BACKUP_RESTORE_DB_VENDOR:-sqlite}
+      - PI_DB_NAME=privacyidea
+      - PI_DB_HOST=pi-db
+      - PI_DB_USER=privacyidea
+      - PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password
+      - PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key
+      - PI_PEPPER_FILE=/run/secrets/pi_pepper
+      - PI_ADMIN_USER=admin
+      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
+      - PI_PAGE_TITLE=pivacyIDEA
+      - PI_BASE_URL=http://localhost:8080
+    ports:
+      - '127.0.0.1::8080'
+    secrets:
+      - pi_db_password
+      - pi_secret_key
+      - pi_pepper
+      - pi_admin_password
+    volumes:
+      - backup_test_data:/data/privacyidea
+    depends_on:
+      pi-db:
+        condition: service_healthy
+
+  pi-db:
+    image: mariadb:10.11
+    environment:
+      - MARIADB_DATABASE=privacyidea
+      - MARIADB_USER=privacyidea
+      - MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password
+      - MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password
+    secrets:
+      - pi_db_root_password
+      - pi_db_password
+    volumes:
+      - backup_test_db:/var/lib/mysql
+    healthcheck:
+      test: ['CMD', 'healthcheck.sh', '--connect', '--innodb_initialized']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+secrets:
+  pi_db_root_password:
+    file: ${BACKUP_RESTORE_SECRETS_DIR:-./secrets}/pi_db_root_password
+  pi_db_password:
+    file: ${BACKUP_RESTORE_SECRETS_DIR:-./secrets}/pi_db_password
+  pi_secret_key:
+    file: ${BACKUP_RESTORE_SECRETS_DIR:-./secrets}/pi_secret_key
+  pi_pepper:
+    file: ${BACKUP_RESTORE_SECRETS_DIR:-./secrets}/pi_pepper
+  pi_admin_password:
+    file: ${BACKUP_RESTORE_SECRETS_DIR:-./secrets}/pi_admin_password
+
+volumes:
+  backup_test_data:
+  backup_test_db:
