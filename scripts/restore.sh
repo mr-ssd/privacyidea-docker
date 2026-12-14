@@ -321,7 +321,7 @@ verify_tree() {
     MANIFEST_VENDOR=$(sed -n 's/^vendor=//p' "$TREE/MANIFEST")
     [ -n "$MANIFEST_VENDOR" ] || die "the archive MANIFEST names no database vendor"
 
-    listed=$(grep -E '^[0-9a-f]{64}  ' "$TREE/MANIFEST" | sed 's/^[0-9a-f]\{64\}  //' | sort)
+    listed=$(grep -E '^[0-9a-f]{64}  ' "$TREE/MANIFEST" | sed 's/^[0-9a-f]\{64\}  //' | sort || true)
     [ -n "$listed" ] || die "the archive MANIFEST lists no members"
 
     if [ "$MANIFEST_VENDOR" != "$APP_VENDOR" ]; then

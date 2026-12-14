@@ -40,6 +40,10 @@ PROJECT=$PREFIX
 VOLUME_DATA="${PROJECT}_backup_test_data"
 VOLUME_DB="${PROJECT}_backup_test_db"
 WAIT_LIMIT=90
+# The first start of the MariaDB variant bootstraps the schema over the network
+# and can take longer than the 90 s bound that the restored-deployment scenario
+# carries; that 90 s bound still applies to every restored start.
+FRESH_WAIT=$WAIT_LIMIT
 HELPER_TIMEOUT=240
 DK_TIMEOUT=60
 
@@ -166,7 +170,8 @@ ready_code() {
 }
 
 wait_ready() {
-    local deadline=$(( $(date +%s) + WAIT_LIMIT ))
+    local limit=${1:-$WAIT_LIMIT}
+    local deadline=$(( $(date +%s) + limit ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
         if [ "$(ready_code)" = "200" ]; then
             return 0
@@ -231,6 +236,16 @@ print(tokens, admins)
             -e 'select count(*) from token; select count(*) from admin' privacyidea |
             tr '\n' ' ' | sed 's/ $//'
         compose exec -T pi-db rm -f /tmp/qa.cnf >/dev/null 2>&1 || true
+    fi
+}
+
+# Count archives without failing on a fresh checkout, where backups/ does not
+# exist yet (find would exit non-zero under pipefail).
+archive_count() {
+    if [ -d backups ]; then
+        find backups -maxdepth 1 -name 'privacyidea-backup-*' 2>/dev/null | wc -l | tr -d ' '
+    else
+        printf '0'
     fi
 }
 
@@ -333,11 +348,14 @@ if ! dk image inspect "$IMAGE" >/dev/null 2>&1; then
 fi
 
 ensure_secret_files
+if [ "$VENDOR" = mariadb ]; then
+    FRESH_WAIT=180
+fi
 
 scenario "a fresh ${VENDOR} stack serves readiness"
 STARTED=$(date +%s)
 start_both
-if ! wait_ready; then
+if ! wait_ready "$FRESH_WAIT"; then
     compose logs --tail 30 pi-app 2>&1 | grep -E '^\[(PrivacyIDEA|enckey-canary|INFO|ERROR)\]' >&2 || true
     fail "the fresh ${VENDOR} stack did not become ready"
 fi
@@ -350,9 +368,9 @@ assert_contains "$WORKDIR/fresh.log" "Installed __enckey_canary_v1." \
 
 # ---------------------------------------------------------------------------
 scenario "a backup refuses while the application runs"
-BEFORE_ARCHIVES=$(find backups -maxdepth 1 -name 'privacyidea-backup-*' 2>/dev/null | wc -l | tr -d ' ')
+BEFORE_ARCHIVES=$(archive_count)
 expect_refusal "stop it first" backup_run
-AFTER_ARCHIVES=$(find backups -maxdepth 1 -name 'privacyidea-backup-*' 2>/dev/null | wc -l | tr -d ' ')
+AFTER_ARCHIVES=$(archive_count)
 assert_equals "$AFTER_ARCHIVES" "$BEFORE_ARCHIVES" "a refused backup still wrote an archive"
 
 # ---------------------------------------------------------------------------
@@ -413,7 +431,7 @@ fi
 
 # ---------------------------------------------------------------------------
 scenario "encryption without its inputs writes nothing"
-COUNT_BEFORE=$(find backups -maxdepth 1 -name 'privacyidea-backup-*' 2>/dev/null | wc -l | tr -d ' ')
+COUNT_BEFORE=$(archive_count)
 expect_refusal "AGE_RECIPIENT" env -u AGE_RECIPIENT bash scripts/backup.sh --encrypt
 mkdir "$WORKDIR/shim"
 printf '#!/bin/sh\nexit 1\n' >"$WORKDIR/shim/age"
@@ -423,9 +441,10 @@ chmod 755 "$WORKDIR/shim/age"
     export AGE_RECIPIENT="age1qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0"
     expect_refusal "age encryption failed" bash scripts/backup.sh --encrypt
 )
-COUNT_AFTER=$(find backups -maxdepth 1 -name 'privacyidea-backup-*' 2>/dev/null | wc -l | tr -d ' ')
+COUNT_AFTER=$(archive_count)
 assert_equals "$COUNT_AFTER" "$COUNT_BEFORE" "a refused encrypted backup still wrote an archive"
-if find backups -maxdepth 1 -name '*.tar.gz' -newer "$ARCHIVE" 2>/dev/null | grep -q .; then
+NEWER=$(find backups -maxdepth 1 -name '*.tar.gz' -newer "$ARCHIVE" 2>/dev/null || true)
+if [ -n "$NEWER" ]; then
     fail "a refused encrypted backup left a plaintext archive behind"
 fi
 
