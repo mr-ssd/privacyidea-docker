@@ -72,14 +72,10 @@ if [ "$scheme" = "https" ]; then
 fi
 url="${scheme}://127.0.0.1:${port}${READINESS_PATH}"
 
-stderr_file="$(mktemp)"
-trap 'rm -f "$stderr_file"' EXIT
-
 curl_status=0
-http_code="$(curl "${curl_args[@]}" "$url" 2>"$stderr_file")" || curl_status=$?
+http_code="$(curl "${curl_args[@]}" "$url")" || curl_status=$?
 if [ "$curl_status" -ne 0 ]; then
-    detail="$(head -n 1 "$stderr_file")"
-    echo "[healthcheck] ${url} failed (curl exit ${curl_status}): ${detail:-no diagnostic}" >&2
+    echo "[healthcheck] ${url} failed (curl exit ${curl_status})" >&2
     exit 1
 fi
 

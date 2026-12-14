@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+#
+# Fail-closed regression cases for `tests/test-compose-hardening.sh`, run by the
+# `Compose hardening contract` CI job after the check itself.
+#
+# Each case copies the two operator compose files and the check into a throwaway
+# git repository, mutates one thing, and requires the check to exit non-zero with
+# the diagnostic that names the offender. A baseline case requires exit 0, so a
+# check that fails everything cannot pass either.
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+check_script="$repo_root/tests/test-compose-hardening.sh"
+work_dir="$(mktemp -d)"
+scratch="$work_dir/repo"
+real_docker="$(command -v docker)"
+
+cleanup() {
+  rm -rf "$work_dir"
+}
+trap cleanup EXIT
+
+passed=0
+failed=0
+
+fail() {
+  printf '[FAIL] %s\n' "$*" >&2
+  failed=$((failed + 1))
+}
+
+pass() {
+  passed=$((passed + 1))
+}
+
+reset_fixtures() {
+  cp "$repo_root/docker-compose.yml" "$scratch/docker-compose.yml"
+  cp "$repo_root/example/docker-compose-posgresql.yml" \
+    "$scratch/example/docker-compose-posgresql.yml"
+  rm -f "$scratch/example/docker-compose-café.yml"
+  ( cd "$scratch" && git add -A )
+}
+
+# Run the check under test inside the scratch repository. Arguments after the
+# description are passed through (this check's own extra environment is set by
+# the caller).
+run_check() {
+  ( cd "$scratch" && bash tests/test-compose-hardening.sh "$@" )
+}
+
+expect_result() {
+  local description="$1"
+  local want_status="$2"
+  local want_output="$3"
+  shift 3
+  local output status=0
+
+  output="$(run_check "$@" 2>&1)" || status=$?
+  if [ "$status" -ne "$want_status" ]; then
+    fail "$description: exit $status, expected $want_status"
+    return
+  fi
+  if [ -n "$want_output" ] && ! printf '%s' "$output" | grep -q -- "$want_output"; then
+    fail "$description: output did not contain '$want_output'"
+    return
+  fi
+  pass
+}
+
+# Same, with KEY=VALUE environment assignments before the check's own defaults.
+expect_env_result() {
+  local description="$1"
+  local want_status="$2"
+  local want_output="$3"
+  shift 3
+  local output status=0
+
+  output="$( cd "$scratch" && env "$@" bash tests/test-compose-hardening.sh 2>&1 )" || status=$?
+  if [ "$status" -ne "$want_status" ]; then
+    fail "$description: exit $status, expected $want_status"
+    return
+  fi
+  if [ -n "$want_output" ] && ! printf '%s' "$output" | grep -q -- "$want_output"; then
+    fail "$description: output did not contain '$want_output'"
+    return
+  fi
+  pass
+}
+
+mkdir -p "$scratch/tests" "$scratch/example"
+cp "$check_script" "$scratch/tests/test-compose-hardening.sh"
+git -C "$scratch" init -q
+reset_fixtures
+
+expect_result "baseline contract holds" 0 "" --no-image
+
+# 1. A profile-gated service is still an operator-facing service; `config` omits
+# inactive profiles unless every profile is enabled.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "\nsecrets:\n"
+assert needle in text
+block = "\n  profiled:\n    image: redis:8\n    profiles: [\"extra\"]\n"
+path.write_text(text.replace(needle, block + needle, 1))
+PY
+expect_result "a profiled service without hardening is refused" 1 "service 'profiled'" --no-image
+reset_fixtures
+
+# 2. An explicitly disabled healthcheck renders beside the expected command and
+# timings but never runs.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "      start_period: 30s\n"
+assert needle in text
+path.write_text(text.replace(needle, needle + "      disable: true\n", 1))
+PY
+expect_result "a disabled readiness probe is refused" 1 "enabled shared readiness probe" --no-image
+reset_fixtures
+
+# 3. A local build runs this repository's Dockerfile, so the third-party
+# exception must not apply whatever tag the service also names.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "  pi-db:\n    image: mariadb:10.11\n"
+assert needle in text
+path.write_text(text.replace(needle, "  pi-db:\n    build: .\n    image: mariadb:10.11\n", 1))
+PY
+expect_result "an exception with a local build is refused" 1 "does not drop every capability" --no-image
+reset_fixtures
+
+# 4. `git ls-files` quotes a non-ASCII display path; reading NUL-delimited paths
+# keeps the candidate visible instead of silently skipping it.
+printf 'services: {}\n' >"$scratch/example/docker-compose-café.yml"
+( cd "$scratch" && git add -A )
+expect_result "a non-ASCII compose basename is refused" 1 \
+  "unclassified compose file 'example/docker-compose-café.yml'" --no-image
+reset_fixtures
+
+# 5. A render error is reported, not treated as absent.
+printf 'services: [\n' >"$scratch/example/docker-compose-posgresql.yml"
+expect_result "a broken required compose file is refused" 1 "rendering failed" --no-image
+reset_fixtures
+
+# 6. Image durations are compared exactly, not floored: 30.5 s must not pass
+# against the rendered 30 s. A docker shim answers only `image inspect`.
+mkdir -p "$work_dir/bin"
+cat >"$work_dir/bin/docker" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "image" ] && [ "\$2" = "inspect" ] && [ -n "\${FAKE_INSPECT:-}" ]; then
+  cat "\$FAKE_INSPECT"
+  exit 0
+fi
+exec "$real_docker" "\$@"
+EOF
+chmod 755 "$work_dir/bin/docker"
+
+healthcheck_probe='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
+make_inspect() {
+  local interval_ns="$1"
+  local file="$2"
+
+  python3 - "$interval_ns" "$file" "$healthcheck_probe" <<'PY'
+import json
+import sys
+
+interval = int(sys.argv[1])
+with open(sys.argv[2], "w") as handle:
+    json.dump([{"Config": {"Healthcheck": {
+        "Test": json.loads(sys.argv[3]),
+        "Interval": interval,
+        "Timeout": 5000000000,
+        "StartPeriod": 30000000000,
+        "Retries": 3,
+    }}}], handle)
+PY
+}
+
+make_inspect 30000000000 "$work_dir/exact.json"
+expect_env_result "exact image durations pass" 0 "" \
+  "PATH=$work_dir/bin:$PATH" "FAKE_INSPECT=$work_dir/exact.json" IMAGE=fake:exact
+
+make_inspect 30500000000 "$work_dir/fractional.json"
+expect_env_result "a fractional image interval is refused" 1 "HEALTHCHECK metadata does not match" \
+  "PATH=$work_dir/bin:$PATH" "FAKE_INSPECT=$work_dir/fractional.json" IMAGE=fake:fractional
+
+printf '%s assertions passed, %s failed\n' "$passed" "$failed"
+if [ "$failed" -ne 0 ]; then
+  exit 1
+fi

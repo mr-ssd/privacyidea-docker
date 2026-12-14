@@ -119,6 +119,26 @@ jobs:
       - name: Check compose hardening policy
         run: bash tests/test-compose-hardening.sh --no-image
 
+      - name: Compose hardening fail-closed cases
+        run: bash tests/test-compose-hardening-cases.sh
+
+  # The shipped probe is exercised against local loopback listeners; it needs no
+  # image, build or secret.
+  healthcheck-probe:
+    name: Readiness probe behaviour
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check readiness probe behaviour
+        run: bash tests/test-healthcheck-probe.sh
+
   openspec:
     name: OpenSpec validation
     runs-on: ubuntu-24.04

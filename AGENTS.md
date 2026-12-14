@@ -31,6 +31,8 @@ docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut
 docker compose --file docker-compose-test.yml down -v
 bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.19+)
 bash tests/test-compose-hardening.sh                                           # ci.yml compose-hardening job (--no-image) and per-arch step (needs a built image)
+bash tests/test-compose-hardening-cases.sh                                     # ci.yml compose-hardening job fail-closed cases
+bash tests/test-healthcheck-probe.sh                                           # ci.yml healthcheck-probe job (local listeners, no image)
 bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
 ```
 
@@ -42,6 +44,7 @@ bash tools/openspec/run.sh validate --archived            # checks: openspec-val
 bash tests/test-release-input.sh                          # checks: release-input-tests
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
 bash tests/test-compose-hardening.sh                      # checks: compose-hardening (needs make build IMAGE=privacyidea IMAGE_TAG=test; --no-image without)
+bash tests/test-healthcheck-probe.sh                      # checks: healthcheck-probe (local listeners, no image)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
@@ -64,11 +67,11 @@ secrets/                   generated, git-ignored dev secret files (0700 directo
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions (including the readiness probe and the `curl` it uses), bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-compose-hardening.sh: compose hardening contract (compose-dir inventory, escalation/capability/logging/readiness policy, image HEALTHCHECK compared with the rendered probe); test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
+tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-compose-hardening.sh: compose hardening contract (compose-dir inventory, escalation/capability/logging/readiness policy, image HEALTHCHECK compared with the rendered probe); test-compose-hardening-cases.sh: its fail-closed regression cases; test-healthcheck-probe.sh: the shipped probe's listener selection and request contract against local listeners; test-enckey-canary.sh: the canary exit-status contract against the built image (needs make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41
-rootfs/usr/local/bin/      privacyidea_entrypoint.sh, configure_privacyidea.sh, enckey-canary.py, _privacyidea_common.sh
+rootfs/usr/local/bin/      privacyidea_entrypoint.sh, configure_privacyidea.sh, enckey-canary.py, privacyidea_healthcheck.sh, _privacyidea_common.sh
 rootfs/opt/privacyidea/    gunicorn_conf.py, pi-logging.yml
 rootfs/opt/templates/      pi-config.template
 example/                   docker-compose-posgresql.yml
@@ -140,7 +143,7 @@ None currently. The former `PI_DB_PASSWORD` double-encoding note was a contract,
 - Read the code, not the README, to determine behaviour; treat README/CLAUDE.md claims as needing verification (see drift above).
 - Configuration/data-plane changes go through environment variables and `pi-config.template` (or new `PI_*` keys read there) — not edits to generated runtime files.
 - The image declares a `HEALTHCHECK` that runs `/usr/local/bin/privacyidea_healthcheck.sh` (the `curl` installed at `Dockerfile:61` is its request client), `docker-compose.yml` and `example/docker-compose-posgresql.yml` mirror that probe on `pi`/`privacyidea`, and the probe follows the listener the entrypoint serves (TLS on `PI_SSLPORT`, otherwise `GUNICORN_PORT`, with `GUNICORN_BIND` overriding). Change all of them together with `structure-tests.yaml` and `tests/test-compose-hardening.sh`; never add a healthcheck that does not exist or leave one of the three out of step.
-- There is no unit-test framework. Regression gates are container-structure-test (`make test`, structure-tests.yaml), the integration test via docker-compose-test.yml + run-tests.sh, `bash tests/test-db-uri-encoding.sh` (needs a built image, `IMAGE` env selects it), `bash tests/test-compose-hardening.sh` (needs a built image unless `--no-image` is passed) and `bash tests/test-enckey-canary.sh` (needs a built image, `IMAGE` env selects it); run or extend those for any behaviour change.
+- There is no unit-test framework. Regression gates are container-structure-test (`make test`, structure-tests.yaml), the integration test via docker-compose-test.yml + run-tests.sh, `bash tests/test-db-uri-encoding.sh` (needs a built image, `IMAGE` env selects it), `bash tests/test-compose-hardening.sh` (needs a built image unless `--no-image` is passed) with `bash tests/test-compose-hardening-cases.sh`, `bash tests/test-healthcheck-probe.sh` (local listeners, no image) and `bash tests/test-enckey-canary.sh` (needs a built image, `IMAGE` env selects it); run or extend those for any behaviour change.
 - Keep the image non-root (`USER nobody`, Dockerfile:44) and keep the `exec`-based handoff to gunicorn (privacyidea_entrypoint.sh:66,73) so SIGTERM shuts down gunicorn, not a shell wrapper.
 
 ## Pointers

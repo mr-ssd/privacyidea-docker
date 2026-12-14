@@ -58,7 +58,7 @@ make run
 
 `make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the privacyIDEA stack with Compose. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
 
-The `pi` service runs with no Linux capabilities (`cap_drop: ["ALL"]`), `no-new-privileges`, and Docker `json-file` logs bounded to five 10 MB files per container; `privileged: true` and `cap_add` are rejected. Its health status in `docker compose ps` comes from `/usr/local/bin/privacyidea_healthcheck.sh`, which follows the listener the entrypoint serves and refuses one it cannot mirror, in which case supply a matching probe. The published image carries the same `HEALTHCHECK`. Build the matching image before recreating any service, including the example stack, because an older image has no probe executable, and recreate the container after changing the TLS mount so the listener and the probe's observed files agree.
+The `pi` service runs with no Linux capabilities (`cap_drop: ["ALL"]`), `no-new-privileges`, and Docker `json-file` logs bounded to five 10 MB files per container; the compose hardening check rejects `privileged: true` and `cap_add`. Its health status in `docker compose ps` comes from `/usr/local/bin/privacyidea_healthcheck.sh`, which follows the listener the entrypoint serves and refuses one it cannot mirror, in which case supply a matching probe. The published image carries the same `HEALTHCHECK`. Build the matching image before recreating any service, including the example stack, because an older image has no probe executable, and recreate the container after changing the TLS mount so the listener and the probe's observed files agree.
 
 > [!CAUTION]
 > The compose stack in this repository is a development and demo environment. Every credential it uses now comes from a local secret file that `make secrets` generates, but a deployment must supply its own files or use an external secret manager, never inline compose values. The credentials committed to this repository before this change are public: rotate them in your deployment.
@@ -333,7 +333,7 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The six declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the image-dependent checks:
+The seven declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the image-dependent checks:
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
@@ -341,6 +341,7 @@ bash tools/openspec/run.sh validate --archived
 bash tests/test-release-input.sh
 bash tests/test-compose-secrets.sh
 bash tests/test-compose-hardening.sh --no-image   # renders both stacks, needs no image
+bash tests/test-healthcheck-probe.sh
 make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next two checks
 bash tests/test-compose-hardening.sh
 bash tests/test-enckey-canary.sh

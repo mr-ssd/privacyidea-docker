@@ -18,15 +18,15 @@ Every service in an operator-facing compose file SHALL declare `security_opt: ["
 - **THEN** the declared compose hardening check exits non-zero naming the file and the service
 
 ### Requirement: Services drop every capability and add none
-Every service in an operator-facing compose file SHALL declare `cap_drop: ["ALL"]` and SHALL NOT declare a `cap_add` entry, except the named, measured exceptions in "The capability-drop exceptions are named and measured". A service that runs an image built from this repository's Dockerfile SHALL always drop every capability, because privacyIDEA runs as `nobody` and needs none.
+Every service in an operator-facing compose file SHALL declare `cap_drop: ["ALL"]`, except the named, measured exceptions in "The capability-drop exceptions are named", which MAY omit the drop. No service SHALL declare a `cap_add` entry, the named exceptions included; a service that needs a capability SHALL amend this requirement in the change that records the need and its evidence. A service that runs an image built from this repository's Dockerfile SHALL always drop every capability.
 
 #### Scenario: The privacyIDEA development stack drops every capability
 - **WHEN** `docker compose config` renders `docker-compose.yml`
-- **THEN** `pi` declares `cap_drop: ["ALL"]` and no `cap_add`, and the services named as exceptions declare no capability drop
+- **THEN** `pi` declares `cap_drop: ["ALL"]`, only `pi-db`, `wp` and `wp-db` may omit the drop, and no service declares `cap_add`
 
 #### Scenario: The documented example stack drops every capability
 - **WHEN** `docker compose config` renders `example/docker-compose-posgresql.yml`
-- **THEN** `privacyidea` declares `cap_drop: ["ALL"]` and no `cap_add`, and `postgresql` declares no capability drop
+- **THEN** `privacyidea` declares `cap_drop: ["ALL"]`, only `postgresql` may omit the drop, and neither service declares `cap_add`
 
 #### Scenario: A capability addition is rejected
 - **WHEN** a service in an operator-facing compose file declares a `cap_add` entry, or a service outside the named exceptions declares no `cap_drop: ["ALL"]`
@@ -37,7 +37,7 @@ Only these file, service and image combinations MAY retain the image's default c
 
 #### Scenario: The named exceptions are the only services without a drop
 - **WHEN** the operator-facing compose files are rendered
-- **THEN** `pi-db`, `wp`, `wp-db` and `postgresql` declare no capability drop, and no service outside that set omits the drop
+- **THEN** only the named combinations `pi-db`, `wp`, `wp-db` and `postgresql` may omit the drop, no service outside that set omits it, and every service declares no `cap_add`
 
 #### Scenario: An unlisted service appears without a drop
 - **WHEN** a compose service that is not one of the named exceptions declares neither `cap_drop: ["ALL"]` nor a capability drop that removes every capability

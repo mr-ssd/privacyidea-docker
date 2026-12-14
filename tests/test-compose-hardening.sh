@@ -28,6 +28,7 @@ required_files="docker-compose.yml example/docker-compose-posgresql.yml"
 fixture_file="docker-compose-test.yml"
 expected_services="docker-compose.yml:pi,pi-db,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"
 probe_command="CMD /usr/local/bin/privacyidea_healthcheck.sh"
+probe_command_array='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
 probe_services="docker-compose.yml:pi example/docker-compose-posgresql.yml:privacyidea"
 
 image="${IMAGE:-privacyidea:test}"
@@ -99,7 +100,10 @@ render() {
   local output="$2"
   local status=0
 
-  ( cd "$repo_root" && env -i PATH="$PATH" docker compose --env-file /dev/null -f "$file" config --format json ) >"$output" 2>"$output.stderr" || status=$?
+  # Render with every profile enabled: a profile-gated service is still an
+  # operator-facing service and must satisfy the policy, but `config` omits
+  # inactive profiles by default.
+  ( cd "$repo_root" && env -i PATH="$PATH" docker compose --profile '*' --env-file /dev/null -f "$file" config --format json ) >"$output" 2>"$output.stderr" || status=$?
   if [ "$status" -ne 0 ]; then
     fail "$file: rendering failed with status $status"
     return 1
@@ -116,17 +120,20 @@ render() {
 # neither a required operator file nor the fixture fails closed, so a new stack
 # cannot be added without being classified.
 inventory() {
-  local tracked path base seen_operator=0 seen_example=0
+  local tracked="$work_dir/tracked-files" path base seen_operator=0 seen_example=0
   shopt -s nocasematch
 
-  if ! tracked="$(cd "$repo_root" && git ls-files)"; then
+  # NUL-delimited: `git ls-files` quotes a non-ASCII path in its display form,
+  # and reading that quoting literally would skip the candidate. The redirect
+  # preserves the command's exit status for the failure test.
+  if ! ( cd "$repo_root" && git ls-files -z ) >"$tracked"; then
     shopt -u nocasematch
     fail "inventory: git ls-files failed; cannot list the tracked compose files"
     return 1
   fi
   pass
 
-  while IFS= read -r path; do
+  while IFS= read -r -d '' path; do
     [ -n "$path" ] || continue
     base="${path##*/}"
     if [[ "$base" != *compose* ]] || { [[ "$base" != *.yml ]] && [[ "$base" != *.yaml ]]; }; then
@@ -145,7 +152,7 @@ inventory() {
         fail "inventory: unclassified compose file '$path'; classify it as an operator file or the fixture"
         ;;
     esac
-  done <<<"$tracked"
+  done <"$tracked"
   shopt -u nocasematch
 
   if [ "$seen_operator" -ne 1 ]; then
@@ -197,17 +204,21 @@ check_escalation() {
 check_capabilities() {
   local file="$1"
   local rendered="$2"
-  local service image expected_image
+  local service service_image has_build expected_image
 
   for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
-    image="$(jq -r --arg svc "$service" '.services[$svc].image // empty' "$rendered")"
+    service_image="$(jq -r --arg svc "$service" '.services[$svc].image // empty' "$rendered")"
+    has_build="$(jq -r --arg svc "$service" 'if .services[$svc].build == null then "no" else "yes" end' "$rendered")"
     if ! jq -e --arg svc "$service" '(.services[$svc].cap_add // []) | length == 0' "$rendered" >/dev/null 2>&1; then
       fail "$file: service '$service' declares a capability addition"
     else
       pass
     fi
 
-    if expected_image="$(exception_image "$file" "$service")" && [ "$image" = "$expected_image" ]; then
+    # The measured exceptions cover third-party images only. A service that
+    # declares a local build runs this repository's Dockerfile, so it must drop
+    # every capability whatever tag it is also given.
+    if [ "$has_build" = "no" ] && expected_image="$(exception_image "$file" "$service")" && [ "$service_image" = "$expected_image" ]; then
       # A named exception may keep the image defaults or drop ALL itself; it
       # may never add a capability (asserted above).
       if ! jq -e --arg svc "$service" '((.services[$svc].cap_drop // []) | length) == 0 or ((.services[$svc].cap_drop // []) | index("ALL")) != null' "$rendered" >/dev/null 2>&1; then
@@ -256,8 +267,10 @@ check_readiness() {
 
   for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
     is_probe_service "$file" "$service" || continue
-    if ! jq -e --arg svc "$service" --arg cmd "$probe_command" '((.services[$svc].healthcheck.test // []) | join(" ")) == $cmd' "$rendered" >/dev/null 2>&1; then
-      fail "$file: service '$service' does not declare the shared readiness probe"
+    # Compare the exec-form array exactly and require the probe to be enabled:
+    # `disable: true` renders beside the command and timings but never runs.
+    if ! jq -e --arg svc "$service" --argjson cmd "$probe_command_array" '(.services[$svc].healthcheck.test // null) == $cmd and (.services[$svc].healthcheck.disable // false) != true' "$rendered" >/dev/null 2>&1; then
+      fail "$file: service '$service' does not declare an enabled shared readiness probe"
       continue
     fi
     pass
@@ -283,8 +296,8 @@ check_image() {
   pass
 
   # `docker inspect` reports these three durations in nanoseconds while the
-  # rendered compose file reports "30s"/"5s". Normalise to whole seconds before
-  # comparing; never compare an inspect integer with a rendered string.
+  # rendered compose file reports "30s"/"5s". Compare exact nanoseconds, not
+  # floored seconds: a 30.5 s interval must not pass against 30 s.
   interval="$(jq -r '.services.pi.healthcheck.interval // empty' "$rendered")"
   timeout="$(jq -r '.services.pi.healthcheck.timeout // empty' "$rendered")"
   start="$(jq -r '.services.pi.healthcheck.start_period // empty' "$rendered")"
@@ -293,12 +306,12 @@ check_image() {
   timeout="${timeout%s}"
   start="${start%s}"
 
-  if ! jq -e --arg cmd "$probe_command" --argjson interval "$interval" --argjson timeout "$timeout" --argjson start "$start" --argjson retries "$retries" '
+  if ! jq -e --argjson cmd "$probe_command_array" --argjson interval "$interval" --argjson timeout "$timeout" --argjson start "$start" --argjson retries "$retries" '
     (.[0].Config.Healthcheck // {}) as $hc
-    | (($hc.Test // []) | join(" ")) == $cmd
-      and (($hc.Interval / 1000000000) | floor) == $interval
-      and (($hc.Timeout / 1000000000) | floor) == $timeout
-      and (($hc.StartPeriod / 1000000000) | floor) == $start
+    | (($hc.Test // null) == $cmd)
+      and $hc.Interval == ($interval * 1000000000)
+      and $hc.Timeout == ($timeout * 1000000000)
+      and $hc.StartPeriod == ($start * 1000000000)
       and $hc.Retries == $retries
   ' "$inspected" >/dev/null 2>&1; then
     fail "image '$image': HEALTHCHECK metadata does not match the rendered compose probe ($probe_command, ${interval}s/${timeout}s/${retries}/${start}s)"
