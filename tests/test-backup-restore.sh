@@ -715,6 +715,62 @@ done
 FINGERPRINT_BEFORE=$(volume_fingerprint)
 fi
 
+scenario "an interrupted secrets-only commit never leaves a mixed credential set"
+# The preserved deployment is running; these scenarios write host files only.
+compose stop pi-app >/dev/null 2>&1 || true
+wait_app_stopped
+# A large pepper member makes the second write long enough for a real SIGTERM
+# to land inside it instead of after both writes.
+cp -a "$WORKDIR/good" "$WORKDIR/interrupt"
+dd if=/dev/zero of="$WORKDIR/interrupt/secrets/pi_pepper" bs=1M count=64 status=none
+INTERRUPT_SUM=$(cd "$WORKDIR/interrupt" && sha256sum secrets/pi_pepper | cut -d' ' -f1)
+sed -i "s|^[0-9a-f]*  secrets/pi_pepper\$|$INTERRUPT_SUM  secrets/pi_pepper|" "$WORKDIR/interrupt/MANIFEST"
+rebuild_archive "$WORKDIR/interrupt" "$WORKDIR/interrupt.tar.gz"
+printf 'pre-run-application-secret' >"$SECRETS/pi_secret_key"
+chmod 644 "$SECRETS/pi_secret_key"
+printf 'pre-run-pepper-value' >"$SECRETS/pi_pepper"
+chmod 644 "$SECRETS/pi_pepper"
+PRE_SECRET=$(sha256sum "$SECRETS/pi_secret_key" | cut -d' ' -f1)
+PRE_PEPPER=$(sha256sum "$SECRETS/pi_pepper" | cut -d' ' -f1)
+ARCHIVE_SECRET=$(sha256sum "$WORKDIR/interrupt/secrets/pi_secret_key" | cut -d' ' -f1)
+ARCHIVE_PEPPER=$(sha256sum "$WORKDIR/interrupt/secrets/pi_pepper" | cut -d' ' -f1)
+bash scripts/restore.sh --secrets-only --force "$WORKDIR/interrupt.tar.gz" \
+    >"$WORKDIR/interrupt.log" 2>&1 &
+INTERRUPT_PID=$!
+for _ in $(seq 1 2000); do
+    if cmp -s "$SECRETS/pi_secret_key" "$WORKDIR/interrupt/secrets/pi_secret_key"; then
+        break
+    fi
+    sleep 0.005
+done
+ALIVE=0
+kill -0 "$INTERRUPT_PID" 2>/dev/null && ALIVE=1
+kill -TERM "$INTERRUPT_PID" 2>/dev/null || true
+wait "$INTERRUPT_PID" || true
+if [ "$ALIVE" = 1 ]; then
+    echo "[interrupt] the signal landed while the second write was still running"
+else
+    echo "[interrupt] the commit completed before the signal"
+fi
+AFTER_SECRET=$(sha256sum "$SECRETS/pi_secret_key" | cut -d' ' -f1)
+AFTER_PEPPER=$(sha256sum "$SECRETS/pi_pepper" | cut -d' ' -f1)
+if [ "$ALIVE" = 0 ]; then
+    # The commit completed before the signal.
+    assert_equals "$AFTER_PEPPER" "$ARCHIVE_PEPPER" \
+        "an interrupted commit left a mixed credential set"
+else
+    # The interrupted commit rolled back: both members are the pre-run values.
+    assert_equals "$AFTER_SECRET" "$PRE_SECRET" \
+        "an interrupted commit did not restore the first member it wrote"
+    assert_equals "$AFTER_PEPPER" "$PRE_PEPPER" \
+        "an interrupted commit left a mixed credential set"
+    assert_contains "$WORKDIR/interrupt.log" "installation failed; restoring the previous state" \
+        "an interrupted commit did not run the verified rollback"
+fi
+# The archived values again for the following scenarios.
+cp -p "$WORKDIR/good/secrets/pi_secret_key" "$SECRETS/pi_secret_key"
+cp -p "$WORKDIR/good/secrets/pi_pepper" "$SECRETS/pi_pepper"
+
 if [ "$VENDOR" = sqlite ]; then
 scenario "a tampered member is refused"
 cp -a "$WORKDIR/good" "$WORKDIR/tampered"
@@ -928,13 +984,55 @@ assert_equals "$COUNTS_AFTER" "$COUNTS_BEFORE" "the restored database row counts
 
 # The restore output never carries a secret value.
 for id in pi_secret_key pi_pepper; do
-    if grep -Fq -- "$(cat "$SECRETS/$id")" "$WORKDIR/restore.log" 2>/dev/null; then
+    # The pattern goes through a file: a secret must never appear in argv.
+    cp -p "$SECRETS/$id" "$WORKDIR/secret-pattern" 2>/dev/null || continue
+    if grep -Fq -f "$WORKDIR/secret-pattern" "$WORKDIR/restore.log" 2>/dev/null; then
+        rm -f "$WORKDIR/secret-pattern"
         fail "the restore output printed the value of a secret"
     fi
+    rm -f "$WORKDIR/secret-pattern"
 done
 if grep -nE -- '-e +PI_(SECRET_KEY|PEPPER)=' scripts/restore.sh >/dev/null 2>&1; then
     fail "the canary helper receives secrets through docker run -e, which docker inspect exposes"
 fi
+
+scenario "a partial key set is restored without a false rollback failure"
+# Only one key file exists; the install fails at the marker, so the rollback
+# must accept the partial set it snapshotted instead of comparing absent keys.
+compose stop pi-app >/dev/null 2>&1 || true
+wait_app_stopped
+dk run --rm --user 0 -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/sh "$IMAGE" -c '
+    set -eu
+    cd /data/privacyidea
+    rm -rf keys
+    mkdir keys
+    printf key > keys/encfile
+    chmod 400 keys/encfile
+    chown -R nobody:nogroup keys
+    rm -f .privacyidea_initialized
+    ln -s /nonexistent/marker .privacyidea_initialized
+' || fail "could not stage the partial key set"
+expect_refusal "the restore failed while writing the deployment" restore_run --force "$ARCHIVE"
+if grep -Fq "could not be fully restored" "$LAST_LOG"; then
+    fail "a partial key set reported a false rollback failure"
+fi
+dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --entrypoint /bin/sh "$IMAGE" -c '
+    set -eu
+    test -f /data/privacyidea/keys/encfile
+    test ! -e /data/privacyidea/keys/private.pem
+    test ! -e /data/privacyidea/keys/public.pem
+' || fail "the partial key set was not restored"
+# The archived keys again for the following scenarios.
+dk run --rm --user 0 -v "$VOLUME_DATA:/data/privacyidea" -v "$WORKDIR/good/keys:/src:ro" \
+    --entrypoint /bin/sh "$IMAGE" -c '
+        set -eu
+        rm -rf /data/privacyidea/keys
+        mkdir /data/privacyidea/keys
+        cp -a /src/. /data/privacyidea/keys/
+        chmod 0400 /data/privacyidea/keys/encfile /data/privacyidea/keys/private.pem
+        chmod 0644 /data/privacyidea/keys/public.pem
+        chown -R nobody:nogroup /data/privacyidea/keys
+    ' || fail "could not restore the archived key directory"
 
 # ---------------------------------------------------------------------------
 compose stop pi-app >/dev/null 2>&1 || true

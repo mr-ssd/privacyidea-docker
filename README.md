@@ -427,7 +427,7 @@ bash tests/test-compose-secrets.sh
 make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next two checks
 bash tests/test-enckey-canary.sh
 bash tests/test-backup-restore.sh
-BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh   # external-database path
+BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh   # backup-only external-database scenario
 ```
 
 `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.

@@ -691,13 +691,9 @@ verify_recovered_volume() {
                     [ ! -e "/data/privacyidea/$1" ]
                 fi
             }
-            if [ -e /src/keys ]; then
-                for key in encfile private.pem public.pem; do
-                    cmp -s "/src/keys/$key" "/data/privacyidea/keys/$key"
-                done
-            else
-                [ ! -e /data/privacyidea/keys ]
-            fi
+            for key in encfile private.pem public.pem; do
+                check_file "keys/$key"
+            done
             check_file .privacyidea_initialized
             check_file privacyidea.db
         ' >/dev/null 2>&1
@@ -827,8 +823,11 @@ main() {
         check_secret_directories
         check_differing_secrets
         # The same verified rollback as a full restore: snapshot the secret
-        # members first, then restore only what reached a write.
+        # members first, arm the commit state before the first write (so an
+        # INT/TERM exit rolls back instead of skipping it), then restore only
+        # what reached a write.
         snapshot_current_state
+        COMMIT_STARTED=1
         if ! write_secret_files; then
             COMMIT_STARTED=0
             rollback
