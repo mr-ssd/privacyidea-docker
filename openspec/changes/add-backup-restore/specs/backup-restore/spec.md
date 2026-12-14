@@ -62,11 +62,16 @@ A restore SHALL extract the archive into a staging location, verify the manifest
 - **THEN** the restore decrypts it through `age` before verification, and refuses with no write when the identity is unavailable
 
 ### Requirement: Restore installs the archived state without silently replacing a differing key
-A restore SHALL install the archived keys, database and bootstrap marker as one unit and SHALL refuse to replace an existing key file whose content differs from the archive unless the operator forces it. It SHALL leave the encryption-key canary row untouched.
+A restore SHALL install the archived keys, database and bootstrap marker as one unit, give the installed tree to the application user and its group so the deployment can write it, and SHALL refuse to replace an existing key file whose content differs from the archive unless the operator forces it. It SHALL leave the encryption-key canary row untouched.
 
 #### Scenario: Restore into a fresh data volume
 - **WHEN** the operator restores an archive into a fresh data volume of a stopped deployment
 - **THEN** the key directory, the database and the bootstrap marker hold the archived content
+- **AND** the installed files are owned by the application user and its group, with the key files readable only by that user
+
+#### Scenario: Installed state is owned by the application user
+- **WHEN** the restore runs with the privileges it needs to write the data volume
+- **THEN** the application user can read every installed key file and write the data directory, so the first post-restore start does not fail on ownership
 
 #### Scenario: Restore over a deployment with a different encryption key
 - **WHEN** the target deployment's key file differs from the archived key file and no force was requested
