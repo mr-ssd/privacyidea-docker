@@ -381,6 +381,62 @@ mutate_compose "    env_file:\n      - path: ./caddy.env\n        required: fals
 expect_result "the inline env_file form is accepted" 0 "" --no-image
 reset_fixtures
 
+# The same declaration in the multiline flow form is accepted too.
+mutate_compose "    env_file:\n      - path: ./caddy.env\n        required: false\n" \
+  "    env_file: [\n      {path: ./caddy.env, required: false}\n    ]\n"
+expect_result "the multiline flow env_file form is accepted" 0 "" --no-image
+reset_fixtures
+
+# Only the real services.caddy mapping counts: a same-named block under an
+# unused top-level extension must not satisfy the rule.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "    env_file:\n      - path: ./caddy.env\n        required: false\n"
+assert needle in text
+text = text.replace(needle, "    env_file:\n      - path: ./caddy.env\n        required: true\n", 1)
+text += "\nx-defaults:\n  caddy:\n    env_file:\n      - path: ./caddy.env\n        required: false\n"
+path.write_text(text)
+PY
+expect_result "an unused extension does not satisfy the env_file rule" 1 \
+  "does not declare one optional env_file item for caddy.env" --no-image
+reset_fixtures
+
+# A digest pin under an unused extension must not satisfy the image rule.
+python3 - "$scratch/docker-compose.yml" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+needle = "    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\n"
+assert needle in text
+text = text.replace(needle, "    image: caddy:2.11.9-alpine\n", 1)
+text += "\nx-images:\n  image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\n"
+path.write_text(text)
+PY
+expect_result "an unused extension does not satisfy the digest pin" 1 \
+  "does not pin its image by digest (@sha256:)" --no-image
+reset_fixtures
+
+# The default render must still contain privacyIDEA with its exact mapping: a
+# service moved under the tls profile disappears from it, and an empty check
+# must not pass.
+mutate_compose "  pi:\n" "  pi:\n    profiles: [\"tls\"]\n"
+expect_result "a profile-gated privacyIDEA service is refused" 1 \
+  "no privacyIDEA service ('pi' or 'privacyidea') is rendered" --no-image
+reset_fixtures
+
+# The proxy must be gated by exactly tls: a second profile would start it
+# without the admission path.
+mutate_compose '    profiles: ["tls"]\n' '    profiles: ["tls", "extra"]\n'
+expect_result "a proxy with a second profile is refused" 1 \
+  "service 'caddy' is not gated by exactly the tls profile" --no-image
+reset_fixtures
+
 mutate_compose "    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0\n" \
   "    image: caddy:2.11.9-alpine\n"
 expect_result "an unpinned proxy image is refused" 1 \

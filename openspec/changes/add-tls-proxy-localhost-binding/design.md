@@ -54,10 +54,16 @@ even for local-only startup since pi always joins. Two causes remain
 after the pool fix — a second copy of this stack on the host (two
 checkouts or worktrees) and a host network already on
 `10.95.0.0/24` — and both fail the daemon with `invalid pool request:
-Pool overlaps with other one on this address space`. On conflict stop,
-replace the IPAM list (2.25+ `!override`) and static address together,
-update trust before admitting traffic, and document the error, both
-causes and that ordered remedy for the operator. Never widen trust to a
+Pool overlaps with other one on this address space`. On conflict the
+ordered remedy, which the documentation carries, is: revoke the old
+grant and read it back before releasing the address; `docker compose
+--profile tls down` (the bridge cannot be removed while pi is attached,
+and a renumber may stop the whole project); replace the IPAM list (2.25+
+`!override`), the dynamic range and the static address together; recreate
+under isolation; verify the actual new address is held by the proxy alone;
+then grant that address and run the client check with ingress closed. A
+second simultaneous stack needs its own subnet and its own host ports,
+because both instances cannot publish host 8080. Never widen trust to a
 subnet.
 
 ## One site, one issuer
@@ -115,11 +121,18 @@ only when that check passes, and revoke the grant just added if it
 fails. Keep access closed when attribution collapses to a proxy or
 gateway, and restrict who may change the network attachment. The
 upstream restriction that keeps ingress closed must exist before the
-proxy's first start — host firewall rules, a security group, or a
-router ACL that admits only the operator's validation traffic and the
-issuer's challenge path, and nothing else — because the first start
-publishes host 80 and 443, and a policy naming the proxy address could
-match before any check runs. Compose never writes this setting.
+proxy's first start, because the first start publishes host 80 and 443
+and a policy naming the proxy address could match before any check runs.
+It must demonstrably filter Docker-published traffic: a host firewall
+such as UFW does not, because Docker diverts published traffic through
+the `nat` table ahead of the `INPUT`/`OUTPUT` chains UFW uses, so the
+documented options are rules in Docker's own `DOCKER-USER` chain or an
+ACL/security group upstream of the host
+([Docker and UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw),
+fetched 2026-12-14). The restriction is split by port — TCP 80 only from
+the issuer's HTTP-01 challenge path, TCP 443 only from the validation
+client — and the operator confirms it from a client that must be refused
+before granting anything. Compose never writes this setting.
 
 Before retiring, renumbering or reassigning the address remove its
 grant, preserving previous entries (clear the field if previously

@@ -10,14 +10,16 @@
 # capability drop with no capability addition, and the privacyIDEA service the
 # same readiness probe as the image. The privacyIDEA service must publish exactly
 # one TCP mapping, `127.0.0.1:8080->8080/tcp`; the root file is also rendered with
-# no profile, which must omit the profile-gated proxy and any TLS host port, and
-# with the `tls` profile named, which must render the proxy with exactly host
-# 80->8080 and 443->8443. From the compose source it asserts that the proxy's
-# `env_file` has one item whose path is `./caddy.env` and whose `required` is
-# false on that same item (block or inline form), and that its image is
-# digest-pinned, because a render resolves a service env_file into environment
-# values. The image's HEALTHCHECK metadata is then compared with the rendered
-# compose probe after normalising inspect durations.
+# no profile, which must omit the profile-gated proxy and any TLS host port while
+# still rendering that privacyIDEA service, and with the `tls` profile named,
+# which must render the proxy with exactly host 80->8080 and 443->8443. From the
+# compose source, parsed as YAML and read only at the real `services.caddy`
+# mapping, one `env_file` item must pair path `./caddy.env` with
+# `required: false` (block or flow form), the image must be digest-pinned and the
+# declared `profiles` must be exactly `[tls]`, because a render resolves a
+# service env_file into environment values. The image's HEALTHCHECK metadata is
+# then compared with the rendered compose probe after normalising inspect
+# durations.
 #
 # A candidate it cannot classify, an inventory error, a render error, a missing
 # expected service and every policy violation exit non-zero. Output names the
@@ -368,10 +370,11 @@ check_readiness() {
 check_exposure() {
   local file="$1"
   local rendered="$2"
-  local service mapping
+  local service mapping found=0
 
   for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
     is_privacyidea_service "$file" "$service" || continue
+    found=1
     mapping="$(jq -r --arg svc "$service" '
       (.services[$svc].ports // [])
       | map("\(.host_ip // "0.0.0.0"):\(.published // "-")->\(.target // "-")/\(.protocol // "tcp")")
@@ -382,6 +385,9 @@ check_exposure() {
       pass
     fi
   done
+  if [ "$found" -eq 0 ]; then
+    fail "$file: no privacyIDEA service ('pi' or 'privacyidea') is rendered, so its publish cannot be checked"
+  fi
 }
 
 # The proxy may publish only its client-facing pair, as exact mappings.
@@ -402,10 +408,11 @@ check_proxy_ports() {
   fi
 }
 
-# The default stack must not include the profile-gated proxy and must not
-# publish a TLS host port, so a removed profile cannot pass by leaking the
-# proxy into the default render.
-check_proxy_absent() {
+# The default stack must omit the profile-gated proxy, publish no TLS host port,
+# and still render the privacyIDEA service with its exact mapping. That last part
+# is what catches a service the change moved under the profile: without it, a
+# profile-gated `pi` merely disappears from this render and an empty check passes.
+check_default_render() {
   local file="$1"
   local rendered="$2"
   local tls_ports
@@ -421,36 +428,77 @@ check_proxy_absent() {
   else
     pass
   fi
+  check_exposure "$file" "$rendered"
 }
 
 # The declaration is asserted from the compose source: a render resolves a
 # service env_file into environment values and never exposes the reference, and
 # `config --no-env-resolution` does not exist at this floor (v2.24.0 exits 16
-# `unknown flag`). The env_file value is parsed structurally, so `path` and
-# `required` must sit on the same list item, and the inline flow form the
-# design allows is accepted beside the block list form.
+# `unknown flag`). The file is parsed as YAML and only the real `services.caddy`
+# mapping is read, so a same-named block under an unused extension cannot shadow
+# it; `path` and `required` must sit on the same list item, in block or flow
+# form, and the profile list must be exactly `tls`.
 check_declaration() {
   local file="$1"
-  local result env_status image_status
+  local result env_status image_status profile_status
 
   result="$(python3 - "$repo_root/$file" <<'DECLPY'
 import re
 import sys
 
 
-def unquote(value):
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1]
-    return value
+def strip_comment(line):
+    out = []
+    quote = None
+    prev = ""
+    for char in line:
+        if quote:
+            out.append(char)
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+            out.append(char)
+        elif char == "#" and prev in ("", " ", "\t"):
+            break
+        else:
+            out.append(char)
+        prev = char
+    return "".join(out).rstrip()
+
+
+def brackets(text):
+    depth, quote = 0, None
+    for char in text:
+        if quote:
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+    return depth
 
 
 def split_top(text):
-    parts, depth, current = [], 0, ""
+    parts, depth, quote, current = [], 0, None, ""
     for char in text:
-        if char in "{[":
+        if quote:
+            current += char
+            if char == quote:
+                quote = None
+            continue
+        if char in "'\"":
+            quote = char
+            current += char
+            continue
+        if char in "[{":
             depth += 1
-        elif char in "}]":
+        elif char in "]}":
             depth -= 1
         if char == "," and depth == 0:
             parts.append(current)
@@ -462,83 +510,144 @@ def split_top(text):
     return parts
 
 
-def parse_item(text):
-    item = {}
+def unquote(text):
     text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    return text
+
+
+def flow(text):
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]"):
+        body = text[1:-1]
+        return [flow(part) for part in split_top(body)] if body.strip() else []
     if text.startswith("{") and text.endswith("}"):
-        text = text[1:-1]
-    for pair in split_top(text):
-        if ":" in pair:
-            key, value = pair.split(":", 1)
-            item[key.strip()] = unquote(value)
-    return item
+        body = text[1:-1]
+        out = {}
+        if not body.strip():
+            return out
+        for part in split_top(body):
+            key, sep, value = part.partition(":")
+            if sep:
+                out[unquote(key)] = flow(value)
+        return out
+    return unquote(text)
 
 
-def parse_block(lines):
-    items, current = [], None
-    for line in lines:
+class Parser:
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.index = 0
+
+    def node(self, indent):
+        if self.index >= len(self.tokens):
+            return None
+        current = self.tokens[self.index][0]
+        if self.tokens[self.index][1].startswith("-"):
+            return self.sequence(current)
+        return self.mapping(current)
+
+    def mapping(self, indent):
+        out = {}
+        while self.index < len(self.tokens):
+            level, text = self.tokens[self.index]
+            if level < indent:
+                break
+            if level > indent:
+                self.index += 1
+                continue
+            if text.startswith("-"):
+                break
+            key, sep, rest = text.partition(":")
+            if not sep:
+                self.index += 1
+                continue
+            key, rest = key.strip(), rest.strip()
+            self.index += 1
+            if rest:
+                out[key] = self.value(rest)
+                continue
+            if self.index < len(self.tokens):
+                nlevel, ntext = self.tokens[self.index]
+                if nlevel > indent or (nlevel == indent and ntext.startswith("-")):
+                    out[key] = self.node(nlevel)
+                    continue
+            out[key] = None
+        return out
+
+    def sequence(self, indent):
+        out = []
+        while self.index < len(self.tokens):
+            level, text = self.tokens[self.index]
+            if level != indent or not text.startswith("-"):
+                break
+            rest = text[1:].strip()
+            if not rest:
+                self.index += 1
+                if self.index < len(self.tokens) and self.tokens[self.index][0] > indent:
+                    out.append(self.node(self.tokens[self.index][0]))
+                else:
+                    out.append(None)
+                continue
+            if re.match(r"^[^\s\[\]{},'\"]+\s*:", rest) and not rest.startswith(("{", "[")):
+                self.tokens[self.index] = [indent + 2, rest]
+                out.append(self.mapping(indent + 2))
+                continue
+            out.append(self.value(rest))
+            self.index += 1
+        return out
+
+    def value(self, text):
+        text = text.strip()
+        if text[:1] in "[{":
+            while brackets(text) > 0 and self.index < len(self.tokens):
+                text += " " + self.tokens[self.index][1]
+                self.index += 1
+            return flow(text)
+        return unquote(text)
+
+
+def parse(text):
+    tokens = []
+    for raw in text.splitlines():
+        line = strip_comment(raw.replace("\t", "  "))
         if not line.strip():
             continue
-        if re.match(r"^    \S", line):
-            break
-        match = re.match(r"^\s*- (.*)$", line)
-        if match:
-            current = {}
-            items.append(current)
-            rest = match.group(1).strip()
-            if rest:
-                current.update(parse_item(rest))
-            continue
-        match = re.match(r"^\s+([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$", line)
-        if match and current is not None:
-            current[match.group(1)] = unquote(match.group(2))
-    return items
+        tokens.append([len(line) - len(line.lstrip(" ")), line.strip()])
+    return Parser(tokens).node(0)
 
 
 def main():
     try:
-        lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+        data = parse(open(sys.argv[1], encoding="utf-8").read())
     except OSError:
         print("service=missing")
         return
-    start = None
-    for index, line in enumerate(lines):
-        if re.match(r"^  caddy:\s*$", line):
-            start = index
-            break
-    if start is None:
+    services = data.get("services") if isinstance(data, dict) else None
+    caddy = services.get("caddy") if isinstance(services, dict) else None
+    if not isinstance(caddy, dict):
         print("service=missing")
         return
-    block = []
-    for line in lines[start + 1:]:
-        if re.match(r"^  \S", line):
-            break
-        block.append(line)
 
-    items = None
-    for index, line in enumerate(block):
-        match = re.match(r"^    env_file:\s*(.*)$", line)
-        if not match:
-            continue
-        rest = match.group(1).strip()
-        if rest.startswith("["):
-            if rest.endswith("]"):
-                items = [parse_item(part) for part in split_top(rest[1:-1])]
-        else:
-            items = parse_block(block[index + 1:])
-        break
+    items = caddy.get("env_file")
+    matches = [
+        item for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict)
+        and item.get("path") == "./caddy.env"
+        and str(item.get("required")).lower() == "false"
+    ]
+    env_ok = len(matches) == 1
 
-    env_ok = False
-    if items:
-        matching = [item for item in items if item.get("path") == "./caddy.env"]
-        env_ok = len(matching) == 1 and matching[0].get("required") == "false"
+    image = caddy.get("image")
+    image_ok = isinstance(image, str) and bool(re.search(r"@sha256:[0-9a-f]{64}$", image))
 
-    image_ok = any(
-        re.match(r"^\s+image:\s*\S+@sha256:[0-9a-f]{64}\s*$", line)
-        for line in block
-    )
+    profiles = caddy.get("profiles")
+    profiles_ok = profiles == ["tls"]
+
     print("env_file=" + ("ok" if env_ok else "bad"))
     print("image=" + ("ok" if image_ok else "bad"))
+    print("profiles=" + ("ok" if profiles_ok else "bad"))
 
 
 main()
@@ -551,6 +660,7 @@ DECLPY
   fi
   env_status="$(printf '%s\n' "$result" | sed -n 's/^env_file=//p')"
   image_status="$(printf '%s\n' "$result" | sed -n 's/^image=//p')"
+  profile_status="$(printf '%s\n' "$result" | sed -n 's/^profiles=//p')"
   if [ "$env_status" = "ok" ]; then
     pass
   else
@@ -560,6 +670,11 @@ DECLPY
     pass
   else
     fail "$file: service 'caddy' does not pin its image by digest (@sha256:)"
+  fi
+  if [ "$profile_status" = "ok" ]; then
+    pass
+  else
+    fail "$file: service 'caddy' is not gated by exactly the tls profile"
   fi
 }
 
@@ -620,7 +735,7 @@ done
 # TLS host port; a removed profile would otherwise pass.
 default_rendered="$work_dir/docker-compose.yml.default.json"
 if render "$proxy_file" "$default_rendered" ""; then
-  check_proxy_absent "$proxy_file" "$default_rendered"
+  check_default_render "$proxy_file" "$default_rendered"
 fi
 
 # The named tls profile must render the proxy with its exact pair, so a renamed

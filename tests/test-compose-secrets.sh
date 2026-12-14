@@ -185,8 +185,8 @@ check_secret_files() {
 
 # Compare one grant's rendered target. Compose renders the implicit default
 # target explicitly from 2.26 on; 2.24 omits the key for the same grant, so an
-# absent target means `/run/secrets/<source>` and is accepted, while a present
-# non-string or different target is a failure, never a reason
+# absent `target` key means `/run/secrets/<source>` and is accepted, while a
+# present null, empty, non-string or different target is a failure
 # to fall back to the default path.
 expect_grant_target() {
   local file="$1"
@@ -195,10 +195,12 @@ expect_grant_target() {
   local source="$4"
 
   if ! jq -e --arg svc "$service" --arg src "$source" --arg expected "/run/secrets/$source" '
-    [.services[$svc].secrets[]? | select(.source == $src) | .target] as $targets
-    | ($targets | length) == 1
-      and (($targets[0] == null)
-           or (($targets[0] | type) == "string" and $targets[0] == $expected))
+    [.services[$svc].secrets[]? | select(.source == $src)] as $grants
+    | ($grants | length) == 1
+      and (
+        (($grants[0] | has("target")) | not)
+        or (($grants[0].target | type) == "string" and $grants[0].target == $expected)
+      )
   ' "$rendered" >/dev/null 2>&1; then
     fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
     return 1
@@ -409,6 +411,11 @@ check_diagnostics() {
   else
     fail "an absent rendered target was rejected instead of treated as '/run/secrets/pi_admin_password'"
   fi
+
+  printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password","target":null}],"environment":{}}}}' >"$tmp/null.json"
+  expect_exact_failure "a grant with a null rendered target" \
+    "$tmp/null.json: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'" \
+    expect_grant_target "$tmp/null.json" "$tmp/null.json" pi pi_admin_password
 
   printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password","target":12}],"environment":{}}}}' >"$tmp/nonstring.json"
   expect_exact_failure "a grant with a non-string rendered target" \

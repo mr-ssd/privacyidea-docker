@@ -101,7 +101,7 @@ The `!override` tag replaces rather than appends only from **Compose 2.25**. Com
 
 The stack ships an optional TLS-terminating proxy, gated by the `tls` Compose profile, so remote clients reach privacyIDEA over HTTPS while `pi` stays on loopback. It publishes host ports 80 and 443, forwards to `pi:8080` over a dedicated compose network (`tls_proxy`, `10.95.0.0/24`, fixed address `10.95.0.2`), and runs with every capability dropped (`cap_drop: ["ALL"]`, no `cap_add`) and `no-new-privileges`. Nothing is published in plaintext.
 
-**Isolate before you start.** The proxy's first start publishes host 80 and 443, before any admission check can run, and a policy that names `10.95.0.2` can match from that moment. Put an upstream restriction in place first — host firewall rules, a security group or a router ACL — that admits only your validation client and the issuer's HTTP challenge path, and keep general ingress closed until the admission steps below pass.
+**Isolate before you start.** The proxy's first start publishes host 80 and 443, before any admission check can run, and a policy that names `10.95.0.2` can match from that moment. A host firewall such as UFW does not isolate it: Docker routes published traffic in the `nat` table, ahead of the `INPUT` and `OUTPUT` chains UFW uses, so published ports bypass it ([Docker and UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)). Use a restriction that demonstrably filters Docker-published traffic — rules in Docker's own `DOCKER-USER` chain, or an ACL or security group upstream of the host — and split it by port: allow TCP 80 only from the issuer's HTTP-01 challenge path, and TCP 443 only from your validation client. Confirm it before you grant anything, from a host that must be refused: it must reach neither port. Lift the 443 restriction only after the admission steps below pass.
 
 Copy the tracked template to the git-ignored `caddy.env` and fill in the three operator values:
 
@@ -129,7 +129,7 @@ Start the profile, and set the public base URL so links leaving privacyIDEA use 
 COMPOSE_PROFILES=tls PI_BASE_URL=https://pi.example.com docker compose up -d caddy
 ```
 
-Name `caddy` explicitly: Compose starts its declared dependency `pi`, and the profile's other services (`wp`, `wp-db`) are left alone instead of being started for a TLS deployment. Publishing host 80 and 443 needs a rootful daemon — a rootless daemon refuses privileged host ports (`ip_unprivileged_port_start=1024`) — so on a rootless host remap both host ports (for example `8080:8080` and `8443:8443`), accepting that the redirect still advertises the canonical `https://<site>/` origin and therefore points at whatever you published on 443.
+Name `caddy` explicitly: Compose starts its declared dependency `pi`, and the profile's other services (`wp`, `wp-db`) are left alone instead of being started for a TLS deployment. Publishing host 80 and 443 needs a rootful daemon — a rootless daemon refuses privileged host ports (`ip_unprivileged_port_start=1024`) — so on a rootless host remap both host ports to free ones: host 8080 is already `pi`'s loopback publish and cannot be reused, so use something like `8088:8080` and `8444:8443`. A rootless host cannot serve the canonical `https://<site>/` redirect, or a public ACME challenge, without an external front end on the standard ports.
 
 `pi` still publishes `127.0.0.1:8080` only. The proxy serves HTTPS only: a request for the configured site name on port 80 answers `308` to `https://<site name>/…` with no internal port, and a request with any other `Host` is redirected to that host's own HTTPS origin and never forwarded to privacyIDEA. A failed public issuance fails the TLS handshake — there is no fallback to the local CA and no plaintext service.
 
@@ -145,7 +145,17 @@ The site name is limited to **239 characters** even though DNS allows 253: the p
 
 #### The range can collide
 
-`tls_proxy` uses `10.95.0.0/24` with the dynamic range `10.95.0.128/25` and the proxy fixed at `10.95.0.2`. Two copies of this stack on one host (two checkouts or worktrees), or a host network already using that subnet, make the second start fail with the daemon's `invalid pool request: Pool overlaps with other one on this address space` — including a plain `make run`, because `pi` joins the network even with the profile inactive. Resolve it in order: stop the stack; change the subnet, `ip_range` and the fixed address together in `docker-compose.yml`; update `Override Authorization Clients` to the new fixed address before admitting traffic; recreate the stack.
+`tls_proxy` uses `10.95.0.0/24` with the dynamic range `10.95.0.128/25` and the proxy fixed at `10.95.0.2`. Two copies of this stack on one host (two checkouts or worktrees), or a host network already using that subnet, make the second start fail with the daemon's `invalid pool request: Pool overlaps with other one on this address space` — including a plain `make run`, because `pi` joins the network even with the profile inactive.
+
+Renumbering an existing project, in this order:
+
+1. If the proxy was admitted, remove its entry from `Override Authorization Clients` and read the saved configuration back to confirm nothing grants the old address before you release it — the same read-back a failed admission check needs.
+2. Remove the project's old bridge as well as its containers: `docker compose --profile tls down`. The bridge cannot be removed while `pi` is attached, so removing only the proxy is not enough for a renumber; this step stops the whole project, which is acceptable for a renumber.
+3. Change the subnet, `ip_range` and the fixed address together in `docker-compose.yml`, then recreate the stack with general ingress still closed by the restriction above.
+4. Verify the actual new address on the recreated network: the proxy alone holds it, and no other endpoint does (admission step 1).
+5. Add the new address to `Override Authorization Clients` and run the client check under isolation; open general ingress only after it passes (admission steps 2–4).
+
+To run a second stack beside the first instead of renumbering, give it its own subnet **and its own host ports**: its `pi` cannot also publish host 8080, so give it a different loopback port (for example `127.0.0.1:8088:8080`), and its proxy different host ports. Two instances cannot both publish host 8080, and only one can own the standard 80/443 pair.
 
 #### Admission: verify before you admit traffic
 
@@ -153,7 +163,7 @@ The proxy terminates TLS, so privacyIDEA attributes a proxied request to the pro
 
 1. **Network and address** — only privacyIDEA and the proxy are attached to `tls_proxy`, and the proxy alone holds `10.95.0.2`. Inspect the project network and compare the endpoint IDs and addresses; `docker compose ps` shows published ports, not bridge ownership. Restrict who may attach a container to the network: any other container on it can take part in the traffic.
 2. **The grant** — add `10.95.0.2` to **Override Authorization Clients** as described below, without dropping entries that were already there.
-3. **The client check** — from an allowed test client, confirm the effective policy and the audit address you expect. If either collapses to the proxy or to a gateway address, revoke the grant just added and keep general ingress closed until client-source preservation is restored; that is not a success.
+3. **The client check** — from an allowed test client, confirm the effective policy and the audit address you expect. Any other result revokes the grant just added: the proxy or a gateway address, an unexpected policy even with the right audit address, a third address, or an inconclusive answer. Remove the entry, read the saved configuration back to confirm it no longer grants `10.95.0.2`, and keep general ingress closed until the check produces the expected result.
 4. **Open ingress** — only after step 3 passes, relax the upstream restriction to your intended clients.
 
 #### Override Authorization Clients

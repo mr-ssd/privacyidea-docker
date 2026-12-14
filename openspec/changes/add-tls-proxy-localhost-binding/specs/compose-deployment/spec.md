@@ -291,6 +291,25 @@ privacyIDEA keeps its membership of the project network in every profile state, 
 
 ## MODIFIED Requirements
 
+### Requirement: The compose secret contract check compares rendered references exactly
+The declared compose secret contract check SHALL compare each rendered secret reference to its expected form exactly, in the checker rather than after a shell capture removes trailing line feeds, so that a target or a variable value differing in any trailing character fails the check. An omitted target key SHALL be accepted as the implicit default `/run/secrets/<source>`; a target that is present but null, empty or not a string SHALL fail.
+
+#### Scenario: A grant target ends in a line feed
+- **WHEN** an operator-facing compose file grants a secret at a target ending in a line feed
+- **THEN** the declared check exits non-zero and names the file, the service and the grant
+
+#### Scenario: A secret file variable ends in a line feed
+- **WHEN** an operator-facing compose file sets a secret file variable to a value ending in a line feed
+- **THEN** the declared check exits non-zero and names the file, the service and the variable
+
+#### Scenario: A grant renders no target
+- **WHEN** a grant in an operator-facing compose file omits the target key, as Compose 2.24 renders the implicit default
+- **THEN** the declared check accepts it as `/run/secrets/<source>` and passes
+
+#### Scenario: A grant target is null or not a string
+- **WHEN** a grant in an operator-facing compose file renders a null or a non-string target
+- **THEN** the declared check exits non-zero and names the file, the service and the grant
+
 ### Requirement: The compose hardening check enforces the service policy
 The check SHALL render each required compose file and SHALL fail closed, naming the path, the service where applicable and the failed rule, on a render error, a missing service the policy names, or any service that violates the escalation, capability, logging, readiness or exposure requirements. Pull-request CI SHALL run it.
 
