@@ -1,0 +1,136 @@
+# Proposal
+
+## Why
+
+The repository ships no backup or restore tooling: `AGENTS.md` Persistence states it plainly — "volume deletion destroys the database and keys with no recovery path in-repo". The image persists state in the `/data/privacyidea` volume (the SQLite database at `${PI_DATA_DIR}/privacyidea.db` by default, or an external database through `PI_DB_*`) and the encryption and audit keys in `${PI_DATA_DIR}/keys/`. A lost volume, a failed host or a bad migration therefore ends in total data loss: tokens encrypted with a lost enckey are permanently unusable, and SMIT-91's canary can only detect that loss, not undo it.
+
+An operator who cannot recover a deployment has to reconstruct it by hand from a database dump and a key directory that the repository never tells them to keep together. This change makes that recovery a documented, tested operation.
+
+## What Changes
+
+- Add `scripts/backup.sh`: writes one `tar.gz` archive under `backups/` that holds the database (the SQLite file, or a logical dump for an external database), `keys/encfile`, `keys/private.pem`, `keys/public.pem`, the `.privacyidea_initialized` bootstrap marker, and the application secret files the archive needs to be restorable (`secrets/pi_secret_key`, `secrets/pi_pepper`, and `secrets/pi_db_password` when the stack uses an external database). A `MANIFEST` member records a format version, the database vendor, the creation time, the privacyIDEA version and a SHA-256 for every member.
+- Add `scripts/restore.sh`: verifies the archive and every checksum into a staging directory, then installs the archived database, keys, marker and secret files as one unit, and refuses to replace a differing key file unless explicitly forced.
+- Add `--encrypt` to the backup and transparent `.age` decryption to the restore, for unattended cron runs, with `age` as an operator-provided host tool.
+- Add `make backup` / `make restore FILE=<archive>` targets and document the whole operation.
+- Exclude `backups/` in `.gitignore` and `.dockerignore`, because an archive holding a database and its keys must never enter version control or the image build context.
+- Add `tests/test-backup-restore.sh` and run it from the existing `Test amd64` / `Test arm64` matrix job, declared as a `checks:` entry.
+
+## Decisions the proposal takes
+
+These settle triage findings F2, F4, F6, F7 and F8. Each is a decision the maintainer can override at Proposal Review; none is left open.
+
+| # | Decision | Reason |
+|---|---|---|
+| D1 (F4) | The delta lives in a **new capability `backup-restore`**, not in `compose-deployment`. | `compose-deployment` owns secret *delivery* (no plaintext in compose, idempotent generation, rotation). Backup and restore is a durable operator capability with its own triggers, its own artifacts and its own failure modes; extending the delivery capability would mix two contracts that evolve independently. |
+| D2 (F2) | The archive **contains the application secret files by default**: `secrets/pi_secret_key` and `secrets/pi_pepper`, plus `secrets/pi_db_password` when the stack uses an external database. There is no opt-out flag. `secrets/pi_admin_password` is **not** archived, because the admin and its pepper-bound password live in the restored database and the file adds a secret without adding recovery. | A database restored without `PI_SECRET_KEY` and `PI_PEPPER` is not a working deployment: values encrypted with the application secret and the admin password hashed with the pepper cannot be recovered from the database alone. The issue's own rationale ("the DB is useless without the keys") applies to these files as well. The archive is therefore as sensitive as the deployment, which the documentation states and which `--encrypt` addresses. The files are read from the host, not from a `docker exec` environment, because `*_FILE` values are resolved by the entrypoint and never exported to an exec shell. |
+| D3 (F6) | Restore prerequisites: the **application service is stopped** (both scripts refuse while it runs), an **external database service is running** (the scripts refuse and name the command that starts it), and restore targets a **fresh or operator-owned data volume**. The **bootstrap marker is archived and restored**, so a restored deployment does not re-run bootstrap. The **canary row is never written or deleted** by restore — it lives in the restored database. | `configure_privacyidea.sh:229–245` refuses to regenerate keys when an external database already holds privacyIDEA data, so keys must be in place before the first post-restore start; restore therefore writes keys and database together. Without the marker the restored deployment would re-run `pi-manage admin add` and `create_tables` over the restored database, resetting the admin password and re-deriving state the archive already holds. A volume that `nobody` cannot write fails startup (`AGENTS.md` Persistence), so a fresh volume — which inherits the image's ownership — is the supported target and the scripts check writability before writing. |
+| D4 (F5) | A differing on-disk key file is a **refusal with a warning**, cleared only by an explicit force flag. The archive-versus-installed comparison decides that refusal; the **key-versus-database question is delegated to the existing canary detector** (`enckey-canary.py verify`), which restore runs against the restored state before it reports success. | Two comparisons, two questions: "is this the same file the archive holds" is a byte comparison, while "does this key decrypt this database" is exactly what SMIT-91's canary answers, and a second implementation of it would be a second source of truth that could disagree with startup. Restore never deletes the canary: deleting it is the one action `README.md:255–257` forbids, because the next start would record a wrong key as the baseline. The runbook restates the existing recovery rule ("restore the key volume that belongs to this database") as "restore the archive that holds both", so the two documents agree. |
+| D5 (F7) | Database matrix: **`sqlite`, `mariadb`, `mysql`, `postgresql`**. External databases are dumped and loaded through the **database server's own client** with `docker compose exec` into the stack's database service, so the image needs no client and gains no package. Credentials come from the **stack's own secret file** for its database password, resolved through the rendered compose configuration, never from the command line. The stack is read from `PI_COMPOSE_FILE` (default `docker-compose.yml`), and the vendor, database service, data volume and password file are taken from that rendered configuration instead of being hardcoded. | The repository's own `docker-compose.yml` runs **MariaDB** (`pi-db`), so an "SQLite only" tool would not back up the stack the repository ships. The server image always carries `mysqldump`/`mysql` and `pg_dump`/`psql`, which also makes the PostgreSQL example stack reachable without a new dependency. Reading the rendered stack keeps one source of truth and lets `example/docker-compose-posgresql.yml`, whose services and secret ids differ, be used by pointing `PI_COMPOSE_FILE` at it. Dumping through the server's client is the narrowest path that keeps credentials out of the archive and out of argv. |
+| D6 (F8) | `age` is an **operator-provided host prerequisite**, required only by `--encrypt` and by restores of a `.age` archive. It is not installed in the image and not added to the repository's dependency set. The recipient (and the identity file for a restore) are operator values, not repository credentials. | Encryption is a host-side archive operation; putting `age` in the image would add a package to every deployment for a feature used by a cron job on the operator's host. The dependency audit therefore records no new repository dependency, and the failure mode is fail-closed: `--encrypt` without a usable `age` and a recipient writes no archive and exits non-zero. |
+| D7 | Archive format is `backups/privacyidea-backup-<UTC timestamp>.tar.gz` (`+.age` when encrypted) with a `MANIFEST` whose `format` is `1`; an unknown format version, a missing member or a checksum mismatch is refused. Restore extracts to a staging directory outside the volume, verifies, and only then writes. | A restore that half-applies leaves a deployment whose database and keys disagree, which is the failure this tool exists to prevent. Staging plus checksums is the smallest mechanism that makes "verify before write" possible, and the format version is what lets a later change read an old archive instead of guessing. |
+
+**Deliberately not included** (mechanism the issue does not ask for): an automatic pre-restore safety copy, a retention or scheduling policy, restoration of TLS material under `/etc/privacyidea`, and any cross-stack import of an archive from another deployment. Each is either the operator's call or a separate change; the runbook tells the operator to take a backup before restoring rather than the script doing it.
+
+## Capabilities
+
+### New Capabilities
+
+- `backup-restore`: capturing a deployment's database, key material and required secret files into one verified archive, and restoring that archive into a deployment that then serves with the archived data.
+
+### Modified Capabilities
+
+None. `compose-deployment` keeps owning secret delivery; `container-startup` keeps owning the canary, which this change reuses without changing.
+
+## Impact
+
+**User-visible impact.** An operator gains `make backup` and `make restore FILE=<archive>`. After a volume loss or host failure the deployment can be brought back with its tokens intact instead of being rebuilt. `make backup` refuses while the application is running, so it never captures a half-written SQLite file. `make restore` is destructive by nature and fails closed: it verifies the archive before writing, refuses a differing key unless forced, refuses an archive built for a different database vendor, and refuses to run while the application is running. Nothing changes for a deployment that never runs either command: the image, its startup path and its configuration are untouched.
+
+**Security surface.** The change reads and writes the encryption key, the audit keypair, `PI_SECRET_KEY`, `PI_PEPPER` and the database password, and produces an archive that holds all of them. It adds a destructive restore path and an optional `age` host dependency. The Security trigger fires.
+
+**DevOps surface.** The change adds host scripts, Makefile targets, a `checks:` entry and a CI step. The DevOps trigger fires. No Dockerfile, compose, image-content or runtime-version change.
+
+**Risks and trade-offs.**
+
+- **A restore is destructive.** The archive is installed over the target database and keys. Mitigations are the stopped-application precondition, staging plus checksum verification, the force gate for a differing key, and a documented instruction to take a backup first. A mistaken restore of the wrong archive over a live deployment is the worst case; the refusal rules make it require an explicit forced run.
+- **The archive is as sensitive as the deployment.** Anyone holding it holds the tokens' keys and the application secrets. Files are written owner-only (`0600`) and the runbook requires `--encrypt` for any archive that leaves the host. The scripts never print a secret value.
+- **External dumps depend on the database server.** `docker compose exec` into the database service requires that service to run, and its client version to match the server. A stopped or unreachable database is a refusal with the reason, not a silently empty dump.
+- **`age` is not covered by CI.** The runner has no `age`, so CI asserts the fail-closed path (encryption requested without `age` writes nothing and exits non-zero) and the unencrypted round trip; the encrypted round trip is a documented manual verification.
+- **CI cost.** The new round trip starts, stops and restarts the image, so it is bounded by its own wall clock in the existing matrix job rather than the 120 s compose integration timeout.
+- **Rollback.** Revert this change's commits and redeploy. The image is unchanged, so the previous image keeps working; the only artifacts are host-side `backups/` archives (git-ignored) and whatever the operator restored. No database schema, configuration variable or startup path changes, so no migration or data rollback is needed. Removing the change removes the tool; it does not make a already-restored deployment unusable.
+
+## Affected paths
+
+Every path that reads the rule this change introduces, covered by a requirement or explicitly excluded.
+
+### Covered
+
+- `scripts/backup.sh` (new) — `backup-restore` "A backup archive holds the database, the keys and the required secret files", scenarios "SQLite deployment is backed up", "External-database deployment is backed up", "Backup refuses while the application runs", "Backup refuses when a required input is missing"; "Backups can be encrypted for unattended use", all three scenarios.
+- `scripts/restore.sh` (new) — "Restore verifies the archive before writing anything", all scenarios; "Restore installs the archived state without silently replacing a differing key", all scenarios; "A restored deployment serves with the archived data and keys", both scenarios.
+- `Makefile` — the two operator entry points: "make targets expose backup and restore", all scenarios.
+- `.gitignore`, `.dockerignore` — "Backup artifacts stay out of version control and the image build", scenario "Archive directory is ignored by git and by the build context".
+- `tests/test-backup-restore.sh` (new) — runtime evidence for the round trip and for the refusal paths: "SQLite deployment is backed up", "Restore installs the archived state...", "Restore verifies the archive before writing anything", "Encryption requested without age fails closed".
+- `openspec/config.yaml` — the `checks:` entry `backup-restore` and the refreshed `context:` read: "The backup and restore round trip is checked in pull-request CI".
+- `.github/workflows/ci.yml` — the step in the existing matrix job: same requirement.
+- `README.md` — operator runbook: prerequisites, the two commands, the archive contents, the vendor matrix, the refusal paths, the recovery relationship with the canary runbook, and the encryption prerequisite.
+- `AGENTS.md`, `CLAUDE.md` — repository map, command list and test list gain the scripts and the check: the same requirements, checked so the contributor descriptions do not drift.
+- `openspec/specs/backup-restore/spec.md` — created by archive from this change's delta.
+- `rootfs/usr/local/bin/enckey-canary.py` — read-only reuse of `verify` as the key-versus-database detector: "Restore installs the archived state...", scenario "Restore keeps the encryption-key canary consistent".
+- `rootfs/usr/local/bin/configure_privacyidea.sh` — read-only; its bootstrap marker and external-database key refusal are what the restore prerequisites are built on: "A restored deployment serves...", scenario "Restore preserves the bootstrap marker", and "Restore installs...", scenario "External database is restored".
+
+### Excluded
+
+- `docker-compose.yml`, `docker-compose-test.yml`, `example/docker-compose-posgresql.yml` — no compose change. The scripts read the rendered stack and add no service, volume, secret or variable to it; the postgres example is reachable through `PI_COMPOSE_FILE` without editing it.
+- `Dockerfile`, `structure-tests.yaml`, `prebuildfs/**` — the scripts run on the host, not in the image; `age` is a host prerequisite, so no package, file, permission or entrypoint assertion changes.
+- `rootfs/usr/local/bin/privacyidea_entrypoint.sh` — the restore does not hook startup; it delivers the state that startup already knows how to verify.
+- `run-tests.sh`, `tests/integration-provisioned-api.sh` — they assert a fresh successful startup and provisioning, which this change does not alter.
+- `.github/workflows/release.yml` — pull-request CI already runs the new check on both architectures against the same image, and the change alters no release automation; a merge still fires the existing edge publish, unchanged.
+- `docs/project-profile.md` — a dated snapshot of `main` at a fixed commit, refreshed separately from workflow changes.
+- `docs/release-runbook.md` — publication and promotion rules; no release behaviour changes.
+
+## Triage findings
+
+Every finding from the Coordinator's triage comment is answered. "Resolved" states the decision; where a decision is one of D1–D7 above, it is named.
+
+- **F1 — wrong key path.** *Resolved.* The premise in the issue is corrected: keys live under `$PI_DATA_DIR/keys/` → `/data/privacyidea/keys/` (`configure_privacyidea.sh:201–203`, `Dockerfile:54`, `AGENTS.md` Persistence), not `/etc/privacyidea/keys/`. The archive path `keys/` and every README statement use the real location. Consequence the proposal uses: for SQLite the database and the keys sit on the same volume, so a single volume restore brings both back; for an external database the archive is what re-unites the keys with a database living elsewhere.
+- **F2 — secrets are already file-backed.** *Resolved by D2.* Backup reads the host `secrets/` files rather than a `docker exec` environment, archives `pi_secret_key` and `pi_pepper` (and `pi_db_password` for an external database) by default with no opt-out, and excludes `pi_admin_password` because the restored database already holds the admin and its pepper-bound password. Security reviews the archive contents at this gate.
+- **F3 — `.gitignore`/`.dockerignore` item is mostly done.** *Resolved.* Only `backups/` is added to both files; the issue's "exclude `secrets/*`" is a no-op because `secrets/` is already ignored and already out of the build context, which the delta records as an existing fact rather than re-implementing.
+- **F4 — capability placement.** *Resolved by D1.* New capability `backup-restore` under `openspec/specs/backup-restore/`, with the affected-path list above.
+- **F5 — overlap with SMIT-91.** *Resolved by D4.* Restore reuses `enckey-canary.py verify` instead of adding a second key-versus-database comparison, never installs or deletes the canary row, and the runbook restates the existing "restore the key volume that belongs to this database" recovery as the archive that holds both, so the two documents do not contradict.
+- **F6 — restore prerequisites and marker semantics.** *Resolved by D3.* Application stopped (refused otherwise), external database running (refused otherwise), fresh or operator-owned volume, marker archived and restored so bootstrap does not re-run, canary untouched, keys written before the first post-restore start because `configure_privacyidea.sh:229–245` refuses to regenerate keys over existing external data.
+- **F7 — external-DB matrix.** *Resolved by D5.* Matrix is `sqlite`, `mariadb`, `mysql`, `postgresql`; dumps and loads run through the database server's own client via `docker compose exec` into the stack's database service; credentials come from the stack's rendered database-password secret file; no client is added to the image. The matrix is fixed here and is not expanded in Apply.
+- **F8 — `age`.** *Resolved by D6.* `age` is a host prerequisite for `--encrypt` and for restoring a `.age` archive, never an image or repository dependency; the fail-closed path is asserted in CI and the encrypted path is a documented manual verification.
+- **F9 — CI round-trip shape.** *Resolved.* `tests/test-backup-restore.sh` follows the bounded shape of `tests/test-enckey-canary.sh` (image from `IMAGE`, PID-prefixed containers and volumes, `trap` cleanup, 90 s bounded waits, its own wall clock, scenario-named failure output), reads `IMAGE` and does not build, and runs as a step in the existing `Test amd64` / `Test arm64` matrix job after the canary step. No new job.
+- **F10 — "smoke test passes" is an unobserved runtime assumption.** *Still open.* No working restore exists yet, so "a restored deployment answers readiness" has not been observed. `## Open questions` quotes the shortest probe and the task list does not rest on it: the round-trip task asserts only the archived and restored state (members, checksums, key files byte-identical, database contents, marker), and the readiness assertion is added as a task by `/openspec-update-change` once the Developer's observation exists. Proposal Review must not be entered before then.
+
+## Open questions
+
+- **F10 probe — restored deployment answers readiness (must be observed before Proposal Review).** The shortest probe settles it: create a fresh volume, start the image on it with fixed `PI_SECRET_KEY`/`PI_PEPPER` values and wait for `GET /healthz/readyz` to return `200` with `"status":"ready"`; stop it; copy `privacyidea.db`, `keys/` and `.privacyidea_initialized` out of that volume into a host directory; copy them into a second fresh volume; start the image again on the second volume with the same secret values and require the same readiness answer within 90 s.
+
+  ```bash
+  make build IMAGE=privacyidea IMAGE_TAG=test && make secrets
+  SRC=pi-probe-src DST=pi-probe-dst
+  docker volume create "$SRC" && docker volume create "$DST"
+  run_pi() { docker run -d --name "$1" -p 127.0.0.1::8080 \
+      -e PI_DB_VENDOR=sqlite -e PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key \
+      -e PI_PEPPER_FILE=/run/secrets/pi_pepper -e PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password \
+      -v "$1:/data/privacyidea" -v "$PWD/secrets:/run/secrets:ro" privacyidea:test; }
+  # 1. first deployment becomes ready, then stops
+  run_pi "$SRC" && curl -s http://127.0.0.1:$(docker port "$SRC" 8080/tcp | cut -d: -f2)/healthz/readyz
+  docker stop "$SRC"
+  # 2. capture exactly what a backup captures, and install it into the second volume
+  mkdir -p probe && docker run --rm -v "$SRC:/data/privacyidea" --entrypoint tar privacyidea:test \
+      -C /data/privacyidea -cf - privacyidea.db keys .privacyidea_initialized | tar -C probe -xf -
+  docker run --rm -v "$DST:/data/privacyidea" -v "$PWD/probe:/src:ro" --entrypoint sh \
+      privacyidea:test -c 'cp -a /src/. /data/privacyidea/'
+  # 3. the restored deployment answers readiness with the archived state
+  run_pi "$DST" && curl -s http://127.0.0.1:$(docker port "$DST" 8080/tcp | cut -d: -f2)/healthz/readyz
+  ```
+
+  The observation to quote in the task is the status code and body from step 3 (and, if it does not reach readiness, the container's exit status and log tail). In this probe the image is used directly with `*_FILE` secrets and a fresh volume, so it exercises the same state restore produces; the script differs only in verification, archive handling and the compose-driven vendor path for an external database.
+- **PostgreSQL evidence depth.** The matrix includes `postgresql`, but the repository's own stack is MariaDB. Whether CI runs a PostgreSQL scenario on amd64 in addition to the SQLite round trip (one extra bounded step) or PostgreSQL is covered by a quoted manual observation is left to Apply to propose from its measured wall clock; either way it is not silently dropped.
+
+## Dependency and budget statement
+
+No new repository dependency: the scripts use `docker compose`, `tar`, `sha256sum`, `sqlite3`-free access through the image's own Python, and the database server's existing client. `age` is an operator host prerequisite (D6), so the dependency audit's result is unchanged, and Security reviews the archive-and-secrets surface.
+
+Task budget: 9 tasks, inside the Standard ceiling of ~15. The vendor matrix (D5) and `age` (D6) were chosen so they fit; if the maintainer instead wants a per-vendor test matrix in CI plus `age` in the image, that is more than the Standard budget allows and the change must be re-sized before Apply rather than expanded here.
