@@ -108,10 +108,12 @@ expect_env_path() {
   local service="$3"
   local key="$4"
   local expected="$5"
-  local actual
 
-  actual="$(jq -r --arg svc "$service" --arg key "$key" '.services[$svc].environment[$key] // empty' "$rendered")"
-  if [ "$actual" != "$expected" ]; then
+  # Compared inside jq: a shell capture strips trailing line feeds and would
+  # accept a value that differs from the expected one only by them.
+  if ! jq -e --arg svc "$service" --arg key "$key" --arg expected "$expected" \
+    '(.services[$svc].environment // {}) | has($key) and .[$key] == $expected' \
+    "$rendered" >/dev/null 2>&1; then
     fail "$file: service '$service' variable '$key' should be '$expected', got a different value"
     return 1
   fi
@@ -155,7 +157,7 @@ check_grants() {
   local file="$1"
   local rendered="$2"
   local expected_grants="$3"
-  local service expected actual pair source target
+  local service expected actual pair source
 
   for service in $(jq -r '.services | keys | join(" ")' "$rendered"); do
     expected=""
@@ -169,8 +171,12 @@ check_grants() {
       continue
     fi
     for source in $expected; do
-      target="$(jq -r --arg svc "$service" --arg src "$source" '.services[$svc].secrets[]? | select(.source == $src) | .target // empty' "$rendered")"
-      if [ "$target" != "/run/secrets/$source" ]; then
+      # Exact comparison inside jq: a command substitution strips a trailing
+      # line feed and would accept a target that only differs in one.
+      if ! jq -e --arg svc "$service" --arg src "$source" --arg expected "/run/secrets/$source" \
+        '([.services[$svc].secrets[]? | select(.source == $src)] | length) == 1
+         and (([.services[$svc].secrets[]? | select(.source == $src) | (.target // ("/run/secrets/" + $src))] | .[0]) == $expected)' \
+        "$rendered" >/dev/null 2>&1; then
         fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
         continue
       fi
@@ -302,6 +308,42 @@ check_diagnostics() {
     fail "diagnostics: a whitespace-containing target was not reported"
   elif printf '%s' "$output" | grep -Eq "SYNTHETIC-MARKER|suffix"; then
     fail "diagnostics: a whitespace-containing target leaked into the failure output"
+  else
+    pass
+  fi
+
+  # A grant target whose only defect is a trailing line feed: the exact jq
+  # comparison must reject it, and the diagnostic must neither echo the rendered
+  # target nor the line feed it ends in.
+  sed "s|      - pi_admin_password\$|      - source: pi_admin_password\n        target: \"/run/secrets/pi_admin_password\\\\n\"|" \
+    "$repo_root/docker-compose.yml" >"$file"
+  if ! render "$file" "$rendered"; then
+    fail "diagnostics: the line-feed-target compose file did not render"
+    return
+  fi
+  output="$( ( check_grants "$file" "$rendered" "$grants" ) 2>&1 )"
+  if ! printf '%s' "$output" | grep -q "does not mount at"; then
+    fail "diagnostics: a grant target ending in a line feed was accepted"
+  elif ! printf '%s' "$output" | grep -q "pi_admin_password"; then
+    fail "diagnostics: a line-feed grant target failure did not name the grant"
+  elif printf '%s' "$output" | grep -q '^$'; then
+    fail "diagnostics: a line-feed grant target was printed in the failure output"
+  else
+    pass
+  fi
+
+  # The same defect on a *_FILE value.
+  sed "s|      - PI_PEPPER_FILE=/run/secrets/pi_pepper\$|      - \"PI_PEPPER_FILE=/run/secrets/pi_pepper\\\\n\"|" \
+    "$repo_root/docker-compose.yml" >"$file"
+  if ! render "$file" "$rendered"; then
+    fail "diagnostics: the line-feed-value compose file did not render"
+    return
+  fi
+  output="$( ( expect_env_path "$file" "$rendered" pi PI_PEPPER_FILE /run/secrets/pi_pepper ) 2>&1 )"
+  if ! printf '%s' "$output" | grep -q "PI_PEPPER_FILE"; then
+    fail "diagnostics: a secret file variable ending in a line feed was accepted"
+  elif printf '%s' "$output" | grep -q '^$'; then
+    fail "diagnostics: a line feed in a secret file variable was printed in the failure output"
   else
     pass
   fi
@@ -459,21 +501,187 @@ check_generation() {
   fi
   chmod 700 "$dir"
 
-  printf 'x' >"$dir/.pi_pepper.ABC123"
-  mkdir "$dir/.lock.ABC123"
-  mkdir "$dir/.lock.recover"
+  # Operator files whose names collide with the old temporary prefixes, and
+  # staging left behind by an interrupted run in the reserved location.
+  printf 'operator backup\n' >"$dir/.pi_pepper.operator-backup"
+  printf 'operator notes\n' >"$dir/.lock.operator-notes"
+  printf 'make notes\n' >"$dir/.make-notes"
   printf 'keep me\n' >"$dir/operator-note"
+  mkdir -p "$dir/.make"
+  printf 'x' >"$dir/.make/pi_secret_key.ABC123"
   if ! ( cd "$work" && make --no-print-directory -s cleanup-secrets ) >/dev/null 2>&1; then
     fail "make cleanup-secrets: failed"
   else
-    remaining="$(find "$dir" -mindepth 1 -not -name operator-note | wc -l)"
+    remaining="$(find "$dir" -mindepth 1 -maxdepth 1 \
+      -not -name operator-note \
+      -not -name .pi_pepper.operator-backup \
+      -not -name .lock.operator-notes \
+      -not -name .make-notes | wc -l)"
     if [ "$remaining" != "0" ]; then
       fail "make cleanup-secrets: $remaining artifact(s) remain under secrets/"
-    elif [ ! -f "$dir/operator-note" ]; then
-      fail "make cleanup-secrets: an unrelated file was deleted"
+    elif [ -e "$dir/.make" ]; then
+      fail "make cleanup-secrets: the reserved staging location was not removed"
+    elif [ ! -f "$dir/operator-note" ] || [ "$(cat "$dir/operator-note")" != "keep me" ]; then
+      fail "make cleanup-secrets: an unrelated operator file was deleted or changed"
+    elif [ ! -f "$dir/.pi_pepper.operator-backup" ] || [ "$(cat "$dir/.pi_pepper.operator-backup")" != "operator backup" ]; then
+      fail "make cleanup-secrets: an operator file with a secret-ID prefix was deleted or changed"
+    elif [ ! -f "$dir/.lock.operator-notes" ] || [ "$(cat "$dir/.lock.operator-notes")" != "operator notes" ]; then
+      fail "make cleanup-secrets: an operator file with a lock-name prefix was deleted or changed"
+    elif [ ! -f "$dir/.make-notes" ] || [ "$(cat "$dir/.make-notes")" != "make notes" ]; then
+      fail "make cleanup-secrets: an operator file whose name starts with the staging location was deleted or changed"
     else
       pass
     fi
+  fi
+}
+
+# A symlink or non-directory secret location, or the same at the reserved
+# staging location, is refused by both targets before anything is written or
+# deleted through it: the link and the files in its target stay unchanged.
+check_symlinked_locations() {
+  local work="$1"
+  local dir="$work/secrets"
+  local target="$work/target"
+  local recipe log
+
+  rm -rf "$dir" "$target"
+  mkdir -p "$target"
+  printf 'keep pepper\n' >"$target/pi_pepper"
+  printf 'keep db\n' >"$target/pi_db_password"
+  ln -s "$target" "$dir"
+
+  for recipe in secrets cleanup-secrets; do
+    log="$work/symlink-directory-$recipe.log"
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$log" 2>&1; then
+      fail "make $recipe: a symlinked secrets/ was accepted"
+    elif ! grep -q 'exists and is not a directory' "$log"; then
+      fail "make $recipe: the symlinked secrets/ refusal did not name the directory"
+    elif [ ! -L "$dir" ]; then
+      fail "make $recipe: the secrets/ symlink was replaced"
+    elif [ ! -f "$target/pi_pepper" ] || [ "$(cat "$target/pi_pepper")" != "keep pepper" ]; then
+      fail "make $recipe: a file inside a symlinked secrets/ target was changed"
+    elif [ ! -f "$target/pi_db_password" ] || [ "$(cat "$target/pi_db_password")" != "keep db" ]; then
+      fail "make $recipe: a file inside a symlinked secrets/ target was changed"
+    else
+      pass
+    fi
+  done
+
+  rm -f "$dir" "$target/pi_pepper" "$target/pi_db_password"
+  mkdir -p "$dir"
+  printf 'keep key\n' >"$target/pi_secret_key"
+  ln -s "$target" "$dir/.make"
+
+  for recipe in secrets cleanup-secrets; do
+    log="$work/symlink-staging-$recipe.log"
+    if ( cd "$work" && make --no-print-directory -s "$recipe" ) >"$log" 2>&1; then
+      fail "make $recipe: a symlinked secrets/.make was accepted"
+    elif ! grep -q 'secrets/.make exists and is not a directory' "$log"; then
+      fail "make $recipe: the symlinked secrets/.make refusal did not name it"
+    elif [ ! -L "$dir/.make" ]; then
+      fail "make $recipe: the secrets/.make symlink was replaced"
+    elif [ ! -f "$target/pi_secret_key" ] || [ "$(cat "$target/pi_secret_key")" != "keep key" ]; then
+      fail "make $recipe: a file inside a symlinked secrets/.make target was changed"
+    else
+      pass
+    fi
+  done
+}
+
+# Two contenders on an empty-but-existing secrets/ are released onto the
+# acquisition together. `mkdir` and `mv` shims hold the lock creation and any
+# staged rename until both contenders have arrived, so the interleaving is
+# forced rather than timed, and every rename that reaches the lock path records
+# whether its destination holds more than the owner's PID.
+check_simultaneous_acquisition() {
+  local work="$1"
+  local shims="$work/shims"
+  local barrier="$work/barrier"
+  local log="$work/evidence.log"
+  local real_mkdir real_mv
+  local i winners=0 refusals=0
+  local -a pids=()
+
+  rm -rf "$shims" "$barrier" "$work/secrets" "$work/contender-"*.log
+  mkdir -p "$shims" "$barrier/mkdir" "$barrier/mv" "$work/secrets"
+  chmod 700 "$work/secrets"
+  : >"$log"
+  real_mkdir="$(command -v mkdir)"
+  real_mv="$(command -v mv)"
+
+  cat >"$shims/mkdir" <<'SHIM'
+#!/usr/bin/env bash
+# Hold the lock creation until both contenders are at it, so both creations
+# race on the same destination instead of one arriving after the other.
+last="${!#}"
+if [ "${last##*/}" = ".lock" ] && [ -n "${CONTEND_BARRIER:-}" ]; then
+  : >"$CONTEND_BARRIER/mkdir/$$"
+  i=0
+  while [ "$(find "$CONTEND_BARRIER/mkdir" -mindepth 1 -maxdepth 1 | wc -l)" -lt 2 ] && [ "$i" -lt 200 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  printf 'mkdir_simultaneous\n' >>"$CONTEND_LOG"
+fi
+exec "$CONTEND_REAL_MKDIR" "$@"
+SHIM
+
+  cat >"$shims/mv" <<'SHIM'
+#!/usr/bin/env bash
+# Hold a rename onto the lock path until both contenders are at it, then record
+# what the destination holds: more than the owner's PID means a run wrote inside
+# a live lock.
+last="${!#}"
+if [ "${last##*/}" = ".lock" ] && [ -n "${CONTEND_BARRIER:-}" ]; then
+  : >"$CONTEND_BARRIER/mv/$$"
+  i=0
+  while [ "$(find "$CONTEND_BARRIER/mv" -mindepth 1 -maxdepth 1 | wc -l)" -lt 2 ] && [ "$i" -lt 200 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  "$CONTEND_REAL_MV" "$@"
+  status=$?
+  if [ -d "$last" ]; then
+    nested="$(find "$last" -mindepth 1 -maxdepth 1 -not -name pid | wc -l)"
+    printf 'mv_staged_rename nested=%s\n' "$nested" >>"$CONTEND_LOG"
+  fi
+  exit "$status"
+fi
+exec "$CONTEND_REAL_MV" "$@"
+SHIM
+  chmod +x "$shims/mkdir" "$shims/mv"
+
+  for i in 1 2; do
+    ( cd "$work" && PATH="$shims:$PATH" \
+      CONTEND_BARRIER="$barrier" CONTEND_LOG="$log" \
+      CONTEND_REAL_MKDIR="$real_mkdir" CONTEND_REAL_MV="$real_mv" \
+      make --no-print-directory -s secrets ) >"$work/contender-$i.log" 2>&1 &
+    pids+=("$!")
+  done
+
+  for i in 1 2; do
+    if wait "${pids[$((i - 1))]}"; then
+      winners=$((winners + 1))
+    else
+      refusals=$((refusals + 1))
+      if ! grep -q 'rm -rf secrets/.lock' "$work/contender-$i.log"; then
+        fail "make secrets: a simultaneous contender was refused without naming the manual removal"
+      fi
+    fi
+  done
+
+  if [ "$winners" != "1" ]; then
+    fail "make secrets: simultaneous acquisition produced $winners winner(s) instead of exactly one"
+  elif [ "$refusals" -lt 1 ]; then
+    fail "make secrets: simultaneous acquisition produced no refusal"
+  elif grep -q 'nested=[1-9]' "$log"; then
+    fail "make secrets: a losing contender wrote inside the winner's lock"
+  elif grep -q 'mv_staged_rename' "$log"; then
+    fail "make secrets: acquisition renamed a staged directory onto the lock"
+  elif [ -e "$work/secrets/.lock" ]; then
+    fail "make secrets: the lock was not released after simultaneous acquisition"
+  else
+    pass
   fi
 }
 
@@ -538,6 +746,14 @@ main() {
   mkdir -p "$tmp/generation"
   cp "$repo_root/Makefile" "$tmp/generation/Makefile"
   check_generation "$tmp/generation" "$tmp/snapshot"
+
+  mkdir -p "$tmp/locations"
+  cp "$repo_root/Makefile" "$tmp/locations/Makefile"
+  check_symlinked_locations "$tmp/locations"
+
+  mkdir -p "$tmp/contend"
+  cp "$repo_root/Makefile" "$tmp/contend/Makefile"
+  check_simultaneous_acquisition "$tmp/contend"
 
   if [ "$failed" -ne 0 ]; then
     printf '%d passed, %d failed\n' "$passed" "$failed" >&2
