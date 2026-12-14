@@ -55,8 +55,6 @@ fileExistenceTests:
     path: "/usr/bin/curl"
     shouldExist: true
     permissions: "-rwxr-xr-x"
-    shouldExist: true
-    permissions: "-rwxr-xr-x"
   - name: "Gunicorn binary in venv"
     path: "/opt/privacyidea/bin/gunicorn"
     shouldExist: true
