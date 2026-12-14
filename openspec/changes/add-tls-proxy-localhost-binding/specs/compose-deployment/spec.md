@@ -55,27 +55,54 @@ The proxy SHALL declare `cap_drop: ["ALL"]`, no `cap_add` and `no-new-privileges
 - **WHEN** `docker compose config --profile '*'` renders `docker-compose.yml`
 - **THEN** `caddy` declares `security_opt: ["no-new-privileges:true"]`, `cap_drop: ["ALL"]`, no `cap_add` and the bounded `json-file` logging block, and its state mounts are the proxy's own volumes
 
-### Requirement: The proxy refuses to serve without valid operator input
-The proxy SHALL validate its operator input before it opens any listener and SHALL exit non-zero, naming the rejected value, when `caddy.env` is absent or an input is invalid. The site name SHALL be one bare DNS name with no scheme, port, wildcard or empty label; the mode SHALL be one of the three the proxy accepts; and either public mode SHALL require one nonempty single-token account address.
+### Requirement: The proxy validates operator input as whole values
+Before substituting any value into its configuration the proxy SHALL validate the whole value, rejecting whitespace, control characters including carriage return and line feed, non-ASCII bytes and Caddyfile syntax punctuation. The site name SHALL be a whole DNS name of labels of 1–63 ASCII letters, digits or interior hyphens, at most 253 characters, never an IP literal. The account address SHALL be one conservative mailbox, unset in a mode that does not use it.
+
+#### Scenario: Synthetic multiline and punctuated values are refused
+- **WHEN** the site name contains a line feed, a trailing newline, whitespace, a control character or a Caddyfile syntax character
+- **THEN** the container exits non-zero before any listener opens, and neither published port ever accepts a connection
+
+#### Scenario: The site name is validated as a whole DNS name
+- **WHEN** the site name carries a scheme, a port, a wildcard, an empty label, a label longer than 63 characters, a total length over 253 characters, an IP literal or a non-ASCII byte
+- **THEN** the container exits non-zero naming the field, before any listener opens
+
+#### Scenario: The account address is validated as one mailbox
+- **WHEN** the account address lacks exactly one `@`, has an empty or punctuated local part, or a domain that fails the DNS rule
+- **THEN** the container exits non-zero naming the field, before any listener opens
+
+#### Scenario: An unused account address is unset
+- **WHEN** the local-CA mode is selected and the file also sets an account address
+- **THEN** the address is removed before the configuration is adapted, and the adapted configuration carries no account address
+
+### Requirement: The proxy refuses before serving and names only the field
+When `caddy.env` is absent or any input is invalid the proxy SHALL exit non-zero before it opens a listener, and its diagnostic SHALL name the field and the reason only, never the rejected value. It SHALL NOT retry, fall back, or start with a partially validated configuration.
 
 #### Scenario: The input file is absent or empty
 - **WHEN** the proxy starts with `caddy.env` absent, or with the site name empty, while the profile is enabled
 - **THEN** the container exits non-zero, names the unset site name, and neither published port ever accepts a connection
 
-#### Scenario: The site name is invalid
-- **WHEN** the site name carries a scheme, a port, a wildcard or a non-DNS character
-- **THEN** the container exits non-zero naming the value, and neither published port ever accepts a connection
+#### Scenario: The mode is outside the accepted set
+- **WHEN** the mode is not one the proxy accepts
+- **THEN** the container exits non-zero naming the field, and neither published port ever accepts a connection
 
-#### Scenario: The mode or account address is invalid
-- **WHEN** the mode is outside the accepted set, or a public mode is selected without a single-token account address
-- **THEN** the container exits non-zero naming the rejected input, and neither published port ever accepts a connection
+#### Scenario: A required account address is missing
+- **WHEN** a public mode is selected without an account address
+- **THEN** the container exits non-zero naming the field, and neither published port ever accepts a connection
+
+#### Scenario: The diagnostic carries no value
+- **WHEN** any input is refused
+- **THEN** the diagnostic names the field and the reason, and does not echo the rejected value or any other input value
 
 ### Requirement: The proxy serves HTTPS only and never falls back
-The proxy's HTTP listener SHALL only redirect to the canonical HTTPS origin and SHALL NOT proxy or serve privacyIDEA over plaintext. Each accepted mode SHALL configure exactly one certificate issuer, and a failed public issuer SHALL produce a failed TLS handshake rather than a certificate from another issuer, so the deployment never presents a certificate the operator did not select.
+The proxy's HTTP listener SHALL NOT proxy or serve privacyIDEA in plaintext. For the configured hostname it SHALL redirect to the canonical HTTPS origin, naming no internal port; any other `Host` SHALL be redirected to its own HTTPS origin rather than refused or forwarded, so no request is ever proxied in the clear. Each accepted mode SHALL configure exactly one certificate issuer, and a failed public issuer SHALL produce a failed TLS handshake rather than a certificate from another issuer.
 
-#### Scenario: The HTTP listener only redirects
-- **WHEN** a request arrives on the proxy's HTTP listener
-- **THEN** the response is a redirect to the canonical HTTPS origin that names no internal port, and no request is proxied from that listener
+#### Scenario: The configured hostname is redirected canonically
+- **WHEN** a request for the configured hostname arrives on the proxy's HTTP listener
+- **THEN** the response is a redirect to `https://<configured hostname>/…` that names no internal port, and no request is proxied from that listener
+
+#### Scenario: Any other Host is redirected, never proxied
+- **WHEN** a request arrives on the HTTP listener with a `Host` other than the configured hostname
+- **THEN** the response redirects to that host's own HTTPS origin and nothing is forwarded to privacyIDEA
 
 #### Scenario: Each mode has one issuer
 - **WHEN** the proxy's configuration is adapted for each accepted mode
@@ -86,7 +113,7 @@ The proxy's HTTP listener SHALL only redirect to the canonical HTTPS origin and 
 - **THEN** the TLS handshake fails, no certificate from another issuer is presented, and the HTTP listener still only redirects
 
 ### Requirement: The reverse proxy's client address is an operator configuration step
-The stack SHALL NOT set privacyIDEA's `Override Authorization Clients` setting itself: no bootstrap hook, image change or compose value SHALL apply it. The deployment documentation SHALL state the setting, the fixed proxy address to enter, where it is set, and what a deployment observes until it is set — a proxied request is attributed to the proxy, so client-IP-based policies and the audit log see the proxy rather than the client.
+The stack SHALL NOT set privacyIDEA's `Override Authorization Clients` setting itself: no bootstrap hook, image change or compose value SHALL apply it. The deployment documentation SHALL state the setting, the fixed proxy address to enter, where it is set, and what a deployment observes until it is set — a proxied request is attributed to the proxy, and because a policy that names the proxy address can still match, the stack is not fail-closed on this setting alone.
 
 #### Scenario: The proxy address is fixed and documented
 - **WHEN** the `tls` profile is rendered and the deployment documentation is read
@@ -94,11 +121,30 @@ The stack SHALL NOT set privacyIDEA's `Override Authorization Clients` setting i
 
 #### Scenario: The unset state is documented rather than hidden
 - **WHEN** an operator reads the deployment documentation before setting the value
-- **THEN** it states that privacyIDEA attributes proxied requests to the proxy until the setting is applied, that the stack applies nothing automatically, and where the setting is changed
+- **THEN** it states that a proxied request is attributed to the proxy, that a policy naming the proxy address can still match, that the stack applies nothing automatically and is not fail-closed on this setting, and where the setting is changed
 
 #### Scenario: Retiring the proxy needs the trust entry removed
 - **WHEN** an operator retires or renumbers the proxy
 - **THEN** the documentation says to remove the proxy's entry from `Override Authorization Clients` before the address is reused, keeping the entries that were there before and clearing the field if it was previously empty, because Compose never wrote that value
+
+### Requirement: Admission into the TLS profile is verified before traffic
+Before a deployment admits traffic the operator SHALL confirm that only privacyIDEA and the proxy are attached to the proxy's network, that the proxy alone holds the fixed address, and that a known remote client's effective policy and audit address match the expected client, keeping access closed if any fails. Adding the trust entry SHALL preserve unrelated entries; revocation SHALL be confirmed, overlapping entries and ranges included.
+
+#### Scenario: The three admission checks precede the trust entry
+- **WHEN** an operator follows the deployment documentation to enable the profile
+- **THEN** it requires the attachment check, the address-ownership check and the known-remote-client policy-and-audit check before the trust entry is applied, and keeps traffic closed while any of them is unconfirmed
+
+#### Scenario: Attribution that collapses to a proxy or gateway keeps access closed
+- **WHEN** the known remote client's effective policy or audit address is the proxy or a gateway rather than the client
+- **THEN** the documentation keeps access closed until source preservation is restored, rather than treating the delegation as success
+
+#### Scenario: Adding the entry preserves unrelated grants
+- **WHEN** the setting already holds entries and the proxy's address is added
+- **THEN** the documented procedure keeps those entries and adds the proxy's address, including for an operator whose field is not empty
+
+#### Scenario: Revocation is confirmed before release
+- **WHEN** the proxy is retired, its address reassigned, or its ownership is uncertain
+- **THEN** the stored configuration is checked to no longer grant that address through any entry or overlapping range before the address is released
 
 ### Requirement: The deployment prerequisites are documented
 The deployment documentation SHALL state the Compose version this stack needs to render, the higher version the replacing override needs and what an older version does instead, and the consequence of publishing only the proxy's HTTPS container port, so an operator is never told a behaviour their version does not provide.

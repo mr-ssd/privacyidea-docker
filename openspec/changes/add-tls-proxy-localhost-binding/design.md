@@ -43,13 +43,21 @@ and update trust before admitting traffic. Never widen trust to a subnet.
 
 Treat the ignored env file as trusted configuration because
 [Caddyfile substitution](https://caddyserver.com/docs/caddyfile/concepts)
-precedes parsing. Use a short inline shell guard before exec of
+precedes parsing, so validate each value whole before it is substituted.
+Use a short inline shell guard before exec of
 `caddy run --config /etc/caddy/Caddyfile --adapter caddyfile` (escape
-container dollars as `$$` in Compose). Require CADDY_HOST as one bare
-DNS name, rejecting empty labels, schemes, ports, wildcard and non-DNS
-characters. Allow only CADDY_MODE values `internal`, `acme` or
-`staging`. For either ACME mode require a nonempty single-token
-CADDY_EMAIL. Missing file or invalid inputs exit nonzero before serving.
+container dollars as `$$` in Compose). Reject whitespace, control
+characters including CR/LF, non-ASCII bytes and Caddyfile syntax
+punctuation before any line-based check. Require CADDY_HOST as a whole
+DNS name — labels of 1–63 ASCII letters, digits or interior hyphens,
+total ≤253, never an IP literal — rejecting empty labels, schemes,
+ports, wildcards and non-DNS characters. Allow only CADDY_MODE values
+`internal`, `acme` or `staging`. Require CADDY_EMAIL as one conservative
+mailbox in every mode that uses it (one `@`, nonempty dot-separated
+local parts, a DNS domain) and unset it in `internal` so the unused
+snippet is never substituted with an unvalidated value. Diagnose by
+field name and reason only, never the value. Missing file or invalid
+inputs exit nonzero before serving; no retry or fallback.
 
 Use one `https://{$CADDY_HOST}` site and
 [import](https://caddyserver.com/docs/caddyfile/directives/import)
@@ -63,10 +71,19 @@ to clients. Set PI_BASE_URL to the public HTTPS origin.
 ## Trust and rollback
 
 Record the old value in Config → System → Override Authorization Clients.
-Add only `172.30.95.2` for this proxy. Until then expect the proxy IP in
-policy and audit. Compose never writes this setting. Before retiring or
-renumbering the proxy remove its grant, preserving previous entries
-(clear the field if previously empty). Stop and remove Caddy with
+This setting is **not** fail-closed while unset: a policy that names the
+proxy address can still match, and attribution may collapse to a proxy
+or gateway. Admit traffic only after three checks — only pi and Caddy
+attached to `tls_proxy`, Caddy alone holding `172.30.95.2`, and a known
+remote client showing the expected effective policy and audit address.
+Keep access closed when attribution collapses to a proxy or gateway.
+Add `172.30.95.2` without dropping unrelated entries (the single-value
+API example assumes an empty field, so read-modify-write), and restrict
+who may change the network attachment. Compose never writes this
+setting. Before retiring, renumbering or reassigning the address remove
+its grant, preserving previous entries (clear the field if previously
+empty), and confirm from the saved configuration that no entry or
+overlapping range still grants it. Stop and remove Caddy with
 `docker compose --profile tls rm -sf caddy`, disable the profile, undo
 any broad override, restore PI_BASE_URL and recreate pi. Verify loopback
 only and no proxy listeners. [Compose down](https://docs.docker.com/reference/cli/docker/compose/down/)
@@ -74,8 +91,10 @@ also stops unrelated services and retains named volumes by default.
 Keep volumes and secrets. Reverting to the old file reopens HTTP unless
 a loopback binding is retained.
 
-Sources checked 2026-12-14. **Open before review (P2)** Verify the exact
-pin and guard under both restrictions, absent-input refusal, local TLS,
-redirect destination without an internal port, stub response and forwarded
-address. Check adaptation for all three modes. A failed bind or exec
-requires revisiting the design without relaxing capabilities.
+Sources checked 2026-12-14. P2 closed this design unchanged: the pin
+resolved to its tag, the pin bound both listeners with `--cap-drop ALL`
+and `no-new-privileges`, refused absent and invalid input before serving,
+issued from the local CA, redirected without an internal port, and
+forwarded to the stub; adaptation succeeded for all three modes. The
+whole-value guard cases and the unset-address adaptation were not part of
+P2 and are first executed at Apply.
