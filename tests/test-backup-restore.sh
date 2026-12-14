@@ -197,7 +197,16 @@ start_database() {
 }
 
 start_app() {
-    compose up -d --no-build pi-app >/dev/null || fail "starting the application service failed"
+    # The SQLite leg starts the application alone: the fixture's depends_on
+    # exists so the scripts can name the database service, not to make the
+    # SQLite run pull and health-wait on MariaDB.
+    if [ "$VENDOR" = sqlite ]; then
+        compose up -d --no-build --no-deps pi-app >/dev/null ||
+            fail "starting the application service failed"
+    else
+        compose up -d --no-build pi-app >/dev/null ||
+            fail "starting the application service failed"
+    fi
 }
 
 start_both() {
@@ -210,11 +219,13 @@ start_both() {
 # ---------------------------------------------------------------------------
 # Deployment state.
 
-stage_qa_defaults() {
+# One exec per query: the client credential is written and removed inside the
+# same container call, so no assertion depends on another call's leftovers.
+db_query() {
     printf '[client]\nuser=privacyidea\nhost=pi-db\nport=3306\npassword=%s\n' \
         "$(cat "$SECRETS/pi_db_password")" |
-        compose exec -T pi-db sh -c 'umask 077; cat > /tmp/qa.cnf' ||
-        fail "could not stage a database client defaults file"
+        compose exec -T pi-db sh -c \
+        'umask 077; cat > /tmp/qa.cnf; mysql --defaults-extra-file=/tmp/qa.cnf -N -B -e "$1" privacyidea; rc=$?; rm -f /tmp/qa.cnf; exit $rc' _ "$1"
 }
 
 # Token and admin row counts, printed as "<tokens> <admins>".
@@ -229,11 +240,7 @@ admins = connection.execute("select count(*) from admin").fetchone()[0]
 print(tokens, admins)
 '
     else
-        stage_qa_defaults
-        compose exec -T pi-db mysql --defaults-extra-file=/tmp/qa.cnf -N -B \
-            -e 'select count(*) from token; select count(*) from admin' privacyidea |
-            tr '\n' ' ' | sed 's/ $//'
-        compose exec -T pi-db rm -f /tmp/qa.cnf >/dev/null 2>&1 || true
+        db_query 'SELECT CONCAT((SELECT COUNT(*) FROM token), " ", (SELECT COUNT(*) FROM admin))' 
     fi
 }
 
@@ -610,9 +617,20 @@ if [ "$VENDOR" = sqlite ]; then
     # SQLite: the pair is proven in a throwaway volume before any write.
     expect_refusal "does not decrypt the archived database" restore_run "$WORKDIR/donor.tar.gz"
 else
-    # An external database is only proven by loading and checking, so a forced
-    # run must roll the host files and keys back after the canary fails.
+    # An external database is proven by loading and checking, so a forced run
+    # must roll the host files, the keys and the database back after the canary
+    # fails.
+    db_query 'CREATE TABLE IF NOT EXISTS canary_survivor (id INT); INSERT INTO canary_survivor VALUES (11)' ||
+        fail "could not create the survivor row"
+    BEFORE=$(db_query 'SELECT COUNT(*) FROM canary_survivor WHERE id = 11') ||
+        fail "could not read the survivor row before the restore"
+    assert_equals "${BEFORE//[[:space:]]/}" "1" "the survivor row was not created"
     expect_refusal "does not decrypt" restore_run --force "$WORKDIR/donor.tar.gz"
+    SURVIVING=$(db_query 'SELECT COUNT(*) FROM canary_survivor WHERE id = 11') || {
+        cat "$LAST_LOG" >&2
+        fail "could not read the survivor row after the rollback"
+    }
+    assert_equals "${SURVIVING//[[:space:]]/}" "1" "a failed canary check lost the previous database contents"
 fi
 assert_equals "$(sha256sum "$SECRETS/pi_secret_key" "$SECRETS/pi_pepper" "$SECRETS/pi_db_password" 2>/dev/null | sha256sum | cut -d' ' -f1)" \
     "$SECRET_FINGERPRINT" "a wrong-key archive changed the host secret files"
@@ -632,10 +650,29 @@ dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --user 0 --entrypoint /bin/sh "$
     chmod 700 /data/privacyidea/keys
 ' || fail "could not make the installed keys unreadable"
 expect_refusal "cannot be read" restore_run "$ARCHIVE"
+
+scenario "a partial key set without encfile is still refused"
 dk run --rm -v "$VOLUME_DATA:/data/privacyidea" --user 0 --entrypoint /bin/sh "$IMAGE" -c '
-    chown nobody:nogroup /data/privacyidea/keys
-    chmod 755 /data/privacyidea/keys
-' || fail "could not restore the key directory ownership"
+    set -eu
+    cd /data/privacyidea
+    rm -rf keys
+    mkdir keys
+    printf k > keys/private.pem
+    chown -R root:root keys
+    chmod 700 keys
+' || fail "could not stage a partial key set"
+expect_refusal "cannot be read" restore_run "$ARCHIVE"
+
+# Put the archived keys back with the ownership and modes the following
+# scenarios expect.
+dk run --rm -v "$VOLUME_DATA:/data/privacyidea" -v "$WORKDIR/good/keys:/src:ro" --user 0 --entrypoint /bin/sh "$IMAGE" -c '
+    set -eu
+    rm -rf /data/privacyidea/keys
+    mkdir /data/privacyidea/keys
+    cp -a /src/. /data/privacyidea/keys/
+    chmod 0400 /data/privacyidea/keys/encfile /data/privacyidea/keys/private.pem /data/privacyidea/keys/public.pem
+    chown -R nobody:nogroup /data/privacyidea/keys
+' || fail "could not restore the archived key directory"
 
 scenario "four simultaneous backups write exactly one archive"
 BEFORE_PAR=$(archive_count)
@@ -845,21 +882,31 @@ if [ "$VENDOR" = mariadb ]; then
         fail "a forced restore over the populated database failed"
 
     scenario "a forced restore reproduces the archived table set"
-    stage_qa_defaults
-    compose exec -T pi-db mysql --defaults-extra-file=/tmp/qa.cnf privacyidea \
-        -e 'CREATE TABLE target_only (id INT)' >/dev/null ||
+    db_query 'CREATE TABLE target_only (id INT)' >/dev/null ||
         fail "could not create the target-only table"
-    compose exec -T pi-db rm -f /tmp/qa.cnf >/dev/null 2>&1 || true
     restore_run --force "$ARCHIVE" >/dev/null || fail "the forced restore over the extra table failed"
-    stage_qa_defaults
-    TABLES=$(compose exec -T pi-db mysql --defaults-extra-file=/tmp/qa.cnf -N -B \
-        -e 'SHOW TABLES' privacyidea) || fail "could not list the restored tables"
-    compose exec -T pi-db rm -f /tmp/qa.cnf >/dev/null 2>&1 || true
+    TABLES=$(db_query 'SHOW TABLES') || fail "could not list the restored tables"
     if printf '%s\n' "$TABLES" | grep -qx "target_only"; then
         fail "the forced restore kept a table that is not in the archive"
     fi
 
-    scenario "a dump that fails to load leaves the deployment unchanged"
+    scenario "a dump that holds a client-local command is refused"
+    cp -a "$WORKDIR/good" "$WORKDIR/clientcmd"
+    printf '\\! touch /tmp/pwned\nselect 1;\n' >"$WORKDIR/clientcmd/database.sql"
+    CLIENT_SUM=$(cd "$WORKDIR/clientcmd" && sha256sum database.sql | cut -d' ' -f1)
+    sed -i "s|^[0-9a-f]*  database.sql\$|$CLIENT_SUM  database.sql|" "$WORKDIR/clientcmd/MANIFEST"
+    rebuild_archive "$WORKDIR/clientcmd" "$WORKDIR/clientcmd.tar.gz"
+    db_query 'CREATE TABLE IF NOT EXISTS target_only (id INT); INSERT INTO target_only VALUES (7)' ||
+        fail "could not create the target-only row"
+    expect_refusal "client-local command" restore_run --force "$WORKDIR/clientcmd.tar.gz"
+    if dk exec "$(compose ps -aq pi-db | sed -n '1p')" test -e /tmp/pwned 2>/dev/null; then
+        fail "a client-local command from the archive ran in the database container"
+    fi
+    SURVIVING=$(db_query 'SELECT COUNT(*) FROM target_only WHERE id = 7') ||
+        fail "could not read the target-only row"
+    assert_equals "${SURVIVING//[[:space:]]/}" "1" "a refused client-command dump changed the database"
+
+    scenario "a dump that fails to load leaves the previous database contents"
     cp -a "$WORKDIR/good" "$WORKDIR/broken"
     printf 'THIS IS NOT SQL;\n' >"$WORKDIR/broken/database.sql"
     BROKEN_SUM=$(cd "$WORKDIR/broken" && sha256sum database.sql | cut -d' ' -f1)
@@ -867,9 +914,13 @@ if [ "$VENDOR" = mariadb ]; then
     rebuild_archive "$WORKDIR/broken" "$WORKDIR/broken.tar.gz"
     SECRET_FP=$(sha256sum "$SECRETS/pi_secret_key" "$SECRETS/pi_pepper" "$SECRETS/pi_db_password" | sha256sum | cut -d' ' -f1)
     KEY_FP=$(read_volume_key | sha256sum | cut -d' ' -f1)
-    if restore_run "$WORKDIR/broken.tar.gz" >/dev/null 2>&1; then
+    if restore_run --force "$WORKDIR/broken.tar.gz" >/dev/null 2>&1; then
         fail "a dump that cannot load still reported success"
     fi
+    SURVIVING=$(db_query 'SELECT COUNT(*) FROM target_only WHERE id = 7') ||
+        fail "could not read the target-only row"
+    assert_equals "${SURVIVING//[[:space:]]/}" "1" \
+        "a failed forced load lost the previous database contents"
     assert_equals "$(read_volume_key | sha256sum | cut -d' ' -f1)" "$KEY_FP" \
         "a failed load replaced the installed key"
     assert_equals "$(sha256sum "$SECRETS/pi_secret_key" "$SECRETS/pi_pepper" "$SECRETS/pi_db_password" | sha256sum | cut -d' ' -f1)" \

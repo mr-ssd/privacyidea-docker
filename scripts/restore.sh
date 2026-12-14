@@ -31,13 +31,15 @@ IDENTITY=${AGE_IDENTITY:-}
 STAGING=
 OWN_LOCK=0
 DB_SERVICE=
-DEFAULTS_STAGED=0
-DEFAULTS_PATH=/tmp/privacyidea-restore-defaults
+DB_CLIENT_IMAGE=
+DB_CREDS_VOLUME=
 COMMIT_STARTED=0
 COMMIT_DONE=0
 SNAPSHOT=
 SNAPSHOT_VOLUME=
 SNAPSHOT_SECRETS=0
+SNAPSHOT_EXTERNAL=
+ROLLBACK_FAILED=0
 THROWAWAY_VOLUME=
 
 usage() {
@@ -92,10 +94,12 @@ cleanup() {
     if [ "$COMMIT_STARTED" = 1 ] && [ "$COMMIT_DONE" = 0 ]; then
         rollback || true
     fi
-    remove_defaults_file
     remove_throwaway_volume
     if [ -n "$SNAPSHOT_VOLUME" ]; then
         docker volume rm -f "$SNAPSHOT_VOLUME" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$DB_CREDS_VOLUME" ]; then
+        docker volume rm -f "$DB_CREDS_VOLUME" >/dev/null 2>&1 || true
     fi
     if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
         rm -rf "$STAGING"
@@ -283,32 +287,102 @@ secret_target_for() {
     printf '%s' "$path"
 }
 
-stage_db_defaults() {
-    local password="$1"
+db_client_image() {
+    local container image
+    container=$(docker compose -f "$COMPOSE_FILE" ps -aq "$DB_SERVICE" 2>/dev/null | sed -n '1p')
+    [ -n "$container" ] || die "the external database service '$DB_SERVICE' has no container"
+    image=$(docker inspect -f '{{.Config.Image}}' "$container")
+    [ -n "$image" ] || die "could not read the image of the database service"
+    printf '%s' "$image"
+}
+
+# The credential lives in a throwaway named volume, readable only by the
+# loader's unprivileged user: libpq refuses a password file with group or world
+# access, so a bind-mounted 0444 staging file cannot be used.
+stage_db_credentials() {
+    local password="$1" dest content
+    [ -n "${DB_CLIENT_IMAGE:-}" ] || DB_CLIENT_IMAGE=$(db_client_image)
+    if [ -z "${DB_CREDS_VOLUME:-}" ]; then
+        DB_CREDS_VOLUME="privacyidea-restore-creds-$$"
+        docker volume create "$DB_CREDS_VOLUME" >/dev/null ||
+            die "could not create the database credential volume"
+    fi
     case "$APP_VENDOR" in
         mariadb | mysql)
-            printf '[client]\nuser=%s\nhost=%s\nport=%s\npassword=%s\n' \
-                "$DB_USER" "$DB_HOST" "$DB_PORT" "$password" |
-                docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
-                die "could not stage the database client defaults file inside '$DB_SERVICE'"
+            dest=defaults
+            content=$(printf '[client]\nuser=%s\nhost=%s\nport=%s\npassword=%s\n' \
+                "$DB_USER" "$DB_HOST" "$DB_PORT" "$password")
             ;;
         postgresql)
             # libpq matches the whole entry, so the database field is a
-            # wildcard: the same file serves pg_dump, psql and createdb.
-            printf '%s:%s:*:%s:%s\n' "$DB_HOST" "$DB_PORT" "$DB_USER" "$password" |
-                docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
-                die "could not stage the database client defaults file inside '$DB_SERVICE'"
+            # wildcard: the same file serves psql, createdb and pg_dump.
+            dest=pgpass
+            content=$(printf '%s:%s:*:%s:%s' "$DB_HOST" "$DB_PORT" "$DB_USER" "$password")
             ;;
-        *) die "no database client path for vendor '$APP_VENDOR'" ;;
+        *) die "no database client credentials for vendor '$APP_VENDOR'" ;;
     esac
-    DEFAULTS_STAGED=1
+    # Numeric ids: the database images need not have a nobody/nogroup entry,
+    # and the loader runs as the same uid.
+    printf '%s\n' "$content" | docker run --rm -i --user 0 -v "$DB_CREDS_VOLUME:/creds" \
+        --entrypoint /bin/sh "$DB_CLIENT_IMAGE" -c \
+        'umask 077; cat > "/creds/$1"; chown 65534:65534 "/creds/$1"; chmod 600 "/creds/$1"' _ "$dest" ||
+        die "could not stage the database credential"
 }
 
-remove_defaults_file() {
-    if [ "$DEFAULTS_STAGED" = 1 ] && [ -n "$DB_SERVICE" ]; then
-        docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" rm -f "$DEFAULTS_PATH" >/dev/null 2>&1 || true
-        DEFAULTS_STAGED=0
+# Every client invocation runs in a throwaway loader container: it joins the
+# stack network, runs as nobody with a read-only root and no capabilities, and
+# mounts only the database credential, never the live container's files or the
+# deployment's secrets. The MySQL/MariaDB client additionally runs in
+# --binary-mode, which turns its client-local commands (`\!`, `source`,
+# `system`) into errors; the restore refuses a dump holding such a line before
+# any client sees it, so the archive's SQL runs as SQL only.
+db_client() {
+    local mode="$1" network
+    shift
+    [ -n "${DB_CLIENT_IMAGE:-}" ] || DB_CLIENT_IMAGE=$(db_client_image)
+    [ -n "${DB_CREDS_VOLUME:-}" ] || die "the database credentials were not staged"
+    network=$(docker inspect -f '{{range $n, $x := .NetworkSettings.Networks}}{{$n}}{{"\n"}}{{end}}' "$APP_CONTAINER" | sed -n '1p')
+    local args=(--rm -i --user nobody --read-only --tmpfs /tmp --cap-drop ALL
+        --security-opt no-new-privileges -v "$DB_CREDS_VOLUME:/etc/dbclient:ro")
+    if [ -n "$network" ]; then
+        args+=(--network "$network")
     fi
+    case "$APP_VENDOR:$mode" in
+        mariadb:sql | mysql:sql)
+            docker run "${args[@]}" --entrypoint sh "$DB_CLIENT_IMAGE" -c \
+                'exec mysql --defaults-extra-file=/etc/dbclient/defaults --binary-mode "$@"' _ "$@" ;;
+        mariadb:dump | mysql:dump)
+            docker run "${args[@]}" --entrypoint sh "$DB_CLIENT_IMAGE" -c \
+                'exec mysqldump --defaults-extra-file=/etc/dbclient/defaults --single-transaction --routines --triggers --no-tablespaces "$@"' _ "$@" ;;
+        postgresql:sql)
+            docker run "${args[@]}" -e PGPASSFILE=/etc/dbclient/pgpass --entrypoint psql "$DB_CLIENT_IMAGE" \
+                -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -v ON_ERROR_STOP=1 "$@" ;;
+        postgresql:dump)
+            docker run "${args[@]}" -e PGPASSFILE=/etc/dbclient/pgpass --entrypoint pg_dump "$DB_CLIENT_IMAGE" \
+                -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$@" ;;
+        postgresql:createdb)
+            docker run "${args[@]}" -e PGPASSFILE=/etc/dbclient/pgpass --entrypoint sh "$DB_CLIENT_IMAGE" -c \
+                'exec createdb -h "$1" -p "$2" -U "$3" "$4"' _ "$DB_HOST" "$DB_PORT" "$DB_USER" "$DB_NAME" ;;
+        *) die "no database client path for vendor '$APP_VENDOR' mode '$mode'" ;;
+    esac
+}
+
+# The archived dump is SQL, never a client command. pg_dump and mysqldump never
+# emit a line that starts with a client-local command, so refusing one cannot
+# reject an honest archive.
+refuse_client_commands() {
+    local dump="$1" line
+    # `\restrict`/`\unrestrict` are pg_dump's own output and carry no command;
+    # any other line that opens with a client-local command is refused.
+    line=$(awk '
+        /^[[:space:]]*(\\|source([[:space:]]|$)|system([[:space:]]|$))/ {
+            if (tolower($0) ~ /^[[:space:]]*\\(un)?restrict([[:space:]]|$)/) next
+            if (tolower($0) ~ /^[[:space:]]*\\\.([[:space:]]|$)/) next
+            print NR": "$0
+            exit
+        }' "$dump")
+    [ -z "$line" ] ||
+        die "the archive's dump holds a client-local command at line ${line%%:*}; the archived SQL runs as SQL only"
 }
 
 # ---------------------------------------------------------------------------
@@ -488,15 +562,24 @@ validate_archived_pair() {
 # volume with no keys yet is empty; an existing key set that cannot be read is
 # a refusal, never an assumed match.
 stage_existing_keys() {
-    local tarfile="$STAGING/existing.tar" present=0
+    local tarfile="$STAGING/existing.tar" present=0 probe=0
     mkdir -p "$STAGING/existing"
-    # The existence probe runs as root on purpose: it only reads metadata, and
-    # it must see a key set the application user can no longer traverse so the
-    # refusal is "unreadable", never "an empty volume".
-    if docker run --rm --user 0 -v "$VOLUME_SOURCE:/data/privacyidea" --entrypoint /bin/sh "$APP_IMAGE" \
-        -c 'test -e /data/privacyidea/keys/encfile' 2>/dev/null; then
-        present=1
-    fi
+    # The probe runs as root because it only reads metadata, and it must see a
+    # key set the application user can no longer traverse. Exit 0 is a
+    # confirmed absence, exit 3 a confirmed presence, anything else is a
+    # failed probe and never an empty volume.
+    probe=0
+    docker run --rm --user 0 -v "$VOLUME_SOURCE:/data/privacyidea" --entrypoint /bin/sh "$APP_IMAGE" -c '
+        for key in encfile private.pem public.pem; do
+            [ -e "/data/privacyidea/keys/$key" ] && exit 3
+        done
+        exit 0
+    ' >/dev/null 2>&1 || probe=$?
+    case "$probe" in
+        0) present=0 ;;
+        3) present=1 ;;
+        *) die "could not determine whether the data volume holds key files (helper exit $probe); refusing to compare them" ;;
+    esac
     if docker run --rm -v "$VOLUME_SOURCE:/data/privacyidea" --entrypoint tar "$APP_IMAGE" \
         -C /data/privacyidea -cf - keys >"$tarfile" 2>/dev/null; then
         tar -C "$STAGING/existing" -xf "$tarfile" ||
@@ -567,22 +650,19 @@ external_database_tables() {
     # the host secret file may be exactly what this restore is here to bring
     # back, so the database connection never depends on the host file.
     password=$(cat "$TREE/secrets/pi_db_password")
-    stage_db_defaults "$password"
+    stage_db_credentials "$password"
     case "$APP_VENDOR" in
         mariadb | mysql)
-            count=$(docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysql \
-                --defaults-extra-file="$DEFAULTS_PATH" -N -B \
-                -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DB_NAME'") ||
+            count=$(db_client sql -N -B \
+                -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DB_NAME'" "$DB_NAME") ||
                 die "could not reach database '$DB_NAME' in service '$DB_SERVICE'"
             ;;
         postgresql)
-            count=$(docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -tAc \
+            count=$(db_client sql -d postgres -tAc \
                 "SELECT COUNT(*) FROM pg_database WHERE datname = '$DB_NAME'") ||
                 die "could not reach database '$DB_NAME' in service '$DB_SERVICE'"
             if [ "${count//[[:space:]]/}" != "0" ]; then
-                count=$(docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                    psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -tAc \
+                count=$(db_client sql -d "$DB_NAME" -tAc \
                     "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')") ||
                     die "could not inspect database '$DB_NAME' in service '$DB_SERVICE'"
             fi
@@ -593,9 +673,65 @@ external_database_tables() {
         die "database '$DB_NAME' already holds $count table(s); a plain restore would drop them. Re-run with --force only when you intend to replace it."
     fi
     info "database '$DB_NAME' holds no tables that a plain restore would drop"
-    remove_defaults_file
 }
 
+# ---------------------------------------------------------------------------
+# External-database snapshot: taken before the commit and reloaded by the
+# rollback, so a failed import or canary check leaves the previous contents.
+snapshot_external_database() {
+    local password
+    [ "$APP_VENDOR" = sqlite ] && return 0
+    password=$(cat "$TREE/secrets/pi_db_password")
+    stage_db_credentials "$password"
+    SNAPSHOT_EXTERNAL="$SNAPSHOT/previous-database.sql"
+    case "$APP_VENDOR" in
+        mariadb | mysql) db_client dump "$DB_NAME" >"$SNAPSHOT_EXTERNAL" ;;
+        postgresql) db_client dump -d "$DB_NAME" >"$SNAPSHOT_EXTERNAL" ;;
+    esac || die "could not snapshot database '$DB_NAME' before writing; refusing to replace it"
+    [ -s "$SNAPSHOT_EXTERNAL" ] || die "the snapshot of database '$DB_NAME' is empty; refusing to replace it"
+    info "snapshotted database '$DB_NAME' before writing"
+    chmod 600 "$SNAPSHOT_EXTERNAL"
+}
+
+# Reload the pre-restore snapshot: the same clear-then-load as a forced
+# install, from the database's own previous dump.
+reload_external_database() {
+    local dump="$1" password
+    password=$(cat "$TREE/secrets/pi_db_password")
+    stage_db_credentials "$password" || return 1
+    clear_external_database || return 1
+    # The file is opened by this call only: an earlier `docker run -i` in the
+    # same function can drain a shared stdin and leave the load empty.
+    case "$APP_VENDOR" in
+        mariadb | mysql) db_client sql "$DB_NAME" <"$dump" ;;
+        postgresql) db_client sql -d "$DB_NAME" <"$dump" ;;
+    esac
+}
+
+# Drop every object the archived dump could collide with, so the load
+# reproduces the archived set and a rollback reload starts from nothing.
+clear_external_database() {
+    local tables table
+    case "$APP_VENDOR" in
+        mariadb | mysql)
+            tables=$(db_client sql -N -B -e 'SHOW TABLES' "$DB_NAME") || return 1
+            [ -n "$tables" ] || return 0
+            {
+                printf 'SET FOREIGN_KEY_CHECKS=0;\n'
+                while IFS= read -r table; do
+                    [ -n "$table" ] || continue
+                    printf 'DROP TABLE IF EXISTS `%s`;\n' "${table//\`/}"
+                done <<<"$tables"
+            } | db_client sql "$DB_NAME" || return 1
+            ;;
+        postgresql)
+            db_client sql -d "$DB_NAME" -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' >/dev/null || return 1
+            ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # Snapshot and rollback. The snapshot is taken immediately before the commit
 # and holds the current secret files and volume state; a failure after the
@@ -635,7 +771,7 @@ snapshot_current_state() {
 
 # shellcheck disable=SC2317 # called from the EXIT trap
 rollback() {
-    local member id hostpath present
+    local member id hostpath keep
     [ "$SNAPSHOT_SECRETS" = 1 ] || return 0
     echo "[restore] installation failed; restoring the previous state" >&2
 
@@ -673,7 +809,22 @@ rollback() {
                 chown -R nobody:nogroup /data/privacyidea 2>/dev/null || true
             ' >/dev/null 2>&1 || true
     fi
-    echo "[restore] nothing was replaced" >&2
+
+    if [ -n "$SNAPSHOT_EXTERNAL" ] && [ -s "$SNAPSHOT_EXTERNAL" ]; then
+        if reload_external_database "$SNAPSHOT_EXTERNAL" >/dev/null 2>&1; then
+            echo "[restore] the external database was restored to its previous contents" >&2
+        else
+            keep="$BACKUP_DIR/privacyidea-rollback-$(date -u +%Y%m%dT%H%M%SZ).sql"
+            if cp -p "$SNAPSHOT_EXTERNAL" "$keep" 2>/dev/null; then
+                chmod 600 "$keep" 2>/dev/null || true
+                echo "[ERROR] the external database could not be restored; its previous contents are saved in $keep" >&2
+            else
+                echo "[ERROR] the external database could not be restored" >&2
+            fi
+            ROLLBACK_FAILED=1
+        fi
+    fi
+    echo "[restore] nothing else was replaced" >&2
 }
 
 # ---------------------------------------------------------------------------
@@ -724,42 +875,24 @@ install_volume() {
 # A forced load reproduces the archived table set: the target's existing tables
 # are dropped first, so a table created after the backup does not survive.
 install_external_database() {
-    local password tables table
+    local password
     password=$(cat "$TREE/secrets/pi_db_password")
-    stage_db_defaults "$password" || return 1
+    stage_db_credentials "$password" || return 1
     case "$APP_VENDOR" in
         mariadb | mysql)
-            tables=$(docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysql \
-                --defaults-extra-file="$DEFAULTS_PATH" -N -B -e 'SHOW TABLES' "$DB_NAME") || return 1
-            if [ -n "$tables" ]; then
-                {
-                    printf 'SET FOREIGN_KEY_CHECKS=0;\n'
-                    while IFS= read -r table; do
-                        [ -n "$table" ] || continue
-                        printf 'DROP TABLE IF EXISTS `%s`;\n' "${table//\`/}"
-                    done <<<"$tables"
-                } | docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysql \
-                    --defaults-extra-file="$DEFAULTS_PATH" "$DB_NAME" || return 1
-            fi
-            docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysql \
-                --defaults-extra-file="$DEFAULTS_PATH" "$DB_NAME" <"$TREE/database.sql" || return 1
+            clear_external_database || return 1
+            db_client sql "$DB_NAME" <"$TREE/database.sql" || return 1
             ;;
         postgresql)
-            docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -tAc \
+            db_client sql -d postgres -tAc \
                 "SELECT 1 FROM pg_database WHERE datname = '$DB_NAME'" | grep -q 1 ||
-                docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                    createdb -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" "$DB_NAME" || return 1
+                db_client createdb || return 1
             if [ "$FORCE" = 1 ]; then
-                docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                    psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c \
-                    'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' >/dev/null || return 1
+                clear_external_database || return 1
             fi
-            docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
-                psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 <"$TREE/database.sql" || return 1
+            db_client sql -d "$DB_NAME" <"$TREE/database.sql" || return 1
             ;;
     esac
-    remove_defaults_file
     info "recreated database '$DB_NAME' from the archive"
 }
 
@@ -845,6 +978,7 @@ main() {
     SECRET_MEMBERS=(secrets/pi_secret_key secrets/pi_pepper)
     if [ "$APP_VENDOR" != sqlite ]; then
         SECRET_MEMBERS+=(secrets/pi_db_password)
+        refuse_client_commands "$TREE/database.sql"
     fi
 
     if [ "$SECRETS_ONLY" = 1 ]; then
@@ -874,10 +1008,14 @@ main() {
 
     validate_archived_pair
     snapshot_current_state
+    snapshot_external_database
 
     if ! commit; then
         COMMIT_STARTED=0
         rollback
+        if [ "$ROLLBACK_FAILED" = 1 ]; then
+            die "the restore failed and the previous state could not be fully restored; see the errors above"
+        fi
         die "the restore failed while writing the deployment; nothing was replaced"
     fi
     # The snapshot is no longer needed once the commit succeeded.

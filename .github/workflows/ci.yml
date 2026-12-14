@@ -224,17 +224,19 @@ jobs:
           IMAGE: privacyidea:test
         run: bash tests/test-enckey-canary.sh
 
-      # The round trip starts, stops and restarts the image, so it carries its
-      # own ~2-3 min budget (the two starts alone are ~35-42 s) and must not be
-      # folded into the 120 s compose integration timeout.
+      # The round trip starts, stops and restarts the image for each vendor, so
+      # it carries its own budget of roughly 2-4 min per step (the starts alone
+      # are ~35-42 s) and must not be folded into the 120 s compose integration
+      # timeout. The SQLite step starts the application alone (`--no-deps`) and
+      # the MariaDB step starts the database service it exercises.
       - name: Backup and restore round trip (SQLite)
         env:
           IMAGE: privacyidea:test
         run: bash tests/test-backup-restore.sh
 
       # The repository's own stack is MariaDB, so the external-database path
-      # needs committed evidence. One unconditional amd64 step; arm64 runs the
-      # SQLite path only.
+      # needs committed evidence. One unconditional amd64 step; the arm64 job
+      # runs the SQLite-only step.
       - name: Backup and restore round trip (MariaDB)
         if: matrix.arch == 'amd64'
         env:
