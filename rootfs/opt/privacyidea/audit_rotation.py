@@ -162,19 +162,25 @@ class Rotation:
             log("warning: invalid PI_CRON_TASK_TIMEOUT; using 3600")
 
     def timer(self):
+        interval = self.minutes * 60
+        due = time.monotonic() + interval
         while self.worker.alive and not self.stop.is_set():
-            delay = self.minutes * 60
-            if not delay:
+            if interval:
+                remaining = due - time.monotonic()
+            else:
                 now = datetime.datetime.now(datetime.timezone.utc)
                 slot = now.replace(hour=self.hour, minute=0, second=0, microsecond=0)
                 if slot <= now:
                     slot += datetime.timedelta(days=1)
-                delay = (slot - now).total_seconds()
-            due = time.monotonic() + delay
+                remaining = (slot - now).total_seconds()
+            deadline = time.monotonic() + remaining
             while self.worker.alive and not self.stop.is_set():
-                remaining = due - time.monotonic()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.run()
+                    if interval:
+                        elapsed = max(0, time.monotonic() - due)
+                        due += (int(elapsed // interval) + 1) * interval
                     break
                 self.stop.wait(min(remaining, 1))
 
@@ -183,7 +189,7 @@ class Rotation:
         deadline = start + self.timeout
         result, rc, rows = "failed", "na", "unknown"
         try:
-            with subprocess.Popen([sys.executable, __file__, str(deadline)], env={}, pass_fds=(self.fd,),
+            with subprocess.Popen(["/opt/privacyidea/bin/python", __file__, str(deadline)], env={}, pass_fds=(self.fd,),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   start_new_session=True) as child:
                 data = self.data
@@ -193,12 +199,13 @@ class Rotation:
                         log("stopping: task=audit unfinished; waiting for completion")
                         announced = True
                     try:
-                        output, _ = child.communicate(data, timeout=min(0.2, max(0, deadline-time.monotonic())))
+                        output, _ = child.communicate(data, timeout=min(0.2, max(0, deadline - time.monotonic())))
                         break
                     except subprocess.TimeoutExpired:
                         data = None
                         if time.monotonic() >= deadline:
-                            os.killpg(child.pid, signal.SIGKILL)
+                            with contextlib.suppress(ProcessLookupError):
+                                os.killpg(child.pid, signal.SIGKILL)
                             output, _ = child.communicate()
                             break
                 rc = child.returncode

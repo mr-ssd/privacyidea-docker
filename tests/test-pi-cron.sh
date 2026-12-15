@@ -39,7 +39,6 @@ REFUSAL_UNAVAILABLE="[pi-cron] refused: database unavailable"
 REFUSAL_MARKER="[pi-cron] refused: web bootstrap incomplete"
 STOPPING_LINE="[pi-cron] stopping: task=periodic unfinished; waiting for completion"
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 WORKDIR=$(mktemp -d)
 chmod 755 "$WORKDIR"
@@ -128,6 +127,8 @@ touch_volume_file() {
 bootstrap_volume() {
     local volume="$1" name="${PREFIX}-web" deadline
     shift
+    dk run --rm --name "${PREFIX}-legacy-seed" -v "${volume}:/data/privacyidea" \
+        --entrypoint /bin/sh "$IMAGE" -c 'printf "legacy-fixture" > /data/privacyidea/.pi_cron_audit_settings'
     dk run -d --name "$name" --hostname web-probe -v "${volume}:/data/privacyidea" \
         -e PI_SECRET_KEY="$SECRET_KEY_VALUE" \
         -e PI_PEPPER="$PEPPER_VALUE" "$@" "$IMAGE" >/dev/null \
@@ -335,7 +336,6 @@ fi
 scenario "the scheduler mechanism self-checks"
 SELF_STATUS=0
 dk run --rm -i --name "${PREFIX}-self" \
-    -v "${repo_root}/rootfs/usr/local/bin/pi-cron.py:/pi-cron.py:ro" \
     --entrypoint /opt/privacyidea/bin/python "$IMAGE" - <<'PY' || SELF_STATUS=$?
 import contextlib
 import importlib.util
@@ -346,7 +346,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
-spec = importlib.util.spec_from_file_location("pi_cron", "/pi-cron.py")
+spec = importlib.util.spec_from_file_location("pi_cron", "/usr/local/bin/pi-cron.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
@@ -846,6 +846,11 @@ for case in unreadable empty; do
 done
 
 # ---------------------------------------------------------------------------
+scenario "web and scheduler leave the legacy rotation record inert"
+record=$(dk run --rm --name "${PREFIX}-legacy-check" -v "${VOL_DATA}:/data/privacyidea:ro" \
+    --entrypoint /bin/cat "$IMAGE" /data/privacyidea/.pi_cron_audit_settings)
+assert_equals "$record" legacy-fixture "a role changed the legacy rotation record"
+
 scenario "the run removes every container and volume it created"
 cleanup
 remaining_containers=$(dk ps -aq --filter "name=^${PREFIX}") \
