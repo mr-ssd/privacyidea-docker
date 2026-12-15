@@ -50,10 +50,10 @@ make build
 
 ## Running
 
-Generate the development secrets and start the stack:
+Before upgrading, stop any legacy audit rotation and verify a restorable backup. Keep web rotation disabled until you have reviewed its destination and retention.
 
 ```console
-make run
+PI_CRON_AUDIT_ROTATE=false make run
 ```
 
 `make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the privacyIDEA stack with Compose. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
@@ -291,10 +291,12 @@ This image pins Gunicorn 27.0.1. Since Gunicorn 27.0.0, requests with a `Transfe
 
 The published image provides a second role: when `PI_CRON_MODE=true` the container runs the maintenance scheduler instead of gunicorn. It reads the same rendered `pi.cfg`, database settings and secret files as the web role, runs no lifecycle hook, mount copy, bootstrap, schema upgrade or canary step, and serves no HTTP port. One image, two roles.
 
+**Before the first web start or upgrade**, including `make run` and standalone starts, stop legacy rotation, set `PI_CRON_AUDIT_ROTATE=false` on `pi`, and verify a restorable backup. Move all audit settings and explicit opt-outs to the web role. Put any destination and engine options overrides in its loaded configuration. Keep rotation disabled until the destination and retention policy have been reviewed.
+
 Start it only after the web role has bootstrapped, because it refuses to run any task without the web role's bootstrap marker:
 
 ```console
-make run                                                    # web role only, wait until it is ready
+PI_CRON_AUDIT_ROTATE=false make run                         # web role only, wait until it is ready
 docker compose --profile cron up -d pi-cron                  # scheduler, after bootstrap
 ```
 
@@ -310,20 +312,13 @@ docker compose --profile cron up -d pi-cron                  # scheduler, after 
 | `PI_CRON_TASK_TIMEOUT` | Per-task wall-clock limit in seconds | `3600` |
 | `PI_CRON_PERIODIC_TASKS` | Enable the every-minute periodic-task run | `true` |
 | `PI_CRON_CHALLENGE_CLEANUP` | Enable the hourly challenge cleanup | `true` |
-| `PI_CRON_AUDIT_ROTATE` | Enable audit rotation | `true` |
-| `PI_CRON_AUDIT_HOUR` | Hour of day (0-23) for audit rotation | `2` |
-| `PI_CRON_AUDIT_INTERVAL` | Duration such as `6h`, `90m` or `2d`; takes precedence over `PI_CRON_AUDIT_HOUR` | (unset) |
-| `PI_CRON_AUDIT_HIGHWATERMARK` | Rotate when the audit table holds more rows than this | `50000` |
-| `PI_CRON_AUDIT_LOWWATERMARK` | Keep this many newest rows after rotation | `25000` |
-| `PI_CRON_AUDIT_AGE` | Delete audit rows older than this many days; replaces the watermarks | (unset) |
-| `PI_CRON_AUDIT_CHUNKSIZE` | Delete in chunks of this size (batch size only) | (unset) |
 | `PI_CRON_REMEMBERED_DEVICE_CLEANUP` | Enable the 03:00 remembered-device cleanup | `true` |
 | `PI_CRON_AUTHCACHE_CLEANUP` | Enable the 03:00 authentication-cache cleanup | `true` |
 | `PI_CRON_METRICS_CLEANUP` | Enable the 03:00 metrics cleanup (rows older than 24 hours) | `true` |
 | `PI_CRON_CONDITIONAL_ACCESS_PURGE` | Enable the 03:00 IP-block and user-lock purge | `true` |
 | `PI_CRON_AUTHLOG_AGE` | Retention of the authentication log in days; unset or `0` keeps it forever | (unset) |
 
-Toggles accept `1`, `true` and `yes` (case-insensitive) as true. Only an absent setting falls back to its default; an invalid non-audit value is reported as `warning: invalid <name>; using <default>` and the default applies. `PI_CRON_*` is the only environment surface the role adds, and none of it changes the web role.
+Toggles accept `1`, `true` and `yes` (case-insensitive) as true. Only an absent setting falls back to its default; an invalid non-audit value is reported as `warning: invalid <name>; using <default>` and the default applies. `PI_CRON_*` is the only environment surface the role adds, and the web role owns audit rotation.
 
 ### Tasks and schedule (UTC)
 
@@ -331,7 +326,6 @@ Toggles accept `1`, `true` and `yes` (case-insensitive) as true. Only an absent 
 | :--- | :------- |
 | periodic tasks (`privacyidea-cron run_scheduled`) | every minute |
 | challenge cleanup | hourly |
-| audit rotation | daily at `PI_CRON_AUDIT_HOUR`, or every `PI_CRON_AUDIT_INTERVAL` |
 | remembered-device cleanup | daily at 03:00 |
 | authcache cleanup | daily at 03:00 |
 | metrics cleanup | daily at 03:00 |
@@ -345,7 +339,25 @@ Periodic tasks configured in the privacyIDEA web UI start executing once the sch
 
 Audit rotation deletes old rows from the database audit table permanently; it never rotates or truncates a log file. With no `PI_CRON_AUDIT_AGE`, the run deletes the oldest rows down to `PI_CRON_AUDIT_LOWWATERMARK` when the table exceeds `PI_CRON_AUDIT_HIGHWATERMARK`. With a positive `PI_CRON_AUDIT_AGE`, every row older than that cutoff is deleted and the watermarks are ignored. `PI_CRON_AUDIT_CHUNKSIZE` only limits the batch size. Every run reports what it deleted.
 
-Rotation runs only when the web role's rendered audit writer is the SQL audit module, or a container audit writer whose rendered writer list names that SQL module, **and** when the scheduler's own render matches the web role's rendered audit writer, signing settings and key paths. The web role invalidates the old parity record before it reconfigures and publishes a fresh one only after a successful bootstrap, from the configuration the application actually loads (`PI_CFG_DIR`/`PI_CFG_FILE`, or `PRIVACYIDEA_CONFIGFILE` when set); a failed render or publication leaves no record. The scheduler re-checks the record before **every** rotation, so a web restart that changes the writer or signing settings revokes a running scheduler's permission. The record is a fixed-name regular file, mode `0600`, written through an exclusive temporary file and atomic replacement; a missing, symlinked, world-readable, malformed or mismatched record keeps rotation disabled. Both roles run as the same `nobody` UID, so this record proves configuration parity, not publisher authentication: any process that can write the data volume as `nobody` can replace it, and the volume's write access is the trust boundary. On a read-only data directory the record cannot be written, so audit rotation stays disabled while the other tasks keep running. A non-database audit writer reports `nothing-to-rotate` even when an old audit table exists. Invalid rotation arguments (an invalid or blank toggle, age, watermark or chunk size, or a watermark pair that is not low below high) disable rotation alone for the run with `audit refused: invalid rotation arguments`; the other tasks keep running. Deleted audit rows are not recoverable without a backup.
+The seven settings below belong on the **web service**. Compose passes an explicitly empty value through and leaves an unset value absent. A web-only deployment enables rotation by default at 02:00 UTC. A positive interval starts one full interval after startup and takes precedence over the hour. An invalid active schedule falls back to 02:00 UTC. An explicit off switch bypasses retention checks. Blank or malformed active retention values or an invalid enable switch disable deletion with `audit refused: invalid rotation arguments`.
+
+| Web environment variable | Meaning | Default |
+| :--- | :--- | :--- |
+| `PI_CRON_AUDIT_ROTATE` | Enable audit rotation | `true` |
+| `PI_CRON_AUDIT_HOUR` | Hour of day (0-23) for audit rotation | `2` |
+| `PI_CRON_AUDIT_INTERVAL` | Duration such as `6h`, `90m` or `2d`; takes precedence over `PI_CRON_AUDIT_HOUR` | (unset) |
+| `PI_CRON_AUDIT_HIGHWATERMARK` | Rotate when the audit table holds more rows than this | `50000` |
+| `PI_CRON_AUDIT_LOWWATERMARK` | Keep this many newest rows after rotation | `25000` |
+| `PI_CRON_AUDIT_AGE` | Delete audit rows older than this many days; replaces the watermarks | (unset) |
+| `PI_CRON_AUDIT_CHUNKSIZE` | Delete in chunks of this size (batch size only) | (unset) |
+
+One Gunicorn worker reads the loaded Flask configuration. Direct SQL audit is eligible. A container writer needs a normalized writer list containing the exact SQL module and a literal true `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` computed before filtering raw input. Configure the container reader too. A missing reader prevents backend construction, and missing writers fail before reader lookup. A complete override with an empty list can construct with zero writers and silently lose ordinary audit events. A non-SQL or malformed writer configuration produces a disabled summary and `nothing-to-rotate`.
+
+Mount a modified `/opt/templates/pi-config.template`, ship one in a derived image, or set `PRIVACYIDEA_CONFIGFILE` to a mounted complete configuration. Startup regenerates `$PI_CFG_DIR/$PI_CFG_FILE`; edits to that file in a volume are overwritten. The shipped template retains key defaults under `PI_DATA_DIR`. It renders the reader, the normalized import list and the original input validation result. It omits `PI_AUDIT_SQL_URI` and `PI_AUDIT_SQL_OPTIONS`. Setting either solely in the raw environment still leaves the main database as the default destination.
+
+The owning worker holds an empty mode-0600 regular file named `.pi_audit_rotation.lock` in `PI_DATA_DIR`, owned by the runtime user. Workers open it without following links or truncating it and refuse unsafe files without repairing them. A read-only mount requires a pre-provisioned file. Outside a shared local inode, enable only one web replica per destination. Drain all owners before changing the writer or destination. After an abrupt worker death the child keeps the lock until exit or its original deadline. A refused replacement stays disabled. Check and stop the old container before restarting the intended owner. Leave the lock file in place.
+
+The web service has three minutes of stop grace. An active run drains within Gunicorn's remaining graceful timeout (120 seconds by default). If that expires, Gunicorn kills the worker and the container can exit 0 with an unfinished line and an unknown deletion count. A shorter Docker grace can instead force exit 137. The scheduler has its own two-minute grace.
 
 ### Single instance
 
@@ -357,9 +369,9 @@ The guarantee covers containers on one Linux host that share the same local data
 
 The role runs no task until one read-only check has confirmed the core privacyIDEA tables exist and the database is reachable, and the web role's bootstrap marker exists (or `PI_SKIP_BOOTSTRAP=true` delegates setup to the operator). Each failure exits 1 before the start line with `refused: privacyIDEA schema missing`, `refused: database unavailable`, `refused: database readiness probe exceeded 30s` or `refused: web bootstrap incomplete`.
 
-To roll back, stop and remove only `pi-cron` (and its `cron` profile), unset `PI_CRON_MODE` in any standalone service and restore the previous image. The web and database volumes and the secrets stay; the scheduler keeps no schema and creates no lock file, so the previous image needs no cleanup. Audit rows already deleted by rotation need a backup.
+To roll back, disable rotation and drain all web instances, then restore the previous image and Compose definitions. Keep legacy cron stopped or its audit task disabled. Preserve volumes, keys and secrets. The old settings record and empty lock file are inert. Restore a backup to recover deleted rows.
 
-The declared `pi-cron` check exercises SQLite, while the shipped compose stack runs MariaDB. External-database parity rests on the shared configuration path and is a documented residual risk, not a separately observed result.
+Both runtime checks exercise SQLite. The shipped stack uses MariaDB; external-database behavior remains a residual risk.
 
 ## Providing Files to the Container
 
@@ -622,7 +634,7 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The nine declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the image-dependent checks and `jq` (used by the backup/restore scripts):
+The ten declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the image-dependent checks and `jq` (used by the backup/restore scripts):
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
@@ -631,10 +643,11 @@ bash tests/test-release-input.sh
 bash tests/test-compose-secrets.sh
 bash tests/test-compose-hardening.sh --no-image   # renders both stacks, needs no image
 bash tests/test-healthcheck-probe.sh
-make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the next three checks
+make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the following image checks
 bash tests/test-compose-hardening.sh
 bash tests/test-enckey-canary.sh
 bash tests/test-pi-cron.sh
+bash tests/test-web-audit-rotation.sh
 bash tests/test-backup-restore.sh
 BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh   # backup-only external-database scenario
 ```

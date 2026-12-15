@@ -21,7 +21,8 @@ context: |
   returns and before the gunicorn `exec` on the web path, the entrypoint
   records an encryption-key canary in the privacyIDEA configuration table and
   verifies it, refusing to start when the configured key does not match the
-  database.
+  database. A Gunicorn worker then owns web audit rotation through a local
+  file lock and reads its destination from the loaded configuration.
 
   Local commands, run from the repository root (source: Makefile):
     make build    # docker build -t $(IMAGE):$(IMAGE_TAG) .
@@ -52,9 +53,10 @@ context: |
       containers from the already-built privacyidea:test image)
     - bash tests/test-pi-cron.sh (scheduler runtime contract: startup,
       single-instance refusal and takeover, timeout, both stop outcomes,
-      readiness refusals, audit rotation, parity and the scheduler's
+      readiness refusals and the eight-task scheduler's
       render/secret refusals; starts containers from the already-built
       privacyidea:test image)
+    - bash tests/test-web-audit-rotation.sh (web-owned audit rotation)
     - bash tests/test-backup-restore.sh (SQLite backup and restore round trip
       on the already-built image, plus an unconditional amd64 backup-only
       MariaDB run)
@@ -124,6 +126,8 @@ checks:
     run: bash tests/test-healthcheck-probe.sh
   - name: pi-cron
     run: bash tests/test-pi-cron.sh
+  - name: web-audit-rotation
+    run: bash tests/test-web-audit-rotation.sh
   - name: enckey-canary
     run: bash tests/test-enckey-canary.sh
   - name: backup-restore

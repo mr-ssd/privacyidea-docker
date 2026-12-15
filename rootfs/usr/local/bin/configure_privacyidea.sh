@@ -321,29 +321,9 @@ function render_privacyidea_config {
     generate_pi_config
 }
 
-# The audit parity record is owned by rootfs/usr/local/bin/pi-cron.py so the
-# publisher and the consumer share the strict signature validation. The web
-# role invalidates the previous record before it reconfigures and publishes a
-# new one only after a successful bootstrap; a failed publication therefore
-# leaves no record and audit rotation stays disabled.
-function invalidate_cron_audit_parity {
-    /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py --invalidate-audit-parity \
-        >/dev/null 2>&1 || true
-}
-
-function write_cron_audit_parity {
-    /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py --write-audit-parity \
-        >/dev/null 2>&1 || true
-}
-
-# Prepare the web role: invalidate the old audit evidence, render the
-# configuration, run the bootstrap/key creation/optional schema upgrade, then
-# publish the effective audit parity record.
 function configure_privacyidea {
-    invalidate_cron_audit_parity
     render_privacyidea_config
     prestart_privacyidea
-    write_cron_audit_parity
 }
 
 # The scheduler role sources this file with the internal render-only switch, so

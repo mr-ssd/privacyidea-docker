@@ -13,32 +13,13 @@ source /usr/local/bin/_privacyidea_common.sh
 # mount copy, bootstrap, schema upgrade or canary step, then hands off to the
 # scheduler through exec as a direct child of tini.
 function run_cron_role {
-    local target="${PI_CFG_DIR}/${PI_CFG_FILE}"
-    local render_dump=""
-    local cfg_dir_real=""
-    local data_real=""
-    local private_dir=""
-
-    # The scheduler's configuration is private to its own container. When an
-    # operator points PI_CFG_DIR at the shared data volume, render into a
-    # private temporary directory instead of unlinking or replacing a file the
-    # web role (or a concurrent scheduler) uses.
-    cfg_dir_real=$(realpath -m "${PI_CFG_DIR}" 2>/dev/null || printf '%s' "${PI_CFG_DIR}")
-    data_real=$(realpath -m "${PI_DATA_DIR:-/data/privacyidea}" 2>/dev/null || printf '%s' "${PI_DATA_DIR:-/data/privacyidea}")
-    if [ "$cfg_dir_real" = "$data_real" ] || [[ "$cfg_dir_real" == "$data_real"/* ]]; then
-        if ! private_dir=$(mktemp -d /tmp/pi-cron-cfg.XXXXXX); then
-            echo "[pi-cron] refused: configuration or required secret unavailable" >&2
-            exit 1
-        fi
-        PI_CFG_DIR="$private_dir"
-        export PI_CFG_DIR
-        target="${PI_CFG_DIR}/${PI_CFG_FILE}"
-    fi
-
-    if ! rm -f "$target" 2>/dev/null; then
+    local render_dump="" private_dir
+    if ! private_dir=$(mktemp -d /tmp/pi-cron-cfg.XXXXXX); then
         echo "[pi-cron] refused: configuration or required secret unavailable" >&2
         exit 1
     fi
+    export PI_CFG_DIR="$private_dir" PI_CFG_FILE=pi.cfg
+    local target="$PI_CFG_DIR/$PI_CFG_FILE"
     if ! render_dump=$(bash -c 'set -e; export _PRIVACYIDEA_RENDER_ONLY=true; . /usr/local/bin/configure_privacyidea.sh >/dev/null 2>&1; declare -p PI_SECRET_KEY PI_PEPPER' 2>/dev/null); then
         echo "[pi-cron] refused: configuration or required secret unavailable" >&2
         exit 1

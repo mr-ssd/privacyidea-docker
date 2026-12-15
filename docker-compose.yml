@@ -46,6 +46,14 @@ services:
       - PI_PAGE_TITLE=pivacyIDEA
       - PI_SUPERUSER_REALM=administrator,api
       - PI_BASE_URL=${PI_BASE_URL:-http://localhost:8080}
+      - PI_CRON_AUDIT_ROTATE
+      - PI_CRON_AUDIT_HOUR
+      - PI_CRON_AUDIT_INTERVAL
+      - PI_CRON_AUDIT_AGE
+      - PI_CRON_AUDIT_HIGHWATERMARK
+      - PI_CRON_AUDIT_LOWWATERMARK
+      - PI_CRON_AUDIT_CHUNKSIZE
+    stop_grace_period: 3m
     secrets:
       - pi_db_password
       - pi_secret_key
@@ -76,11 +84,6 @@ services:
   # so the first start is two steps: bring `pi` up, wait for its bootstrap to
   # finish, then `docker compose --profile cron up -d pi-cron`. A scheduler
   # started too early exits 1 with "refused: web bootstrap incomplete".
-  # The environment below must stay in step with `pi`: the scheduler reads the
-  # same rendered configuration, database settings, audit module and signing
-  # settings, and a web-only override it cannot reproduce keeps rotation
-  # disabled (it never falls back to the SQL writer). It carries the same
-  # hardening as the web service but no health probe, because it serves no HTTP.
   pi-cron:
     profiles: ["cron"]
     build: .

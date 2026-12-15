@@ -52,7 +52,7 @@ docker build --build-arg PI_VERSION=3.14 -t privacyidea:test .
 - `rootfs/usr/local/bin/privacyidea_entrypoint.sh` - Main entry point, orchestrates lifecycle
 - `rootfs/usr/local/bin/configure_privacyidea.sh` - Generates config, creates DB tables, admin user, encryption keys
 - `rootfs/usr/local/bin/enckey-canary.py` - Records and verifies the `__enckey_canary_v1` canary: exit 0 the key matches, 1 no canary (warn and serve), 2 mismatch or an incomplete check (refuse to start)
-- `rootfs/usr/local/bin/pi-cron.py` - Maintenance scheduler role: crate-style UTC task table, single-instance directory `flock`, one readiness probe plus bootstrap-marker gate, process-group timeout and SIGTERM drain, audit rotation, and the fixed start/task/refusal log lines
+- `rootfs/usr/local/bin/pi-cron.py` - Maintenance scheduler role: crate-style UTC task table, single-instance directory `flock`, one readiness probe plus bootstrap-marker gate, process-group timeout and SIGTERM drain, and the fixed start/task/refusal log lines
 - `rootfs/usr/local/bin/_privacyidea_common.sh` - Shared functions for script execution
 
 ### Configuration Template
@@ -87,7 +87,7 @@ The shipped readiness probe is exercised without an image: `bash tests/test-heal
 `docker-compose-test.yml` spins up the container and a test script (`run-tests.sh`) that waits for privacyIDEA to be ready and verifies the page title.
 
 ### Scheduler Runtime Test
-`bash tests/test-pi-cron.sh` asserts the maintenance-scheduler contract against a built image: the start line and first tick on a bootstrapped volume, the refusal of a second instance and takeover after the holder stops, a task stopped at `PI_CRON_TASK_TIMEOUT`, a task finishing inside the stop grace period (exit 0) and one killed by grace expiry (exit 137, unfinished line, no completion), the four readiness refusals, audit rotation to the low watermark/age cutoff with the scheduler's `rows_deleted` line, the refusal of invalid rotation inputs, the valid off switch and the non-SQL writer skip, and the scheduler's render/secret refusals (file-only success, conflicting routes, unreadable and empty files). It reads `IMAGE` (default `privacyidea:test`) and does not build the image, so run `make build IMAGE=privacyidea IMAGE_TAG=test` first. It is the declared `checks:` entry `pi-cron` and a step in the `Test amd64`/`Test arm64` CI jobs.
+`bash tests/test-pi-cron.sh` asserts the maintenance-scheduler contract against a built image: the start line and first tick on a bootstrapped volume, the refusal of a second instance and takeover after the holder stops, a task stopped at `PI_CRON_TASK_TIMEOUT`, a task finishing inside the stop grace period (exit 0) and one killed by grace expiry (exit 137, unfinished line, no completion), the four readiness refusals, and the scheduler's render/secret refusals (file-only success, conflicting routes, unreadable and empty files). It reads `IMAGE` (default `privacyidea:test`) and does not build the image, so run `make build IMAGE=privacyidea IMAGE_TAG=test` first. It is the declared `checks:` entry `pi-cron` and a step in the `Test amd64`/`Test arm64` CI jobs.
 
 ### Canary Runtime Test
 `bash tests/test-enckey-canary.sh` asserts the encryption-key canary exit-status contract against a built image: a fresh start serves and records the canary, a swapped key exits 2 without serving, a missing canary warns and is re-recorded, an unreadable effective configuration and an unreachable database refuse without leaking their paths or URI, a skipped bootstrap over an empty database refuses, and a `3.14.1` configuration import skips a supplied canary row. It reads `IMAGE` (default `privacyidea:test`) and does not build the image, so run `make build IMAGE=privacyidea IMAGE_TAG=test` first. It is the declared `checks:` entry `enckey-canary` and a step in the `Test amd64`/`Test arm64` CI jobs.
@@ -114,3 +114,5 @@ When `PI_VERSION=main` or empty, the builder stage fetches the latest version fr
 
 ## Gunicorn Configuration
 `rootfs/opt/privacyidea/gunicorn_conf.py` is the gunicorn config file. Workers scale based on CPU cores (web_concurrency). Uses environment variables prefixed with `GUNICORN_`.
+
+The web gate completes before Gunicorn calls `post_worker_init`. One worker owns `rootfs/opt/privacyidea/audit_rotation.py` through `.pi_audit_rotation.lock`; `worker_exit` drains the timer. The scheduler runs the eight remaining tasks. Build with `make build IMAGE=privacyidea IMAGE_TAG=test`, then run `bash tests/test-pi-cron.sh` and `bash tests/test-web-audit-rotation.sh`.

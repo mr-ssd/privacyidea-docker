@@ -65,3 +65,25 @@ keepalive = int(keepalive_str)
 #     "port": port,
 # }
 # print(json.dumps(log_data))
+
+
+def post_worker_init(worker):
+    try:
+        from audit_rotation import start
+        start(worker)
+    except BaseException:
+        print("[pi-cron] audit refused: scheduler start failed", flush=True)
+        print("[pi-cron] start timezone=UTC audit=disabled", flush=True)
+
+
+def worker_exit(server, worker):
+    if worker.pid != os.getpid():
+        return
+    owner = getattr(worker, "audit_rotation", None)
+    if owner:
+        try:
+            owner.stop.set()
+            owner.thread.join()
+            os.close(owner.fd)
+        except Exception:
+            pass

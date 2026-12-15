@@ -316,8 +316,15 @@ check_no_direct_credentials() {
     pass
   fi
 
-  if [ -n "$(jq -r '[.services | to_entries[] | .key as $svc | .value.environment // {} | to_entries[] | select(.value == null) | "\($svc):\(.key)"] | unique | join(" ")' "$rendered")" ]; then
-    fail "$file: environment variable(s) sourced from the caller environment: $(jq -r '[.services | to_entries[] | .key as $svc | .value.environment // {} | to_entries[] | select(.value == null) | "\($svc):\(.key)"] | unique | join(" ")' "$rendered")"
+  local unexpected
+  unexpected=$(jq -r --arg file "$file" '
+    .services | to_entries[] | .key as $service | .value.environment // {} | to_entries[]
+    | select(.value == null)
+    | select(($file | startswith("docker-compose.yml")) and $service == "pi"
+        and (.key | test("^PI_CRON_AUDIT_(ROTATE|HOUR|INTERVAL|AGE|HIGHWATERMARK|LOWWATERMARK|CHUNKSIZE)$")) | not)
+    | "\($service):\(.key)"' "$rendered")
+  if [ -n "$unexpected" ]; then
+    fail "$file: unexpected caller-sourced environment keys: $unexpected"
   else
     pass
   fi
@@ -1334,6 +1341,31 @@ main() {
       pass
     fi
   fi
+
+  local profile value key
+  local audit_keys=(ROTATE HOUR INTERVAL AGE HIGHWATERMARK LOWWATERMARK CHUNKSIZE)
+  local profile_args settings
+  for profile in web cron; do
+    profile_args=()
+    [ "$profile" != cron ] || profile_args=(--profile cron)
+    for value in unset '' '  ' false 5; do
+      settings=()
+      for key in "${audit_keys[@]}"; do
+        [ "$value" = unset ] || settings+=("PI_CRON_AUDIT_$key=$value")
+      done
+      ( cd "$repo_root" && env -i PATH="$PATH" "${settings[@]}" docker compose --env-file /dev/null \
+        "${profile_args[@]}" -f docker-compose.yml config --format json ) > "$tmp/audit-env.json" || return 1
+      for key in "${audit_keys[@]}"; do
+        if ! jq -e --arg k "PI_CRON_AUDIT_$key" --arg v "$value" '
+          .services.pi.stop_grace_period == "3m0s" and
+          (.services.pi.environment | has($k) and .[$k] == (if $v == "unset" then null else $v end)) and
+          all(.services | to_entries[] | select(.key != "pi"); (.value.environment // {} | has($k) | not))
+        ' "$tmp/audit-env.json" >/dev/null; then
+          fail "docker-compose.yml: pi does not preserve exclusive $key pass-through with $profile profile"
+        fi
+      done
+    done
+  done
 
   if render_profile "docker-compose.yml" "$tmp/cron.json"; then
     check_stack "docker-compose.yml (cron profile)" "$tmp/cron.json" \

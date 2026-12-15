@@ -127,7 +127,7 @@ Only environment variables; there is no dotenv loader in the image. Families:
 | Logging | `PI_LOGLEVEL`, `PI_LOGFILE`, `PI_LOGCONFIG` | app logs go to stdout via the `console` handler by default; `PI_LOGFILE` set to a real path switches the logger to the rotating `file` handler (configure_privacyidea.sh:120–164); template reads the values at pi-config.template:31–33 |
 | TLS | `PI_SSLPORT` + mounted `/etc/privacyidea/server.key` / `server.crt` | gunicorn bind at privacyidea_entrypoint.sh:39–50 (default 8443; only bound when both files exist) |
 | Application | `PI_BASE_URL` | read at runtime by pi-config.template:42; base URL for token enrollment/reset links and external redirects |
-| Scheduler | `PI_CRON_*` (16 variables: `PI_CRON_MODE`, task toggles, `PI_CRON_TASK_TIMEOUT`, audit hour/interval/watermarks/age/chunk size, `PI_CRON_AUTHLOG_AGE`) | read only by pi-cron.py; schedules, retention and defaults are in README "Maintenance scheduler (`pi-cron`)" and the `maintenance-scheduler` spec; no `PI_CRON_*` value changes the web role's rendered config |
+| Scheduler | `PI_CRON_*` (16 variables: `PI_CRON_MODE`, task toggles, `PI_CRON_TASK_TIMEOUT`, audit hour/interval/watermarks/age/chunk size, `PI_CRON_AUTHLOG_AGE`) | read by the service owning the task; schedules, retention and defaults are in README "Maintenance scheduler (`pi-cron`)" and the `maintenance-scheduler` spec; no `PI_CRON_*` value changes the web role's rendered config |
 
 gunicorn tuning uses the `GUNICORN_*` variables that `rootfs/opt/privacyidea/gunicorn_conf.py` actually reads (see drift section before trusting README).
 
@@ -165,3 +165,5 @@ None currently. The former `PI_DB_PASSWORD` double-encoding note was a contract,
 - `.opencode/context/project-intelligence/` — detailed code patterns, naming table, and security requirements (owns the excerpt-level detail; this file stays high-level).
 - `README.md` — user-facing build/run/config documentation.
 - `CLAUDE.md` — Claude-specific guide; useful entry points but partially drifted (listed above).
+
+The web gate completes before Gunicorn calls `post_worker_init`. One worker owns `rootfs/opt/privacyidea/audit_rotation.py` through `.pi_audit_rotation.lock`; `worker_exit` drains the timer. The scheduler runs the eight remaining tasks. Build with `make build IMAGE=privacyidea IMAGE_TAG=test`, then run `bash tests/test-pi-cron.sh` and `bash tests/test-web-audit-rotation.sh`.

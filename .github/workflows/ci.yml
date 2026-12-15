@@ -300,6 +300,11 @@ jobs:
           BACKUP_RESTORE_VENDOR: mariadb
         run: bash tests/test-backup-restore.sh
 
+      - name: Web audit rotation test
+        env:
+          IMAGE: privacyidea:test
+        run: bash tests/test-web-audit-rotation.sh
+
       - name: Assert installed privacyIDEA version
         env:
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
