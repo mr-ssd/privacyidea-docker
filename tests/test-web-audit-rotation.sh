@@ -397,7 +397,8 @@ for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner;
     case "$scenario" in
         gunicorn-grace) graceful=2 ;;
         kill-child) high=3000 ;;
-        timeout|kill-owner) task_timeout=10 ;;
+        timeout) task_timeout=3 ;;
+        kill-owner) task_timeout=10 ;;
     esac
     start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" \
         -e GUNICORN_GRACEFUL_TIMEOUT="$graceful" -e PI_CRON_TASK_TIMEOUT="$task_timeout" \
@@ -454,8 +455,8 @@ PY
                 wait_line 'task=audit outcome=failed rc=-9 .*rows_deleted=unknown$' 10
                 ;;
             timeout)
-                wait_line 'warning: task=audit exceeded timeout=10s' 15
-                wait_line 'task=audit outcome=timeout rc=-9 .*rows_deleted=unknown$' 3
+                wait_line 'warning: task=audit exceeded timeout=3s' 15
+                wait_line 'task=audit outcome=timeout rc=-9 .*rows_deleted=unknown$' 10
                 ;;
             kill-owner)
                 wait_line 'audit refused: another worker holds rotation' 15
