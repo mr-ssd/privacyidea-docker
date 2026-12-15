@@ -225,23 +225,31 @@ Audit rotation SHALL run daily at `PI_CRON_AUDIT_HOUR` (0 to 23, default 2 UTC).
 - **THEN** a warning is logged and the daily 02:00 UTC schedule applies even if an hour was provided, without disabling rotation
 
 ### Requirement: Only accepted audit writers rotate
-Rotation SHALL run only when the loaded configuration names the exact SQL audit module `privacyidea.lib.auditmodules.sqlaudit`, or the exact container module `privacyidea.lib.auditmodules.containeraudit` with that exact SQL module as a nonblank member of a typed writer list. Missing, malformed, ambiguous or non-SQL writers SHALL disable rotation and report one nothing-to-rotate result with zero deletions and no child, even with historical audit rows.
+Rotation SHALL run only when the loaded configuration names the exact SQL audit module `privacyidea.lib.auditmodules.sqlaudit`, or the exact container module `privacyidea.lib.auditmodules.containeraudit` with literal `True` in `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` and an independently valid loaded writer list containing that SQL module. Missing, false, mistyped or malformed evidence, or a non-SQL writer, SHALL disable rotation with the two fixed lines and no child.
 
 #### Scenario: Exact SQL writer
 - **WHEN** the loaded audit module is the exact SQL module
 - **THEN** rotation is enabled
 
 #### Scenario: Container writer listing the SQL module
-- **WHEN** the loaded audit module is the exact container module and its writer list is a well-formed list of nonblank names containing the exact SQL module
+- **WHEN** the loaded audit module is the exact container module, `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is the literal Boolean `True`, and an independently valid loaded writer list contains the exact SQL module
 - **THEN** rotation is enabled
 
-#### Scenario: Container writer omitting the SQL module
-- **WHEN** the container writer list is a well-formed list of nonblank names that omits the SQL module
-- **THEN** rotation is disabled and one nothing-to-rotate result with `rows_deleted=0` is reported with no child launched
+#### Scenario: Missing, false or mistyped validation flag
+- **WHEN** the container module is loaded and `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is missing, false, `1` or `"true"`, even when the normalized list retained the exact SQL module
+- **THEN** rotation is disabled, no child launches, and `[pi-cron] start timezone=UTC audit=disabled` is followed in order by `[pi-cron] task=audit outcome=nothing-to-rotate rc=na duration_ms=0 rows_deleted=0`
 
-#### Scenario: Malformed container writer list
-- **WHEN** the container writer value is a scalar, a tuple, a list with a non-string or blank member, or a malformed module name, even alongside an exact SQL member
-- **THEN** the malformed entries are preserved for rejection, rotation is disabled, and one nothing-to-rotate result with `rows_deleted=0` is reported with no child launched
+#### Scenario: Container writer omitting the SQL module
+- **WHEN** the validation Boolean is `True` and the loaded writer list is valid but omits the SQL module
+- **THEN** rotation is disabled, no child launches, and the disabled start line is followed by the nothing-to-rotate line
+
+#### Scenario: Malformed container writer input
+- **WHEN** the validation Boolean is `False`, or the loaded writer value is a scalar string, a tuple, a list with a non-string or blank member, or a malformed module name, even alongside the exact SQL member
+- **THEN** rotation is disabled, no child launches, and the disabled start line is followed by the nothing-to-rotate line
+
+#### Scenario: Complete configuration override supplies the validation Boolean
+- **WHEN** a complete configuration override supplies container writers
+- **THEN** it must supply `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` computed from its original list before any filtering, and missing input, an empty list, a scalar, a tuple, a non-string or blank member or a malformed name fails closed
 
 #### Scenario: Non-SQL writer with historical rows
 - **WHEN** the loaded audit module is a non-SQL writer and the database still holds audit rows
@@ -301,9 +309,13 @@ The generated configuration SHALL be re-rendered from the template on every web 
 - **WHEN** an operator edits `${PI_CFG_DIR}/${PI_CFG_FILE}` in a volume and restarts the web role
 - **THEN** the next start regenerates the file from the template and the README states that such edits do not persist
 
-#### Scenario: Template keeps the container-writer list
+#### Scenario: Template keeps the normalized import list and its validation Boolean
 - **WHEN** the shipped template is rendered
-- **THEN** the container-writer list stays environment-rendered without a lossy conversion so malformed members reach validation and are rejected, the `PI_DATA_DIR`-derived key defaults are retained, and neither audit override key is rendered
+- **THEN** `PI_AUDIT_CONTAINER_WRITE` is the normalized import list privacyIDEA loads (absent gives `None`; otherwise split on commas, trimmed, empty fields dropped, so a trailing comma leaves one importable writer), `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is the Boolean computed from the raw input before any field is dropped, the `PI_DATA_DIR`-derived key defaults are retained, and neither audit override key is rendered
+
+#### Scenario: Trailing-comma input keeps ordinary audit writes working
+- **WHEN** `PI_AUDIT_CONTAINER_WRITE` holds a trailing comma after the SQL writer
+- **THEN** the normalized import list contains only the SQL writer so an ordinary web audit write succeeds, while the validation Boolean is `False` so rotation is refused on the same input
 
 ### Requirement: One web worker owns audit rotation
 At most one worker across web replicas sharing a local data directory SHALL own rotation, guarded by a non-blocking exclusive lock on the regular `PI_DATA_DIR/.pi_audit_rotation.lock` file: opened without following links, blocking on special files or truncating, validated as regular, empty, owned by the runtime UID and mode 0600. A losing worker or replica SHALL serve HTTP with rotation refused and no automatic promotion.

@@ -52,9 +52,9 @@ The seven `PI_CRON_AUDIT_*` variables SHALL apply to the `pi` service only as pa
 - **WHEN** the image renders `pi.cfg` from its shipped template
 - **THEN** the rendered file contains neither `PI_AUDIT_SQL_URI` nor `PI_AUDIT_SQL_OPTIONS` unless the operator's loaded configuration adds them
 
-#### Scenario: The shipped template keeps the environment-rendered writer list
+#### Scenario: The shipped template keeps the normalized writer list and its validation Boolean
 - **WHEN** the image renders `pi.cfg` from its shipped template
-- **THEN** the container-writer list is rendered from the environment without a lossy conversion so malformed members reach validation for rejection, and the `PI_DATA_DIR`-derived key defaults are retained
+- **THEN** `PI_AUDIT_CONTAINER_WRITE` is the sole import list privacyIDEA loads (absent gives `None`; otherwise split on commas, trimmed and empty fields dropped) and `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is a separate loaded Boolean computed from the raw input before filtering (`True` only for a nonempty list of valid dot-separated Python identifiers; absent, blank, trailing comma or a malformed field gives `False`), and the `PI_DATA_DIR`-derived key defaults are retained
 
 #### Scenario: The operator supplies the loaded configuration
 - **WHEN** an operator sets an audit destination or engine option override
