@@ -398,7 +398,7 @@ for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner;
     case "$scenario" in
         gunicorn-grace) graceful=2; seed=6000 ;;
         kill-child) high=3000 ;;
-        timeout) seed=8000; task_timeout=3 ;;
+        timeout) seed=8000; high=7900; task_timeout=3 ;;
         kill-owner) seed=10000; task_timeout=5 ;;
     esac
     fixture seed "$seed"
