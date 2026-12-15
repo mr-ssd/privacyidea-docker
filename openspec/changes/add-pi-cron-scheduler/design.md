@@ -36,11 +36,13 @@ Gunicorn forwards TERM to workers. The timer checks the worker's live flag befor
 
 ### One effective configuration
 
-Remove all publication, invalidation, comparisons and reader/writer commands for `.pi_cron_audit_settings`. Ignore any old file. Cron has no rotation command, writer inference or audit settings. A web worker uses its loaded `worker.wsgi.config` as the sole source, including hooks, Flask overrides and relative-path resolution. Configuration changes take effect on web replacement. Never evaluate a second config file for deletion.
+Remove only the parity protocol for `.pi_cron_audit_settings`, including publication, invalidation, attestation and comparison. Ignore any old file. Cron has no rotation command, writer inference or audit settings. A web worker uses its loaded `worker.wsgi.config` as the sole source, including hooks, Flask overrides and relative-path resolution. Configuration changes take effect on web replacement. Never evaluate a second config file for deletion.
+
+Keep the shipped template binding `PI_AUDIT_CONTAINER_READ = os.environ.get("PI_AUDIT_CONTAINER_READ")`. It passes the operator’s reader module through verbatim and yields `None` when absent. privacyIDEA constructs the configured reader after importing the writers. Rotation ignores the reader entirely. Its presence, absence and value can neither grant nor revoke rotation eligibility. [privacyIDEA 3.14.1 container constructor](https://github.com/privacyidea/privacyidea/blob/v3.14.1/privacyidea/lib/auditmodules/containeraudit.py) (checked against the installed image 2026-12-15).
 
 The exact direct writer `privacyidea.lib.auditmodules.sqlaudit` remains eligible independently of container settings. For `privacyidea.lib.auditmodules.containeraudit`, the shipped template derives two values from one read of `PI_AUDIT_CONTAINER_WRITE`.
 
-- privacyIDEA imports only `PI_AUDIT_CONTAINER_WRITE`. Absent input gives `None`. For supplied text, split on every comma, trim each field and discard empty fields, preserving order. A trailing comma after the SQL writer therefore leaves one importable writer.
+- privacyIDEA uses `PI_AUDIT_CONTAINER_WRITE` as its sole writer import list. Absent input gives `None`. For supplied text, split on every comma, trim each field and discard empty fields, preserving order. A trailing comma after the SQL writer therefore leaves one importable writer.
 - `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is a Boolean in the loaded configuration, computed by the template with no environment switch of its own. Absent input gives `False`. Validate every trimmed field **before** discarding any. Return `True` only for a nonempty list of valid module names, including a logger-only list. Each name consists of dot-separated, nonempty Python identifiers. Blank input, leading, consecutive or trailing commas, whitespace-only fields and malformed names give `False`.
 
 A complete configuration override supplying container writers must compute the same Boolean from its original list before any filtering. A nonempty Python list of valid string names passes. Missing input, an empty list, a scalar string, a tuple, a non-string or blank member or any malformed name fails. A supplied comma-separated environment value is parsed by the template only. Never parse a loaded scalar as a list.
@@ -121,6 +123,22 @@ SMIT-92 probe comment `01a279b5-41dd-7400-befe-38b6ac0c3082` reports nine scratc
 - The loaded override rotated 8 rows to 2 and left 12 main rows intact. Raw environment alone rotated the main database from 12 to 2. Writer, destination, setting refusals and log order matched §6. The minimal Flask context ran `rotate_audit`. Direct invocation on a missing SQLite path created an empty file and no table, motivating the non-creating opens and the supervised in-child preflight above; SQLite literal-percent-versus-decoded target identity is also implementation-verified (the reviewer's probe showed a plain `file:` prefix opened the other of two files in both modes).
 - Killing the child after committed chunks yielded `rc=-9` and `rows_deleted=unknown`. The next scheduled slot reduced 3,843 rows to 10 without an intervening retry.
 
-Task 1.13 acceptance uses one web fixture with the container writer, a working reader, deletion-eligible historical rows, rotation enabled and `PI_AUDIT_CONTAINER_WRITE=privacyidea.lib.auditmodules.sqlaudit,`. Assert the normalized singleton and false flag, perform an ordinary audited web action and verify its new SQL row. In that same instance assert the two writer-refusal lines above, no rotation child and all historical rows retained through a due slot. Also exercise a valid SQL list (eligible), logger-only, missing list and loaded scalar (refused). SMIT-92 comment `01a27a0f-cd07-72b0-98c1-36c634630496` demonstrated the empty-member constructor failure with a stub backend. The paired write and refusal check remains acceptance work.
+### Task 1.13 construction check
+
+Before Proposal Review, the Developer must render the shipped template for each case, load the resulting configuration and instantiate the selected backend with real modules on installed privacyIDEA 3.14.1. Record the loaded reader, normalized writers, validation Boolean and actual constructor outcome for each row. Use a working SQL database and keys. SQL and logger below denote `privacyidea.lib.auditmodules.sqlaudit` and `privacyidea.lib.auditmodules.loggeraudit`. The writer decision assumes rotation enabled and otherwise valid settings. It describes the validator independently of constructor success.
+
+| Backend | Reader | Writer input → loaded list | Valid | Expected constructor | Writer decision |
+| --- | --- | --- | --- | --- | --- |
+| Direct SQL | absent | absent → `None` | False | succeeds | eligible |
+| Container | SQL | SQL → [SQL] | True | succeeds | eligible |
+| Container | SQL | SQL followed by a comma → [SQL] | False | succeeds | refuse |
+| Container | SQL | logger → [logger] | True | succeeds | refuse |
+| Container | absent | SQL → [SQL] | True | fails loading reader (`AttributeError`) | eligible |
+| Container | SQL | absent → `None` | False | fails iterating writers (`TypeError`) | refuse |
+| Container | absent | absent → `None` | False | fails iterating writers first (`TypeError`) | refuse |
+
+The missing-binding failures are expected negative controls. Document both required container bindings. The earlier stub checks in SMIT-92 comments `01a27a0f-cd07-72b0-98c1-36c634630496` and `01a27a21-34bf-786f-b571-732456b96cbb` isolated the empty writer and missing reader failures. Approval requires the rendered-template observations above.
+
+Task 3.2 keeps the paired web check. In one shipped-template container fixture set `PI_AUDIT_CONTAINER_READ=privacyidea.lib.auditmodules.sqlaudit` and `PI_AUDIT_CONTAINER_WRITE=privacyidea.lib.auditmodules.sqlaudit,` with rotation enabled and deletion-eligible historical rows. Assert the normalized SQL singleton and false flag. Perform an ordinary audited web action and verify its new SQL row. In that same instance assert the two §5 writer-refusal lines, no rotation child and all historical rows retained through a due slot. Keep the loaded scalar refusal control.
 
 At `00e9f54` there are 19 tasks; this pass adds task 1.13 for the template (20 total). Reopen affected tasks only. The new worker lifecycle and credential-bearing child boundary warrant Large review before Apply. Keep one change because moving deletion and removing the old path must ship together.
