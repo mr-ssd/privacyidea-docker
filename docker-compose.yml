@@ -29,7 +29,10 @@ services:
     build: .
     image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
     ports:
-      - '8080:8080'
+      - '127.0.0.1:8080:8080'
+    networks:
+      - default
+      - tls_proxy
     environment:
       - PI_DB_VENDOR=mariadb
       - PI_DB_NAME=privacyidea
@@ -42,7 +45,7 @@ services:
       - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
       - PI_PAGE_TITLE=pivacyIDEA
       - PI_SUPERUSER_REALM=administrator,api
-      - PI_BASE_URL=http://localhost:8080
+      - PI_BASE_URL=${PI_BASE_URL:-http://localhost:8080}
     secrets:
       - pi_db_password
       - pi_secret_key
@@ -127,6 +130,36 @@ services:
     # deployment of the role must pass --no-healthcheck for the same reason.
     healthcheck:
       disable: true
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    profiles: ["tls"]
+    env_file:
+      - path: ./caddy.env
+        required: false
+    command: ['/bin/sh', '/etc/caddy/caddy-guard.sh']
+    ports:
+      - '80:8080'
+      - '443:8443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy-guard.sh:/etc/caddy/caddy-guard.sh:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      pi:
+        condition: service_healthy
+    networks:
+      tls_proxy:
+        ipv4_address: 10.95.0.2
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
   wp-db:
     image: mariadb:10.11
     ports:
@@ -194,3 +227,17 @@ secrets:
 volumes:
   pi_db_data:
   wp_db_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  # Outside Docker's built-in default address pools (172.17.0.0/16–172.31.0.0/16
+  # and 192.168.0.0/16), because `pi` joins this network even with the `tls`
+  # profile inactive: a range inside a pool would turn a host that already holds
+  # such a bridge into a failed plain `make run`. The dynamic range excludes the
+  # proxy's fixed address 10.95.0.2.
+  tls_proxy:
+    ipam:
+      config:
+        - subnet: 10.95.0.0/24
+          ip_range: 10.95.0.128/25
