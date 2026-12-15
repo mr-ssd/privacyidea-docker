@@ -330,10 +330,11 @@ PY
 # Each lifecycle case uses its own web start and the loaded destination.
 # A count strictly between the seed and low watermark proves a committed batch.
 wait_partial() {
+    local limit=${1:-4000}
     for ((i=0;i<120;i++)); do
         count=$(dk exec "$web" /opt/privacyidea/bin/python -c \
           'import sqlite3; print(sqlite3.connect("file:/data/privacyidea/destination.db?mode=ro", uri=True).execute("select count(*) from pidea_audit").fetchone()[0])')
-        if ((count > 10 && count < 4000)); then return; fi
+        if ((count > 10 && count < limit)); then return; fi
         sleep 0.2
     done
     fail "rotation did not commit a partial batch"
@@ -390,16 +391,17 @@ stop_web
 echo "PASS ($scenario): one owner across workers and replicas, clean takeover"
 
 for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner; do
-    fixture seed 4000
+    seed=4000
     high=3990
     task_timeout=120
     graceful=90
     case "$scenario" in
-        gunicorn-grace) graceful=2 ;;
+        gunicorn-grace) graceful=2; seed=6000 ;;
         kill-child) high=3000 ;;
-        timeout) task_timeout=3 ;;
-        kill-owner) task_timeout=10 ;;
+        timeout) seed=8000; task_timeout=3 ;;
+        kill-owner) seed=10000; task_timeout=5 ;;
     esac
+    fixture seed "$seed"
     start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" \
         -e GUNICORN_GRACEFUL_TIMEOUT="$graceful" -e PI_CRON_TASK_TIMEOUT="$task_timeout" \
         -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK="$high" \
@@ -407,7 +409,51 @@ for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner;
     wait_line 'audit=enabled/every:1m' 15
     # The first occurrence is due a full minute after the owner starts.
     sleep 45
-    wait_partial
+    if [[ $scenario == kill-child || $scenario == kill-owner ]]; then
+        # Detect the first committed batch and signal the target process in one
+        # container exec, so a fast rotation cannot finish in between.
+        dk exec -i "$web" /opt/privacyidea/bin/python - "$scenario" "$seed" <<'PYWAITKILL'
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+import time
+
+lock = "/data/privacyidea/.pi_audit_rotation.lock"
+scenario, seed = sys.argv[1], int(sys.argv[2])
+db = sqlite3.connect("file:/data/privacyidea/destination.db?mode=ro", uri=True)
+deadline = time.monotonic() + 30
+while True:
+    try:
+        count = db.execute("select count(*) from pidea_audit").fetchone()[0]
+    except sqlite3.OperationalError:
+        count = seed
+    if 10 < count < seed:
+        break
+    if time.monotonic() >= deadline:
+        raise AssertionError("rotation did not commit a partial batch")
+    time.sleep(0.05)
+holders = []
+for proc in Path("/proc").glob("[0-9]*"):
+    try:
+        if not any(os.readlink(fd) == lock for fd in (proc / "fd").iterdir()):
+            continue
+        argv = (proc / "cmdline").read_bytes().split(b"\0")
+        env = (proc / "environ").read_bytes()
+        child = b"/opt/privacyidea/audit_rotation.py" in argv
+        if child:
+            assert b"web-audit-test" not in env and all(b"web-audit-test" not in arg for arg in argv)
+        holders.append((int(proc.name), child))
+    except (PermissionError, FileNotFoundError, ProcessLookupError):
+        continue
+assert sorted(role for _, role in holders) == [False, True], holders
+target_child = scenario == "kill-child"
+os.kill(next(pid for pid, role in holders if role == target_child), signal.SIGKILL)
+PYWAITKILL
+    else
+        wait_partial "$seed"
+    fi
     if [[ $scenario == drain || $scenario == *-grace ]]; then
         grace=120
         [[ $scenario != docker-grace ]] || grace=1
@@ -424,32 +470,6 @@ for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner;
             ! grep -q 'task=audit outcome=' "$scratch/web.log" || fail "forced stop reported completion"
         fi
     else
-        if [[ $scenario != timeout ]]; then
-            dk exec -i "$web" /opt/privacyidea/bin/python - "$scenario" <<'PY'
-import os
-from pathlib import Path
-import signal
-import sys
-
-lock = "/data/privacyidea/.pi_audit_rotation.lock"
-holders = []
-for proc in Path("/proc").glob("[0-9]*"):
-    try:
-        if not any(os.readlink(fd) == lock for fd in (proc / "fd").iterdir()):
-            continue
-        argv = (proc / "cmdline").read_bytes().split(b"\0")
-        env = (proc / "environ").read_bytes()
-        child = b"/opt/privacyidea/audit_rotation.py" in argv
-        if child:
-            assert b"web-audit-test" not in env and all(b"web-audit-test" not in arg for arg in argv)
-        holders.append((int(proc.name), child))
-    except (PermissionError, FileNotFoundError, ProcessLookupError):
-        continue
-assert sorted(role for _, role in holders) == [False, True], holders
-target_child = sys.argv[1] == "kill-child"
-os.kill(next(pid for pid, role in holders if role == target_child), signal.SIGKILL)
-PY
-        fi
         case "$scenario" in
             kill-child)
                 wait_line 'task=audit outcome=failed rc=-9 .*rows_deleted=unknown$' 10
@@ -478,7 +498,7 @@ PY
             sleep 3
             dk logs "$web" > "$scratch/web.log" 2>&1
             [[ $(grep -c 'task=audit outcome=' "$scratch/web.log") == 1 ]] || fail "early retry"
-            wait_line "task=audit outcome=$next_outcome rc=0 .*rows_deleted=$expected_count$" 120
+            wait_line "task=audit outcome=$next_outcome rc=0 .*rows_deleted=$expected_count$" 180
         fi
         dk exec "$web" curl -fsS http://localhost:8080/healthz/readyz >/dev/null || fail "web lost readiness"
         dk logs "$web" > "$scratch/web.log" 2>&1
