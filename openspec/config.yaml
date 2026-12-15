@@ -34,7 +34,7 @@ context: |
     - ShellCheck with severity error over the tracked scripts
     - actionlint on the workflows
     - bash tests/test-release-input.sh (release input accept/reject cases)
-    - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.19 or newer)
+    - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.24 or newer, because the proxy declares the optional env_file long form)
     - bash tests/test-compose-hardening.sh --no-image (compose hardening contract,
       render-only) and bash tests/test-compose-hardening.sh against the built image
     - bash tests/test-healthcheck-probe.sh (the shipped readiness probe against

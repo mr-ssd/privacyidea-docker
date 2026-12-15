@@ -31,7 +31,7 @@ docker build --build-arg PI_VERSION=${PI_VERSION} -t privacyidea:test .        #
 container-structure-test test --image privacyidea:test --config structure-tests.yaml   # CST v1.22.1 installed in CI
 docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
 docker compose --file docker-compose-test.yml down -v
-bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.19+)
+bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.24+)
 bash tests/test-compose-hardening.sh                                           # ci.yml compose-hardening job (--no-image) and per-arch step (needs a built image)
 bash tests/test-compose-hardening-cases.sh                                     # ci.yml compose-hardening job fail-closed cases
 bash tests/test-healthcheck-probe.sh                                           # ci.yml healthcheck-probe job (local listeners, no image)
@@ -46,7 +46,7 @@ The spec-driven change flow (`README.md` → "Change flow") adds one more gate. 
 bash tools/openspec/run.sh validate --all --strict        # checks: openspec-validate
 bash tools/openspec/run.sh validate --archived            # checks: openspec-validate-archived
 bash tests/test-release-input.sh                          # checks: release-input-tests
-bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.19+)
+bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.24+; the replacing !override needs 2.25)
 bash tests/test-compose-hardening.sh                      # checks: compose-hardening (needs make build IMAGE=privacyidea IMAGE_TAG=test; --no-image without)
 bash tests/test-healthcheck-probe.sh                      # checks: healthcheck-probe (local listeners, no image)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
@@ -65,7 +65,7 @@ Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, 
 
 ```text
 Dockerfile                 multi-stage build; venv at /opt/privacyidea, nobody, tini, VOLUME /data/privacyidea (Dockerfile:1–50)
-docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); secrets come from seven files under secrets/ through *_FILE variables; publishes 8080, 8081 and loopback-only 3306/3307
+docker-compose.yml         demo stack: pi + mariadb (pi-db), wordpress + mariadb (wp-db); secrets come from seven files under secrets/ through *_FILE variables; publishes pi loopback-only on 127.0.0.1:8080, wordpress 8081 and loopback-only 3306/3307; an optional `tls` profile adds a TLS-terminating `caddy` proxy that publishes host 80 and 443, holds the fixed address 10.95.0.2 on the `tls_proxy` network and runs with every capability dropped
 docker-compose-test.yml    test stack: pi-app (build with PI_VERSION=main) + sut running ./run-tests.sh (docker-compose-test.yml:1–19); keeps inline values as the CI fixture
 docker-compose-backup-test.yml  round-trip fixture: named /data/privacyidea volume plus a MariaDB service, so the backup/restore check can address the data volume and run a backup-only external-database scenario; not a supported deployment
 Makefile                   build/push/run/secrets/backup/restore/cleanup-secrets/cleanup/test/help targets; secrets generation over the seven root IDs, staged in secrets/.make/ under the shared lock
@@ -75,7 +75,7 @@ secrets/                   generated, git-ignored dev secret files (0700 directo
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions (including the readiness probe and the `curl` it uses), bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract and idempotent secret generation; test-compose-hardening.sh: compose hardening contract (compose-dir inventory, escalation/capability/logging/readiness policy, image HEALTHCHECK compared with the rendered probe); test-compose-hardening-cases.sh: its fail-closed regression cases; test-healthcheck-probe.sh: the shipped probe's listener selection and request contract against local listeners; test-enckey-canary.sh: the canary exit-status contract against the built image; test-backup-restore.sh: the SQLite backup/restore round trip, restored readiness and every refusal, plus the backup-only MariaDB scenario (the last two need make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
+tests/                     test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract (Compose 2.24+; the replacing !override needs 2.25) and idempotent secret generation; test-compose-hardening.sh: compose hardening contract (compose-dir inventory, escalation/capability/logging/readiness policy, the exact `127.0.0.1:8080->8080/tcp` privacyIDEA mapping in both stacks, the default render omitting the profile-gated proxy and the named `tls` render limiting it to host 80/443, the proxy's optional caddy.env declaration, digest pin and profile list parsed from the `services.caddy` YAML node, a Compose 2.24 floor gate, image HEALTHCHECK compared with the rendered probe); test-compose-hardening-cases.sh: its fail-closed regression cases, including the guard's stub-`caddy` contract; test-backup-restore.sh: the SQLite backup/restore round trip, restored readiness and every refusal, plus the backup-only MariaDB scenario; test-healthcheck-probe.sh: the shipped probe's listener selection and request contract against local listeners; test-enckey-canary.sh: the canary exit-status contract against the built image (the image half of test-compose-hardening.sh, test-backup-restore.sh and test-enckey-canary.sh need make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41

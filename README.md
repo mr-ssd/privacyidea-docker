@@ -58,6 +58,14 @@ make run
 
 `make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the privacyIDEA stack with Compose. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
 
+`pi` publishes its plain-HTTP port on the host loopback only (`127.0.0.1:8080`), so the stack serves <http://localhost:8080> on the host and no interface on the network. The login is unchanged. Remote access goes through the optional [TLS reverse proxy](#tls-reverse-proxy-tls-profile); publishing plain HTTP on the network is the deliberate override described under [Publishing privacyIDEA beyond loopback](#publishing-privacyidea-beyond-loopback).
+
+A loopback publish is only a host-only guarantee on a daemon that keeps it off the network: Docker releases older than **28.0.0** let hosts on the same L2 segment reach ports published to localhost, and direct routing to the container network (`allow-direct-routing`, a `routed` gateway mode) re-exposes published ports. Run Docker Engine 28.0.0 or newer with direct routing off, or treat `127.0.0.1:8080` as network-reachable.
+
+Rendering the stack needs **Compose 2.24 or newer**: the TLS proxy declares the optional `env_file` long form (`required: false`), which 2.19–2.23 reject at load with `services.caddy.env_file.0 must be a string` (exit 15), even with the profile inactive. A missing `caddy.env` is supported on a fresh checkout — it only keeps the proxy from starting until you create it.
+
+`PI_BASE_URL` defaults to `http://localhost:8080`, which keeps token-enrol and password-reset links pointing at the local stack. A TLS deployment sets it to the proxy's public HTTPS origin, for example `PI_BASE_URL=https://pi.example.com`, and the stack passes the value through unchanged.
+
 The `pi` service runs with no Linux capabilities (`cap_drop: ["ALL"]`), `no-new-privileges`, and Docker `json-file` logs bounded to five 10 MB files per container; the compose hardening check rejects `privileged: true` and `cap_add`. Its health status in `docker compose ps` comes from `/usr/local/bin/privacyidea_healthcheck.sh`, which follows the listener the entrypoint serves and refuses one it cannot mirror, in which case supply a matching probe. The published image carries the same `HEALTHCHECK`. Build the matching image before recreating any service, including the example stack, because an older image has no probe executable, and recreate the container after changing the TLS mount so the listener and the probe's observed files agree.
 
 > [!CAUTION]
@@ -68,6 +76,118 @@ The `pi` service runs with no Linux capabilities (`cap_drop: ["ALL"]`), `no-new-
 > - Production environments must deliver `PI_SECRET_KEY`, `PI_PEPPER`, `PI_DB_PASSWORD` and `PI_ADMIN_PASSWORD` through secret files mounted for the runtime user, or through an external secret manager.
 > - Generated development files stay local: `secrets/` is git-ignored and excluded from the image build context.
 > - The admin password is random per checkout and survives `make run`; read it from `secrets/pi_admin_password`.
+
+### Publishing privacyIDEA beyond loopback
+
+The only way this repository serves privacyIDEA beyond the host loopback is an operator-written `compose.override.yaml` that you keep yourself; the repository does not track it, and it sends credentials and tokens in the clear. It has to replace the loopback mapping, not add to it:
+
+```yaml
+services:
+  pi:
+    ports: !override
+      - '8080:8080'
+```
+
+Compose loads that file automatically when it sits next to `docker-compose.yml`. Confirm the replacement before starting, because a version that does not replace leaves the loopback mapping in place beside the broad one, and the stack then serves on the network whether or not that is what you intended:
+
+```console
+docker compose -f docker-compose.yml -f compose.override.yaml config   # expect exactly one pi port, with no host_ip
+docker compose -f docker-compose.yml -f compose.override.yaml up -d --no-build pi
+```
+
+The `!override` tag replaces rather than appends only from **Compose 2.25**. Compose 2.19–2.24 accept the tag silently and append `0.0.0.0:8080` beside `127.0.0.1:8080`, so treat the rendered `ports` as the check, not the presence of the tag.
+
+### TLS reverse proxy (`tls` profile)
+
+The stack ships an optional TLS-terminating proxy, gated by the `tls` Compose profile, so remote clients reach privacyIDEA over HTTPS while `pi` stays on loopback. It publishes host ports 80 and 443, forwards to `pi:8080` over a dedicated compose network (`tls_proxy`, `10.95.0.0/24`, fixed address `10.95.0.2`), and runs with every capability dropped (`cap_drop: ["ALL"]`, no `cap_add`) and `no-new-privileges`. Nothing is published in plaintext.
+
+**Isolate before you start.** The proxy's first start publishes host 80 and 443, before any admission check can run, and a policy that names `10.95.0.2` can match from that moment. A host firewall such as UFW does not isolate it: Docker routes published traffic in the `nat` table, ahead of the `INPUT` and `OUTPUT` chains UFW uses, so published ports bypass it ([Docker and UFW](https://docs.docker.com/engine/network/packet-filtering-firewalls/#docker-and-ufw)). Use a restriction that demonstrably filters Docker-published traffic — rules in Docker's own `DOCKER-USER` chain, or an ACL or security group upstream of the host — and split it by port: allow TCP 80 only from the issuer's HTTP-01 challenge path, and TCP 443 only from your validation client. Confirm it before you grant anything, from a host that must be refused: it must reach neither port. Lift the 443 restriction only after the admission steps below pass.
+
+Copy the tracked template to the git-ignored `caddy.env` and fill in the three operator values:
+
+```console
+cp caddy.env.example caddy.env
+```
+
+| Key | Meaning |
+| :-- | :-- |
+| `CADDY_HOST` | The one DNS name the proxy serves. At most 239 characters — see the limit below. |
+| `CADDY_MODE` | `internal`, `acme` or `staging`. |
+| `CADDY_EMAIL` | One mailbox for the ACME account. Required for `acme` and `staging`, ignored and removed in `internal`. |
+
+`caddy.env` is trusted operator configuration and must never hold a credential, private key or token; it carries only these three values.
+
+The certificate source is the operator's choice, and each mode configures exactly one issuer:
+
+- `internal` — the proxy runs its own local CA. Distribute that CA's root certificate to every client that is not on the host; no public CA is involved and `CADDY_EMAIL` is unused.
+- `acme` — Let's Encrypt production, for a site name that resolves publicly to this host.
+- `staging` — Let's Encrypt staging, for trying the setup without touching production rate limits, at the cost of a certificate clients do not trust.
+
+Start the profile, and set the public base URL so links leaving privacyIDEA use the proxy instead of the loopback address:
+
+```console
+COMPOSE_PROFILES=tls PI_BASE_URL=https://pi.example.com docker compose up -d caddy
+```
+
+Name `caddy` explicitly: Compose starts its declared dependency `pi`, and the profile's other services (`wp`, `wp-db`) are left alone instead of being started for a TLS deployment. Publishing host 80 and 443 needs a rootful daemon — a rootless daemon refuses privileged host ports (`ip_unprivileged_port_start=1024`) — so on a rootless host remap both host ports to free ones: host 8080 is already `pi`'s loopback publish and cannot be reused, so use something like `8088:8080` and `8444:8443`. A rootless host cannot serve the canonical `https://<site>/` redirect, or a public ACME challenge, without an external front end on the standard ports.
+
+`pi` still publishes `127.0.0.1:8080` only. The proxy serves HTTPS only: a request for the configured site name on port 80 answers `308` to `https://<site name>/…` with no internal port, and a request with any other `Host` is redirected to that host's own HTTPS origin and never forwarded to privacyIDEA. A failed public issuance fails the TLS handshake — there is no fallback to the local CA and no plaintext service.
+
+The proxy refuses to start, with a diagnostic that names the field and the reason only and never the value, when `caddy.env` is missing or a value is invalid; neither port opens. The site name must be a whole DNS name (labels of 1–63 letters, digits or interior hyphens, no scheme, port, wildcard, empty label or IP literal), the mode must be one of the three, and a public mode needs a single well-formed mailbox. Two delivery-path facts matter when you edit the file:
+
+- Compose interpolates `env_file` values, so a literal `$` must be written `$$`. A single `$` expands and silently yields a different value instead of a refusal.
+- Compose strips the CR of a CRLF line ending before the guard sees it, so a CRLF file is accepted while a CR or LF inside a value is refused.
+
+The site name is limited to **239 characters** even though DNS allows 253: the proxy names its certificate-issuance lock `issue_cert_<host>.lock` and a file name stops at 255 bytes, so a longer name starts and redirects but never obtains a certificate.
+
+> [!NOTE]
+> Publish both host ports. The redirect always advertises the canonical HTTPS origin `https://<site name>/`, so an operator who publishes only the proxy's HTTPS container port (`8443:8443`) is redirected to a `443` that nothing answers on.
+
+#### The range can collide
+
+`tls_proxy` uses `10.95.0.0/24` with the dynamic range `10.95.0.128/25` and the proxy fixed at `10.95.0.2`. Two copies of this stack on one host (two checkouts or worktrees), or a host network already using that subnet, make the second start fail with the daemon's `invalid pool request: Pool overlaps with other one on this address space` — including a plain `make run`, because `pi` joins the network even with the profile inactive.
+
+Renumbering an existing project, in this order:
+
+1. If the proxy was admitted, remove its entry from `Override Authorization Clients` and read the saved configuration back to confirm nothing grants the old address before you release it — the same read-back a failed admission check needs.
+2. Remove the project's old bridge as well as its containers: `docker compose --profile tls down`. The bridge cannot be removed while `pi` is attached, so removing only the proxy is not enough for a renumber; this step stops the whole project, which is acceptable for a renumber.
+3. Change the subnet, `ip_range` and the fixed address together in `docker-compose.yml`, then recreate the stack with general ingress still closed by the restriction above.
+4. Verify the actual new address on the recreated network: the proxy alone holds it, and no other endpoint does (admission step 1).
+5. Add the new address to `Override Authorization Clients` and run the client check under isolation; open general ingress only after it passes (admission steps 2–4).
+
+To run a second stack beside the first instead of renumbering, give it its own subnet **and its own host ports**: its `pi` cannot also publish host 8080, so give it a different loopback port (for example `127.0.0.1:8088:8080`), and its proxy different host ports. Two instances cannot both publish host 8080, and only one can own the standard 80/443 pair.
+
+#### Admission: verify before you admit traffic
+
+The proxy terminates TLS, so privacyIDEA attributes a proxied request to the proxy until you grant its address. Admission is therefore ordered, with general ingress still closed by the upstream restriction above:
+
+1. **Network and address** — only privacyIDEA and the proxy are attached to `tls_proxy`, and the proxy alone holds `10.95.0.2`. Inspect the project network and compare the endpoint IDs and addresses; `docker compose ps` shows published ports, not bridge ownership. Restrict who may attach a container to the network: any other container on it can take part in the traffic.
+2. **The grant** — add `10.95.0.2` to **Override Authorization Clients** as described below, without dropping entries that were already there.
+3. **The client check** — from an allowed test client, confirm the effective policy and the audit address you expect. Any other result revokes the grant just added: the proxy or a gateway address, an unexpected policy even with the right audit address, a third address, or an inconclusive answer. Remove the entry, read the saved configuration back to confirm it no longer grants `10.95.0.2`, and keep general ingress closed until the check produces the expected result.
+4. **Open ingress** — only after step 3 passes, relax the upstream restriction to your intended clients.
+
+#### Override Authorization Clients
+
+Set **Config → System → Override Authorization Clients** in the admin UI to `10.95.0.2`, or write the same key through the admin API — `POST /system/setConfig` with a flat JSON body:
+
+```text
+{"OverrideAuthorizationClient": "10.95.0.2"}
+```
+
+The stack never sets this value itself: no compose value, image hook or bootstrap script applies it, so a deployment runs with it unset until an operator sets it. An unset value is **not** fail-closed — every proxied request is attributed to the proxy, and a policy that names `10.95.0.2` can still match while the setting is unset — which is why the admission steps above come first. Enter one address, never a subnet. If the field already holds entries, read it, keep them and add `10.95.0.2`: the single-value write above assumes an empty field and would drop the rest.
+
+#### Retiring the proxy
+
+Do these in order; do not skip the first step.
+
+1. Remove the proxy's entry from **Override Authorization Clients** before any address reuse, keeping the entries that were there before and clearing the field only if it was empty. Check the saved configuration to confirm that no entry or overlapping range still grants `10.95.0.2`.
+2. Remove only the proxy, not the stack: `docker compose --profile tls rm -sf caddy` (a `compose down` stops unrelated services too), then drop `COMPOSE_PROFILES=tls`. Keep the `/data` and `/config` volumes — they hold the CA keys.
+3. Undo any broad `compose.override.yaml` publish and restore `PI_BASE_URL`, then recreate `pi`.
+4. Verify that only `127.0.0.1:8080` is published and no proxy listener remains.
+
+`pi` keeps its `tls_proxy` membership, so the network exists whenever the stack runs and `docker network rm` refuses with `network … has active endpoints`; recreating `pi` re-creates it too. To free or renumber the range, remove `pi`'s `tls_proxy` membership in `docker-compose.yml`, recreate `pi`, and only then remove the network — or use `docker compose down` when stopping the whole project is acceptable.
+
+Reverting the compose file instead of retiring only the proxy reopens plain HTTP on every interface unless the loopback binding is kept.
 
 ## Configuration
 
@@ -97,6 +217,7 @@ The kheeklab privacyIDEA container can create a default admin user by setting th
 | `PI_DB_PORT` | Database port. For on postgres use it support multiple hosts with comma separated | depnds on PI_DB_VENDOR default for each type |
 | `PI_DB_ARGS` | Additional DB attributes as comma-separated `key=value` pairs; commas become `&`, and values are inserted verbatim without URL-encoding. Avoid `&`, `=`, `%`, `,`, and spaces inside values | |
 | `SQLALCHEMY_DATABASE_URI` | Full SQL connection string. If set it will override all PI_DB_* settings | |
+| `PI_BASE_URL` | Public base URL for token-enrol and password-reset links and external redirects. Set it to the proxy's public HTTPS origin in a `tls` deployment; the compose stacks default it to `http://localhost:8080` | http://localhost:8080 |
 | `PI_CACHE_TYPE` | privacyIDEA cache type | simple |
 | `PI_PEPPER` | This is used to encrypt the admin passwords | |
 | `PI_PEPPER_FILE` | Path to a file that supplies `PI_PEPPER`; the file content is the single value | |

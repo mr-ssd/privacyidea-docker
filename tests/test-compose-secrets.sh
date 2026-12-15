@@ -10,10 +10,14 @@
 # port published beyond loopback. The dev generation path is then exercised in a
 # throwaway copy, including its lock protocol and cleanup.
 #
-# Requires Docker Compose 2.19 or newer: `config --format json` arrived in 2.19
-# and this check asserts that JSON shape (verified on v5.6.0). Rendering does
-# not open the secret files, and the generation cases run only in a temporary
-# copy, so the repository never gains a secret file.
+# Requires Docker Compose 2.24 or newer: the proxy in the root file declares the
+# optional `env_file` long form, which 2.19 and 2.23 reject at load with
+# `services.caddy.env_file.0 must be a string` (measured at exit 15), and
+# `config --format json` arrived in 2.19. 2.24 omits the implicit secret `target`
+# that later releases render, so an absent target is read as `/run/secrets/<source>`
+# and the same assertions pass on both. Rendering does not open the secret
+# files, and the generation cases run only in a temporary copy, so the
+# repository never gains a secret file.
 #
 # Output names the compose file, the service or key and the failed assertion,
 # the expected form or render status. It never prints a rendered value, a
@@ -88,7 +92,7 @@ compose_supports_json() {
   if [ "$major" -gt 2 ]; then
     return 0
   fi
-  if [ "$major" -eq 2 ] && [ "$minor" -ge 19 ]; then
+  if [ "$major" -eq 2 ] && [ "$minor" -ge 24 ]; then
     return 0
   fi
   return 1
@@ -179,8 +183,10 @@ check_secret_files() {
   fi
 }
 
-# Compare one grant's rendered target exactly. The rendered target field itself
-# is compared: an absent, null or non-string target is a failure, never a reason
+# Compare one grant's rendered target. Compose renders the implicit default
+# target explicitly from 2.26 on; 2.24 omits the key for the same grant, so an
+# absent `target` key means `/run/secrets/<source>` and is accepted, while a
+# present null, empty, non-string or different target is a failure
 # to fall back to the default path.
 expect_grant_target() {
   local file="$1"
@@ -189,10 +195,12 @@ expect_grant_target() {
   local source="$4"
 
   if ! jq -e --arg svc "$service" --arg src "$source" --arg expected "/run/secrets/$source" '
-    [.services[$svc].secrets[]? | select(.source == $src) | .target] as $targets
-    | ($targets | length) == 1
-      and (($targets[0] | type) == "string")
-      and ($targets[0] == $expected)
+    [.services[$svc].secrets[]? | select(.source == $src)] as $grants
+    | ($grants | length) == 1
+      and (
+        (($grants[0] | has("target")) | not)
+        or (($grants[0].target | type) == "string" and $grants[0].target == $expected)
+      )
   ' "$rendered" >/dev/null 2>&1; then
     fail "$file: service '$service' grant '$source' does not mount at '/run/secrets/$source'"
     return 1
@@ -393,12 +401,21 @@ check_diagnostics() {
     "$file: service 'pi' variable 'PI_PEPPER_FILE' should be '/run/secrets/pi_pepper', got a different value" \
     expect_env_path "$file" "$rendered" pi PI_PEPPER_FILE /run/secrets/pi_pepper
 
-  # A rendered grant with no target, or a non-string target, must fail rather
-  # than fall back to the default path.
+  # An absent target is the documented default. Compose 2.24 omits the key for
+  # the same grant 2.26 renders as '/run/secrets/<source>', so it passes; a
+  # non-string target is still a failure.
   printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password"}],"environment":{}}}}' >"$tmp/absent.json"
-  expect_exact_failure "a grant with no rendered target" \
-    "$tmp/absent.json: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'" \
-    expect_grant_target "$tmp/absent.json" "$tmp/absent.json" pi pi_admin_password
+  if ( expect_grant_target "$tmp/absent.json" "$tmp/absent.json" pi pi_admin_password ) \
+      >"$tmp/absent.out" 2>"$tmp/absent.err"; then
+    pass
+  else
+    fail "an absent rendered target was rejected instead of treated as '/run/secrets/pi_admin_password'"
+  fi
+
+  printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password","target":null}],"environment":{}}}}' >"$tmp/null.json"
+  expect_exact_failure "a grant with a null rendered target" \
+    "$tmp/null.json: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'" \
+    expect_grant_target "$tmp/null.json" "$tmp/null.json" pi pi_admin_password
 
   printf '%s\n' '{"services":{"pi":{"secrets":[{"source":"pi_admin_password","target":12}],"environment":{}}}}' >"$tmp/nonstring.json"
   expect_exact_failure "a grant with a non-string rendered target" \
@@ -990,7 +1007,7 @@ main() {
   fi
   compose_version="${compose_version#v}"
   if ! compose_supports_json "$compose_version"; then
-    fail "docker compose: version ${compose_version} is older than the required 2.19"
+    fail "docker compose: version ${compose_version} is older than the required 2.24, which the proxy's optional env_file form needs"
     printf '%d passed, %d failed\n' "$passed" "$failed" >&2
     return 1
   fi

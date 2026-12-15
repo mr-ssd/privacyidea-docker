@@ -1,0 +1,35 @@
+# Site configuration for the optional `tls` profile's proxy.
+#
+# The proxy binds its unprivileged container ports and keeps Caddy's default
+# forwarding handling, which replaces an incoming X-Forwarded-For with the
+# address it observed instead of trusting the client's. The HTTP listener only
+# redirects; nothing is proxied in the clear.
+#
+# Snippet definitions must precede the site block: an `import` is resolved while
+# the file is parsed, so a snippet defined after its use fails with
+# `adapting config using caddyfile: File to import not found`.
+{
+	http_port 8080
+	https_port 8443
+}
+
+(tls_internal) {
+	tls internal
+}
+
+(tls_acme) {
+	tls {$CADDY_EMAIL} {
+		ca https://acme-v02.api.letsencrypt.org/directory
+	}
+}
+
+(tls_staging) {
+	tls {$CADDY_EMAIL} {
+		ca https://acme-staging-v02.api.letsencrypt.org/directory
+	}
+}
+
+https://{$CADDY_HOST} {
+	import tls_{$CADDY_MODE}
+	reverse_proxy pi:8080
+}
