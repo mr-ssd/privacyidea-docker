@@ -22,7 +22,7 @@ On every start of the web role the entrypoint SHALL select the mount directory, 
 - **THEN** neither the `pre-configure` nor the `pre-startup` hooks run, so the web role's hooks never execute a second time from the scheduler container
 
 ### Requirement: Startup hands off to gunicorn with exec
-For the web role the entrypoint SHALL replace itself with gunicorn through `exec`, so gunicorn is a direct child of tini and receives Docker's SIGTERM for a graceful shutdown. For the scheduler role it SHALL replace itself with the scheduler process through `exec`, so the scheduler is a direct child of tini and receives SIGTERM.
+For the web role the entrypoint SHALL replace itself with gunicorn through `exec`, so gunicorn is a direct child of tini and receives Docker's SIGTERM for a graceful shutdown; audit rotation SHALL run only after the web gate has passed and inside that worker lifecycle, never as a sibling process of gunicorn. For the scheduler role it SHALL replace itself with the scheduler process through `exec`, so the scheduler is a direct child of tini and receives SIGTERM.
 
 #### Scenario: Container is stopped
 - **WHEN** the web role receives SIGTERM
@@ -39,3 +39,11 @@ For the web role the entrypoint SHALL replace itself with gunicorn through `exec
 #### Scenario: Scheduler role is stopped
 - **WHEN** the scheduler role receives SIGTERM
 - **THEN** the scheduler receives the signal directly through tini and exits after the task it is running, if any, completes
+
+#### Scenario: A failed web gate starts no rotation
+- **WHEN** a hook, the configuration render, bootstrap, the schema upgrade or the encryption-key canary gate refuses startup
+- **THEN** startup stops before gunicorn starts, no rotation timer starts and no audit rotation runs
+
+#### Scenario: Worker lifecycle owns rotation
+- **WHEN** the web gate passes over the HTTP or the TLS path
+- **THEN** the entrypoint execs gunicorn directly, it serves requests, and the rotation timer and its drain run inside its worker lifecycle
