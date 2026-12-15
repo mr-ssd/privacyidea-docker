@@ -23,11 +23,18 @@ PI_ENCFILE = os.environ.get("PI_ENCFILE", os.path.join(PI_DATA_DIR, "keys", "enc
 PI_HSM = os.environ.get("PI_HSM", "default")
 PI_AUDIT_NO_SIGN = os.environ.get("PI_AUDIT_NO_SIGN", "False").lower() == "true"
 PI_AUDIT_MODULE = os.environ.get("PI_AUDIT_MODULE", "privacyidea.lib.auditmodules.sqlaudit")
-# Rendered so the scheduler role can read the effective container-writer list.
-# A missing value stays missing evidence; it is never replaced with a default.
-PI_AUDIT_CONTAINER_WRITE = [member.strip() for member in os.environ[
-    "PI_AUDIT_CONTAINER_WRITE"].split(",") if member.strip()] \
-    if "PI_AUDIT_CONTAINER_WRITE" in os.environ else None
+# Validate before filtering. A complete configuration override must compute
+# this Boolean from its original writer list, including any empty members.
+_writer_input = os.environ.get("PI_AUDIT_CONTAINER_WRITE")
+_writer_fields = [] if _writer_input is None else [
+    field.strip() for field in _writer_input.split(",")
+]
+PI_AUDIT_CONTAINER_WRITE_INPUT_VALID = bool(_writer_fields) and all(
+    all(part.isidentifier() for part in field.split(".")) for field in _writer_fields
+)
+PI_AUDIT_CONTAINER_WRITE = (
+    None if _writer_input is None else [field for field in _writer_fields if field]
+)
 PI_AUDIT_CONTAINER_READ = os.environ.get("PI_AUDIT_CONTAINER_READ")
 # PI_AUDIT_KEY_PRIVATE will be used only when PI_AUDIT_NO_SIGN is True
 PI_AUDIT_KEY_PRIVATE = os.environ.get("PI_AUDIT_KEY_PRIVATE_PATH",
