@@ -232,8 +232,12 @@ Rotation SHALL run only when the loaded configuration names the exact SQL audit 
 - **THEN** rotation is enabled
 
 #### Scenario: Container writer listing the SQL module
-- **WHEN** the loaded audit module is the exact container module, `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is the literal Boolean `True`, and an independently valid loaded writer list contains the exact SQL module
+- **WHEN** the loaded audit module is the exact container module, `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is the literal Boolean `True`, and the validated normalized `PI_AUDIT_CONTAINER_WRITE` list contains the exact SQL module
 - **THEN** rotation is enabled
+
+#### Scenario: Container reader is excluded from rotation eligibility
+- **WHEN** `PI_AUDIT_CONTAINER_READ` is present, absent or holds any value while the writer evidence is otherwise valid or invalid
+- **THEN** the reader value neither grants nor revokes rotation eligibility and is not evidence for or against rotation
 
 #### Scenario: Missing, false or mistyped validation flag
 - **WHEN** the container module is loaded and `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is missing, false, `1` or `"true"`, even when the normalized list retained the exact SQL module
@@ -245,7 +249,7 @@ Rotation SHALL run only when the loaded configuration names the exact SQL audit 
 
 #### Scenario: Malformed container writer input
 - **WHEN** the validation Boolean is `False`, or the loaded writer value is a scalar string, a tuple, a list with a non-string or blank member, or a malformed module name, even alongside the exact SQL member
-- **THEN** rotation is disabled, no child launches, and the disabled start line is followed by the nothing-to-rotate line
+- **THEN** the refusal rests on the separate validation Boolean and loaded writer list, rotation is disabled, no child launches, and the disabled start line is followed by the nothing-to-rotate line
 
 #### Scenario: Complete configuration override supplies the validation Boolean
 - **WHEN** a complete configuration override supplies container writers
@@ -309,13 +313,17 @@ The generated configuration SHALL be re-rendered from the template on every web 
 - **WHEN** an operator edits `${PI_CFG_DIR}/${PI_CFG_FILE}` in a volume and restarts the web role
 - **THEN** the next start regenerates the file from the template and the README states that such edits do not persist
 
-#### Scenario: Template keeps the normalized import list and its validation Boolean
+#### Scenario: Template keeps the normalized import list, its validation Boolean and the reader binding
 - **WHEN** the shipped template is rendered
-- **THEN** `PI_AUDIT_CONTAINER_WRITE` is the normalized import list privacyIDEA loads (absent gives `None`; otherwise split on commas, trimmed, empty fields dropped, so a trailing comma leaves one importable writer), `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is the Boolean computed from the raw input before any field is dropped, the `PI_DATA_DIR`-derived key defaults are retained, and neither audit override key is rendered
+- **THEN** `PI_AUDIT_CONTAINER_WRITE` is the normalized import list privacyIDEA loads (absent gives `None`; otherwise split on commas, trimmed, empty fields dropped, so a trailing comma leaves one importable writer), `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` is the Boolean computed from the raw input before any field is dropped, `PI_AUDIT_CONTAINER_READ = os.environ.get("PI_AUDIT_CONTAINER_READ")` is retained verbatim (absent gives `None`, no fabricated default) and excluded from rotation eligibility, the `PI_DATA_DIR`-derived key defaults are retained, and neither audit override key is rendered
 
 #### Scenario: Trailing-comma input keeps ordinary audit writes working
-- **WHEN** `PI_AUDIT_CONTAINER_WRITE` holds a trailing comma after the SQL writer
-- **THEN** the normalized import list contains only the SQL writer so an ordinary web audit write succeeds, while the validation Boolean is `False` so rotation is refused on the same input
+- **WHEN** `PI_AUDIT_CONTAINER_WRITE` holds a trailing comma after the SQL writer and the SQL reader is configured
+- **THEN** the normalized import list contains only the SQL writer so an ordinary web SQL audit write through the shipped template succeeds, while the validation Boolean is `False` so rotation is refused on the same input with the two fixed lines and historical rows survive a due slot
+
+#### Scenario: Rendered template constructs the container audit backend
+- **WHEN** the shipped template is rendered and the selected backend is instantiated with real modules on the installed privacyIDEA 3.14.1
+- **THEN** direct SQL with both container bindings absent constructs, the container module with the SQL reader and a SQL, trailing-comma SQL or logger-only writer list constructs (the last two refusing rotation), a missing reader with valid SQL writers raises `AttributeError`, and missing writers raise `TypeError` first including when both container bindings are absent; the two failing cases are documented as expected negative controls
 
 ### Requirement: One web worker owns audit rotation
 At most one worker across web replicas sharing a local data directory SHALL own rotation, guarded by a non-blocking exclusive lock on the regular `PI_DATA_DIR/.pi_audit_rotation.lock` file: opened without following links, blocking on special files or truncating, validated as regular, empty, owned by the runtime UID and mode 0600. A losing worker or replica SHALL serve HTTP with rotation refused and no automatic promotion.
