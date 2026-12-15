@@ -274,6 +274,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for reader in (None,sql,"other"):
             assert r.accepts_writer(dict(config,PI_AUDIT_MODULE=r.CONTAINER, PI_AUDIT_CONTAINER_READ=reader,
                                         PI_AUDIT_CONTAINER_WRITE=writers, PI_AUDIT_CONTAINER_WRITE_INPUT_VALID=flag)) == eligible
+    for module, writers in [("privacyidea.lib.auditmodules.loggeraudit",None),
+                            (r.CONTAINER,["privacyidea.lib.auditmodules.loggeraudit"]),
+                            (r.CONTAINER,[]), (r.CONTAINER,None)]:
+        worker,lines = startup(dict(config,PI_AUDIT_MODULE=module,PI_AUDIT_CONTAINER_WRITE=writers,
+                                    PI_AUDIT_CONTAINER_WRITE_INPUT_VALID=True),env)
+        assert not hasattr(worker,"audit_rotation")
+        assert lines == ["[pi-cron] "+r.DISABLED,
+                         "[pi-cron] task=audit outcome=nothing-to-rotate rc=na duration_ms=0 rows_deleted=0"]
     for settings, text, warning in [
         ({"PI_CRON_AUDIT_HOUR":"0"},"daily@00:00Z",None),
         ({"PI_CRON_AUDIT_HOUR":"99"},"daily@02:00Z","invalid PI_CRON_AUDIT_HOUR; using 2"),
@@ -302,6 +310,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert lines == ["[pi-cron] audit refused: cannot lock rotation","[pi-cron] "+r.DISABLED]
         assert inode == lock.lstat().st_ino
         lock.unlink()
+    with patch("threading.Thread.start",side_effect=RuntimeError("fixture")):
+        worker,lines = startup(config,env)
+        assert not hasattr(worker,"audit_rotation")
+        assert lines == ["[pi-cron] audit refused: scheduler start failed","[pi-cron] "+r.DISABLED]
     owner,lines = startup(config,env)
     assert lines == ["[pi-cron] start timezone=UTC audit=enabled/daily@02:00Z"]
     foreign = SimpleNamespace(pid=0, audit_rotation=owner.audit_rotation)
@@ -340,6 +352,8 @@ wait_line() {
 scenario=worker-ownership
 fixture seed
 start_web -e GUNICORN_WEB_CONCURRENCY=2 -e PI_CRON_AUDIT_INTERVAL=1m \
+    -e PI_AUDIT_MODULE=privacyidea.lib.auditmodules.containeraudit \
+    -e PI_AUDIT_CONTAINER_READ="$sql" -e PI_AUDIT_CONTAINER_WRITE="$sql" \
     -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
 wait_line 'audit refused: another worker holds rotation' 20
 dk run -d --name "$prefix-peer" -v "$volume:/data/privacyidea" \
