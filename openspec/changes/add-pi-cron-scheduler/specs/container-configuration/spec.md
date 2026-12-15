@@ -30,14 +30,18 @@ The scheduler role SHALL read the same rendered `pi.cfg`, database URI and secre
 - **THEN** the scheduler reads none of them and runs no audit rotation
 
 ### Requirement: Audit rotation settings are owned by the web role and use its loaded configuration
-The seven `PI_CRON_AUDIT_*` variables SHALL apply to the `pi` service only, preserving absent versus explicitly blank inputs. The web role SHALL read the audit destination and engine options from its loaded `pi.cfg` — `PI_AUDIT_SQL_URI` and `PI_AUDIT_SQL_OPTIONS` are effective-config-only and the shipped template renders neither key — and SHALL keep no cross-container parity record.
+The seven `PI_CRON_AUDIT_*` variables SHALL apply to the `pi` service only as pass-through entries without `=`, preserving absent versus explicitly blank inputs. The web role SHALL read the audit destination and engine options only from its loaded configuration and SHALL keep no parity record.
 
 #### Scenario: Audit settings live on the web service only
 - **WHEN** the operator stack is rendered
-- **THEN** the seven `PI_CRON_AUDIT_*` variables appear on the `pi` service, the scheduler service carries none of them, and an absent variable is not replaced by an empty one
+- **THEN** the seven `PI_CRON_AUDIT_*` variables appear on the `pi` service as pass-through environment entries without `=` (never `${…:-}` or `${…-}`), none of them appears on the scheduler service, and no other service carries them
+
+#### Scenario: Absent and blank remain distinct in the rendered service
+- **WHEN** a host `PI_CRON_AUDIT_*` variable is unset and another is set to an empty string
+- **THEN** the unset variable renders as a null entry removed from the container environment and the empty one renders as an explicit empty string
 
 #### Scenario: Destination override is honoured from the loaded configuration
-- **WHEN** the loaded `pi.cfg` sets `PI_AUDIT_SQL_URI` and `PI_AUDIT_SQL_OPTIONS`
+- **WHEN** the loaded configuration sets `PI_AUDIT_SQL_URI` and `PI_AUDIT_SQL_OPTIONS`
 - **THEN** the web role uses those values as its audit destination and engine options
 
 #### Scenario: Raw environment alone does not select a destination
@@ -47,6 +51,14 @@ The seven `PI_CRON_AUDIT_*` variables SHALL apply to the `pi` service only, pres
 #### Scenario: The shipped template renders neither override key
 - **WHEN** the image renders `pi.cfg` from its shipped template
 - **THEN** the rendered file contains neither `PI_AUDIT_SQL_URI` nor `PI_AUDIT_SQL_OPTIONS` unless the operator's loaded configuration adds them
+
+#### Scenario: The shipped template keeps the environment-rendered writer list
+- **WHEN** the image renders `pi.cfg` from its shipped template
+- **THEN** the container-writer list is rendered from the environment without a lossy conversion so malformed members reach validation for rejection, and the `PI_DATA_DIR`-derived key defaults are retained
+
+#### Scenario: The operator supplies the loaded configuration
+- **WHEN** an operator sets an audit destination or engine option override
+- **THEN** the README states they bind-mount a modified `/opt/templates/pi-config.template` (or use a derived image) or set `PRIVACYIDEA_CONFIGFILE` to a mounted complete configuration, and that editing the generated `${PI_CFG_DIR}/${PI_CFG_FILE}` in a volume is overwritten on the next start
 
 #### Scenario: No parity record exists
 - **WHEN** the web role and the scheduler role start, reconfigure or stop

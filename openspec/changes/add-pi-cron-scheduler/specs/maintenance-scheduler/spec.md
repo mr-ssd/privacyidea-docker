@@ -171,18 +171,22 @@ The web role SHALL run audit rotation on every start where rotation is enabled, 
 - **THEN** audit rotation still runs on its schedule
 
 ### Requirement: Audit rotation settings live on the web role and refuse invalid active inputs
-The seven `PI_CRON_AUDIT_*` settings SHALL be read by the web role only. `ROTATE` SHALL default on only when absent, and an explicit off switch SHALL ignore the retention inputs. A supplied invalid or blank enablement, active age, watermark or chunk size SHALL disable rotation alone with the audit refusal and never substitute a default retention.
+The seven `PI_CRON_AUDIT_*` settings SHALL be read by the web role only, checking presence before trimming: only an absent `ROTATE` defaults on, an explicit off switch bypasses the retention inputs, a positive age bypasses the watermarks, and supplied blank or invalid enablement or active retention disables rotation alone with the audit refusal and no default retention.
+
+#### Scenario: Absent enablement defaults on
+- **WHEN** `PI_CRON_AUDIT_ROTATE` is absent from the environment and no retention input is invalid
+- **THEN** rotation is enabled at its documented defaults
 
 #### Scenario: Explicit off switch
-- **WHEN** `PI_CRON_AUDIT_ROTATE` is a valid off value and retention inputs are also set
+- **WHEN** `PI_CRON_AUDIT_ROTATE` is a valid off value and retention inputs are also set or invalid
 - **THEN** rotation is disabled, the retention inputs are unused, and no refusal is logged
 
 #### Scenario: Blank or invalid enablement
-- **WHEN** `PI_CRON_AUDIT_ROTATE` is blank or not a valid boolean
+- **WHEN** `PI_CRON_AUDIT_ROTATE` is supplied but empty, whitespace-only, or not a valid boolean
 - **THEN** rotation alone is disabled with the invalid-rotation-arguments refusal and the other server behaviour continues
 
 #### Scenario: Blank or malformed active retention
-- **WHEN** an active age, watermark or chunk size is blank, malformed, non-positive, or the low watermark is not below the high watermark
+- **WHEN** an active age, watermark or chunk size is supplied empty or whitespace-only, malformed, non-positive, or the low watermark is not below the high watermark
 - **THEN** rotation alone is disabled with the invalid-rotation-arguments refusal and no rows are deleted
 
 #### Scenario: Watermark retention
@@ -202,7 +206,7 @@ The seven `PI_CRON_AUDIT_*` settings SHALL be read by the web role only. `ROTATE
 - **THEN** no row is deleted and the run is reported as having nothing to rotate
 
 ### Requirement: Audit rotation schedule is configurable by hour or interval
-Audit rotation SHALL run daily at `PI_CRON_AUDIT_HOUR` (0 to 23, default 2 UTC). A positive `PI_CRON_AUDIT_INTERVAL` in whole minutes or with an `m`, `h` or `d` suffix SHALL take precedence and run first one full interval after start, with a conflict warning. A blank or invalid active schedule SHALL warn and use daily 02:00 UTC.
+Audit rotation SHALL run daily at `PI_CRON_AUDIT_HOUR` (0 to 23, default 2 UTC). A positive `PI_CRON_AUDIT_INTERVAL` in whole minutes or with an `m`, `h` or `d` suffix SHALL take precedence and run first one full interval after start, with a conflict warning. A blank or invalid active schedule alone SHALL warn and use daily 02:00 UTC.
 
 #### Scenario: Interval takes precedence over the hour
 - **WHEN** both `PI_CRON_AUDIT_INTERVAL` and `PI_CRON_AUDIT_HOUR` are set
@@ -213,12 +217,12 @@ Audit rotation SHALL run daily at `PI_CRON_AUDIT_HOUR` (0 to 23, default 2 UTC).
 - **THEN** rotation is daily at 00:00 UTC with no warning
 
 #### Scenario: Invalid hour
-- **WHEN** `PI_CRON_AUDIT_HOUR` is outside 0 to 23 or is not an integer
-- **THEN** a warning is logged and the default hour 2 applies
+- **WHEN** `PI_CRON_AUDIT_HOUR` is supplied empty, whitespace-only, outside 0 to 23, or not an integer
+- **THEN** a warning is logged and the default hour 2 applies without disabling rotation
 
 #### Scenario: Blank or invalid interval
-- **WHEN** `PI_CRON_AUDIT_INTERVAL` is blank or not a positive duration
-- **THEN** a warning is logged and the daily 02:00 UTC schedule applies even if an hour was provided
+- **WHEN** `PI_CRON_AUDIT_INTERVAL` is supplied empty or whitespace-only, or is not a positive duration
+- **THEN** a warning is logged and the daily 02:00 UTC schedule applies even if an hour was provided, without disabling rotation
 
 ### Requirement: Only accepted audit writers rotate
 Rotation SHALL run only when the loaded configuration names the exact SQL audit module `privacyidea.lib.auditmodules.sqlaudit`, or the exact container module `privacyidea.lib.auditmodules.containeraudit` with that exact SQL module as a nonblank member of a typed writer list. Missing, malformed, ambiguous or non-SQL writers SHALL disable rotation and report one nothing-to-rotate result with zero deletions and no child, even with historical audit rows.
@@ -232,8 +236,12 @@ Rotation SHALL run only when the loaded configuration names the exact SQL audit 
 - **THEN** rotation is enabled
 
 #### Scenario: Container writer omitting the SQL module
-- **WHEN** the container writer list omits the SQL module, contains a malformed entry, or is not a list
+- **WHEN** the container writer list is a well-formed list of nonblank names that omits the SQL module
 - **THEN** rotation is disabled and one nothing-to-rotate result with `rows_deleted=0` is reported with no child launched
+
+#### Scenario: Malformed container writer list
+- **WHEN** the container writer value is a scalar, a tuple, a list with a non-string or blank member, or a malformed module name, even alongside an exact SQL member
+- **THEN** the malformed entries are preserved for rejection, rotation is disabled, and one nothing-to-rotate result with `rows_deleted=0` is reported with no child launched
 
 #### Scenario: Non-SQL writer with historical rows
 - **WHEN** the loaded audit module is a non-SQL writer and the database still holds audit rows
@@ -268,10 +276,37 @@ The owning worker SHALL freeze the writer, effective audit URI and engine option
 
 #### Scenario: Validated values reach the child privately
 - **WHEN** the destination and options are valid
-- **THEN** only those validated values and the writer reach the rotation child through private stdin, never as command arguments, environment credentials or a disk record
+- **THEN** only those validated values, the writer and the retention reach the rotation child through bounded private stdin, never as command arguments, inherited environment credentials or a disk record
+
+#### Scenario: Literal-percent and decoded SQLite names stay distinct
+- **WHEN** the destination directory holds both a literal-percent file such as `a%20b.db` and a decoded file `a b.db`
+- **THEN** ordinary paths and native file URIs are distinguished, the writer's exact target is preserved through both conversions or the destination is refused as ambiguous, and only the intended file can change
+
+#### Scenario: Native file URI destination
+- **WHEN** the loaded `PI_AUDIT_SQL_URI` is a native SQLite file URI
+- **THEN** the exact target it names is preserved for both the read-only inspection and the read-write rotation, or the destination is refused if ambiguity cannot be excluded
+
+### Requirement: Operators supply the loaded configuration for audit rotation
+The generated configuration SHALL be re-rendered from the template on every web start, so the loaded configuration carrying `PI_AUDIT_SQL_URI` and `PI_AUDIT_SQL_OPTIONS` SHALL come from a modified bind-mounted template, a derived image, or `PRIVACYIDEA_CONFIGFILE`; editing the generated file SHALL be documented as overwritten.
+
+#### Scenario: Modified template bind-mount
+- **WHEN** an operator bind-mounts a modified `/opt/templates/pi-config.template` or uses a derived image that changes it
+- **THEN** every web start renders the modified template and the audit destination override is in the loaded configuration
+
+#### Scenario: Complete configuration through PRIVACYIDEA_CONFIGFILE
+- **WHEN** `PRIVACYIDEA_CONFIGFILE` names a mounted complete configuration
+- **THEN** the web role loads that file and reads the destination override from it
+
+#### Scenario: Generated configuration is overwritten
+- **WHEN** an operator edits `${PI_CFG_DIR}/${PI_CFG_FILE}` in a volume and restarts the web role
+- **THEN** the next start regenerates the file from the template and the README states that such edits do not persist
+
+#### Scenario: Template keeps the container-writer list
+- **WHEN** the shipped template is rendered
+- **THEN** the container-writer list stays environment-rendered without a lossy conversion so malformed members reach validation and are rejected, the `PI_DATA_DIR`-derived key defaults are retained, and neither audit override key is rendered
 
 ### Requirement: One web worker owns audit rotation
-At most one worker across web replicas sharing a local data directory SHALL own rotation, guarded by a non-blocking exclusive lock on the regular `PI_DATA_DIR/.pi_audit_rotation.lock` file created with mode 0600, never truncated, replaced or unlinked. A losing worker or replica SHALL serve HTTP with rotation refused and no automatic promotion.
+At most one worker across web replicas sharing a local data directory SHALL own rotation, guarded by a non-blocking exclusive lock on the regular `PI_DATA_DIR/.pi_audit_rotation.lock` file: opened without following links, blocking on special files or truncating, validated as regular, empty, owned by the runtime UID and mode 0600. A losing worker or replica SHALL serve HTTP with rotation refused and no automatic promotion.
 
 #### Scenario: A second worker in one container is refused
 - **WHEN** a container runs more than one Gunicorn worker
@@ -283,7 +318,15 @@ At most one worker across web replicas sharing a local data directory SHALL own 
 
 #### Scenario: The lock file is stable and private
 - **WHEN** rotation takes ownership
-- **THEN** the lock is a regular, empty, mode-0600 `.pi_audit_rotation.lock` that is never replaced or unlinked across runs
+- **THEN** the lock is a regular, empty, mode-0600 file owned by the runtime UID that is never truncated, replaced or unlinked across runs
+
+#### Scenario: Unsafe existing lock file is refused
+- **WHEN** the lock path is a symlink, a FIFO or other special file, a non-empty file, a file with the wrong mode, or a file owned by another user
+- **THEN** it is refused without repair, replacement or unlinking, rotation is disabled locally, and the web role keeps serving
+
+#### Scenario: Lock descriptor held through the child
+- **WHEN** a rotation child is running
+- **THEN** the worker holds the same open file description through the child's reap and releases ownership only by closing it, never by an explicit unlock while a child may survive
 
 #### Scenario: A clean worker exit allows takeover
 - **WHEN** the owning worker exits cleanly and a new worker starts
@@ -295,10 +338,18 @@ At most one worker across web replicas sharing a local data directory SHALL own 
 
 #### Scenario: Read-only data directory
 - **WHEN** the data directory is read-only
-- **THEN** rotation runs only if a readable pre-existing lock file is present; otherwise it is disabled locally
+- **THEN** rotation runs only if a readable pre-existing lock file is present that passes the descriptor validation; otherwise it is disabled locally
+
+#### Scenario: Worker-exit hook outside the owning worker is a no-op
+- **WHEN** `worker_exit` is invoked in another process, such as the Gunicorn arbiter's `kill_worker` path or a different worker PID
+- **THEN** the hook raises no exception and releases no lock, controller state or descriptor it does not own
+
+#### Scenario: Worker initialisation never crashes Gunicorn
+- **WHEN** settings, writer, destination, lock or timer start fails in `post_worker_init`
+- **THEN** every failure is caught, rotation is disabled locally, any acquired lock is released, and the worker keeps serving HTTP instead of exiting
 
 ### Requirement: Rotation never creates schema or opens a target unsafely
-Before the rotation child connects, the worker SHALL validate the destination and inspect the target for `pidea_audit` with a non-creating connection. For SQLite, inspection SHALL use URI mode `ro` and rotation `rw` with `uri=true`, both requiring an existing file. A missing table, missing file or conflicting open option SHALL refuse the occurrence and create nothing.
+The worker SHALL validate the destination and options without database I/O. Inside the supervised rotation child, on its deadline before the Click command connects, a non-creating connection SHALL inspect the target for `pidea_audit`; for SQLite, inspection uses URI mode `ro` and rotation `rw` with `uri=true`, both requiring an existing file. A missing table, missing file, conflicting option or removal between preflight and rotation SHALL refuse the occurrence and create nothing.
 
 #### Scenario: Missing audit table
 - **WHEN** the target database exists but has no `pidea_audit` table
@@ -310,49 +361,65 @@ Before the rotation child connects, the worker SHALL validate the destination an
 
 #### Scenario: SQLite files are opened read-only for inspection and read-write for rotation
 - **WHEN** the destination is a valid SQLite file
-- **THEN** inspection opens it in `ro` mode and rotation in `rw` mode with `uri=true`, and a conflicting option that defeats either guarantee is refused
+- **THEN** inspection opens it in `ro` mode and rotation in `rw` mode with `uri=true`, and a conflicting connect option that defeats either guarantee is refused
+
+#### Scenario: File removed between preflight and rotation
+- **WHEN** the SQLite file disappears after the non-creating inspection and before the read-write open
+- **THEN** the rotation is refused and no file is created
 
 #### Scenario: Unreachable database
 - **WHEN** the target database cannot be reached
 - **THEN** the occurrence is refused with the database-unavailable refusal and the web role keeps serving
+
+#### Scenario: Blocking database connection is bounded and reaped
+- **WHEN** a connection or inspection blocks inside the supervised child
+- **THEN** the child is bound by the task timeout, fully reaped and reported as a failed occurrence, while worker start and HTTP serving are never stalled
 
 #### Scenario: Skipped bootstrap uses the same gate
 - **WHEN** `PI_SKIP_BOOTSTRAP=true`
 - **THEN** rotation still requires the web gate and an existing audit schema, without requiring the bootstrap marker
 
 ### Requirement: A failed or timed-out rotation reports an unknown count
-A rotation that fails or is killed after committed chunks may leave those chunks; it SHALL report the signed child return code and `rows_deleted=unknown`, keep the web role serving, and make no retry, alternate URI, table creation or compensating deletion. Only the next scheduled slot runs.
+A rotation that fails, times out or is killed after committed chunks may leave those chunks; it SHALL report the signed child return code and `rows_deleted=unknown`, keep the web role serving, and make no retry, alternate URI, table creation or compensating deletion. Only the next scheduled slot runs. The rotation child SHALL carry an independent hard deadline from the remaining original timeout before any database access.
 
 #### Scenario: Child killed mid-run
 - **WHEN** the rotation child is killed by SIGKILL after committing chunks
-- **THEN** the result line reports `outcome=failed rc=-9 rows_deleted=unknown`, the web role keeps serving, and the next scheduled slot runs a fresh rotation
+- **THEN** the result line reports `outcome=failed rc=-9 rows_deleted=unknown`, the web role keeps serving, and the next scheduled slot runs a fresh rotation without an intervening retry
 
-#### Scenario: Scheduler timeout kills the rotation child
-- **WHEN** the rotation exceeds its task timeout
-- **THEN** the timeout warning is logged before a result with `outcome=timeout rc=-9` and `rows_deleted=unknown`, and the next scheduled slot still runs
+#### Scenario: Live-owner timeout kills the rotation child
+- **WHEN** the owning worker's timer expires while the rotation child is running
+- **THEN** the child's process group is terminated and reaped, the timeout warning is followed by a signed timeout result with `outcome=timeout rc=-9` and `rows_deleted=unknown` after any partial commits, HTTP serving continues, and no immediate catch-up or retry runs
+
+#### Scenario: Owner dies during a long rotation
+- **WHEN** the owning worker dies abruptly while a rotation child is running
+- **THEN** the child retains the inherited lock, stops deleting at its independent hard deadline, the lock releases only when the child exits, and a refused replacement worker stays disabled until the intended replica is restarted
 
 #### Scenario: Next scheduled slot reports the real count
 - **WHEN** the next scheduled slot completes normally after a failed run
 - **THEN** it reports the rows it deleted without an intervening retry
 
 ### Requirement: A stop drains the rotation worker
-On SIGTERM the owning worker SHALL stop dispatching, flush the unfinished line when a rotation is active, wait for completion or its original timeout, join its timer and release the lock; the `pi` service SHALL allow two minutes for this drain. If the grace period expires first the container is killed with exit 137.
+On SIGTERM the owning worker SHALL stop dispatching, flush the unfinished line when a rotation is active, wait for completion or its original timeout, join its timer and release the lock. The effective drain bound is Gunicorn's graceful timeout minus in-flight request drain, so the `pi` service SHALL set a stop grace strictly above Gunicorn's graceful timeout (120 seconds by default).
 
-#### Scenario: Rotation finishes inside the grace period
-- **WHEN** the container receives SIGTERM while a rotation is running and it finishes within two minutes
-- **THEN** the unfinished line is followed by the completion result, the worker exits 0, and the lock is free afterwards
+#### Scenario: Rotation finishes inside the drain
+- **WHEN** the container receives SIGTERM while a rotation is running and it finishes within Gunicorn's graceful timeout
+- **THEN** the unfinished line is followed by the completion result, the container exits 0, and the lock is free afterwards
 
-#### Scenario: Forced stop
-- **WHEN** the container is stopped with a grace period shorter than the running rotation
+#### Scenario: Rotation outlives Gunicorn's graceful timeout
+- **WHEN** the rotation is still running when Gunicorn's graceful timeout expires
+- **THEN** the arbiter SIGKILLs the worker at that limit, the container exits 0 with the unfinished line, no completion line and `rows_deleted=unknown`, and the lock is free afterwards
+
+#### Scenario: Forced container stop
+- **WHEN** the container is stopped with a grace shorter than Gunicorn's graceful timeout or killed directly
 - **THEN** the unfinished line is flushed, no completion line follows, the container exits 137, and the lock is free after the container stops
 
 #### Scenario: Worker exit releases the lock
-- **WHEN** a worker exits
+- **WHEN** the owning worker exits
 - **THEN** its exit hook runs in that same worker process, joins the timer and releases the rotation lock
 
-#### Scenario: An abruptly killed owner strands the lock
+#### Scenario: An abruptly killed owner leaves the child to its deadline
 - **WHEN** the owning worker dies abruptly while its rotation child is running
-- **THEN** the surviving child keeps the lock until it exits, a replacement worker is refused and stays disabled, and the operator stops that container before replacement
+- **THEN** the child keeps the lock and stops deleting by its independent deadline, releases the lock only on exit, a replacement worker is refused and stays disabled, the operator checks and stops the old container before replacement, and no stale-lock cleanup runs
 
 ### Requirement: Both roles report on a fixed log contract without secrets
 The scheduler role SHALL write its one-line start summary after readiness; the web role SHALL write one audit start line (`audit=enabled/...` or `audit=disabled`). A startup refusal SHALL be flushed before the disabled summary. Per-run lines SHALL name the task, outcome, return code, duration and rows deleted; no raw value, exception, child output, secret, key, password or database URI SHALL be logged.
@@ -380,3 +447,7 @@ The scheduler role SHALL write its one-line start summary after readiness; the w
 #### Scenario: No secret in the output
 - **WHEN** either role reports a start, refusal or task run
 - **THEN** no secret value, encryption key, password, database URI, raw setting value, exception or child output appears in the output
+
+#### Scenario: Rotation child carries no credentials
+- **WHEN** the rotation child is launched, succeeds, refuses, fails or times out
+- **THEN** it runs the absolute virtualenv executable without a shell, with an explicit minimal non-secret environment and unrelated descriptors closed, with only the rotation lock passed through, and synthetic credential markers never appear in its argv, inherited environment or logs

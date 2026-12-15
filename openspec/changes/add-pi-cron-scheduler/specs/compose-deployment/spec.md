@@ -36,6 +36,14 @@ A declared repository check SHALL fail when an operator-facing compose file rend
 - **WHEN** `docker compose --profile cron config` renders `docker-compose.yml` and a supported secret appears inline in the scheduler service
 - **THEN** the declared check exits non-zero and names the compose file
 
+#### Scenario: Null pass-through entries are allowed only for the audit settings
+- **WHEN** a rendered stack carries a null environment entry on any service or key other than one of the seven `PI_CRON_AUDIT_*` keys on `pi`, including any credential key
+- **THEN** the declared check exits non-zero and names the service and key
+
+#### Scenario: The audit pass-through entries satisfy the check
+- **WHEN** the only null environment entries are the seven `PI_CRON_AUDIT_*` keys on `pi`, and none appears on any other service
+- **THEN** the declared check exits zero, and its comment records that these non-secret settings are a deliberate host pass-through exception
+
 ## ADDED Requirements
 
 ### Requirement: The scheduler service is part of the operator stack
@@ -82,15 +90,19 @@ The operator compose stack SHALL define a scheduler service from the same image 
 - **THEN** only the web role starts, and the README documents how to start the scheduler service separately
 
 ### Requirement: The web service owns audit rotation settings and its stop grace
-The operator compose stack SHALL put the seven `PI_CRON_AUDIT_*` variables on the `pi` service only, with an absent variable left unset rather than blank, and SHALL give `pi` a two-minute stop grace period. A deployment that never enables the `cron` profile SHALL still carry the audit settings and run rotation.
+The operator compose stack SHALL put the seven `PI_CRON_AUDIT_*` variables on the `pi` service only as pass-through environment entries without `=` (never `${…:-}` or `${…-}`), leaving an unset host variable removed and an explicit blank one empty, add none to the scheduler, and give `pi` a stop grace period of three minutes strictly above Gunicorn's effective graceful timeout (120 seconds by default).
 
-#### Scenario: Audit settings are on the web service
+#### Scenario: Audit settings are on the web service as pass-through entries
 - **WHEN** the operator stack is rendered
-- **THEN** the `pi` service carries the audit rotation settings and a two-minute stop grace period
+- **THEN** the `pi` service lists the seven `PI_CRON_AUDIT_*` variables as environment entries without `=`, carries a three-minute stop grace period, and no other service carries them
 
 #### Scenario: Absent and blank stay distinct
 - **WHEN** an operator leaves one `PI_CRON_AUDIT_*` variable out of the environment and supplies another as an empty string
-- **THEN** the rendered stack leaves the first variable unset and keeps the second explicitly blank, so the server can distinguish absent from invalid
+- **THEN** the rendered stack leaves the first variable as a null entry removed from the container and keeps the second explicitly blank, so the server can distinguish absent from invalid
+
+#### Scenario: Stop grace leaves headroom above Gunicorn's graceful timeout
+- **WHEN** the `pi` service is stopped
+- **THEN** its stop grace period is strictly greater than Gunicorn's effective graceful timeout, so the arbiter's graceful limit is the inner rotation-drain bound and Docker's grace the outer
 
 #### Scenario: Rotation works without the scheduler
 - **WHEN** an operator runs only the web and database services without the `cron` profile
