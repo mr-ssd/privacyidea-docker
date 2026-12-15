@@ -486,8 +486,7 @@ def main():
             dispatched = dispatch_due(
                 tasks, now, now_mono, timeout)
             if stopping:
-                os.close(lock_descriptor)
-                sys.exit(0)
+                break
             if dispatched is None:
                 time.sleep(min(0.2, max(0.0, seconds_until_due(tasks, now, now_mono))))
     finally:
@@ -498,4 +497,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 1:
+        sys.exit(2)
     main()

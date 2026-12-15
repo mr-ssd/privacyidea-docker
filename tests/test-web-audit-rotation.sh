@@ -20,7 +20,7 @@ start_web() {
         -e PI_SECRET_KEY=web-audit-test -e PI_PEPPER=web-audit-test \
         -e GUNICORN_WEB_CONCURRENCY=1 "$@" "$image" >/dev/null
     for ((i=0;i<120;i++)); do
-        if dk exec "$web" curl -fsS http://localhost:8080/healthz/readyz >/dev/null 2>&1; then
+        if dk exec "$web" curl -kfsS "${probe_url:-http://localhost:8080/healthz/readyz}" >/dev/null 2>&1; then
             return
         fi
         sleep 1
@@ -274,7 +274,18 @@ with tempfile.TemporaryDirectory() as tmp:
         for reader in (None,sql,"other"):
             assert r.accepts_writer(dict(config,PI_AUDIT_MODULE=r.CONTAINER, PI_AUDIT_CONTAINER_READ=reader,
                                         PI_AUDIT_CONTAINER_WRITE=writers, PI_AUDIT_CONTAINER_WRITE_INPUT_VALID=flag)) == eligible
+    for settings, text, warning in [
+        ({"PI_CRON_AUDIT_HOUR":"0"},"daily@00:00Z",None),
+        ({"PI_CRON_AUDIT_HOUR":"99"},"daily@02:00Z","invalid PI_CRON_AUDIT_HOUR; using 2"),
+        ({"PI_CRON_AUDIT_INTERVAL":"","PI_CRON_AUDIT_HOUR":"7"},"daily@02:00Z","invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z"),
+        ({"PI_CRON_AUDIT_INTERVAL":"6h","PI_CRON_AUDIT_HOUR":"7"},"every:360m","PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR"),
+    ]:
+        worker,lines = startup(config,dict(env,**settings))
+        expected = ["[pi-cron] warning: "+warning] if warning else []
+        assert lines == expected + ["[pi-cron] start timezone=UTC audit=enabled/"+text]
+        hooks.worker_exit(None,worker)
     lock = path / ".pi_audit_rotation.lock"
+    lock.unlink()
     for kind in ("fifo","symlink","mode","nonempty"):
         if kind == "fifo":
             os.mkfifo(lock,0o600)
@@ -366,15 +377,17 @@ echo "PASS ($scenario): one owner across workers and replicas, clean takeover"
 
 for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner; do
     fixture seed 4000
+    high=3990
     task_timeout=120
     graceful=90
     case "$scenario" in
         gunicorn-grace) graceful=2 ;;
+        kill-child) high=3000 ;;
         timeout|kill-owner) task_timeout=10 ;;
     esac
     start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" \
         -e GUNICORN_GRACEFUL_TIMEOUT="$graceful" -e PI_CRON_TASK_TIMEOUT="$task_timeout" \
-        -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=3000 \
+        -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK="$high" \
         -e PI_CRON_AUDIT_LOWWATERMARK=10 -e PI_CRON_AUDIT_CHUNKSIZE=1
     wait_line 'audit=enabled/every:1m' 15
     # The first occurrence is due a full minute after the owner starts.
@@ -439,6 +452,19 @@ PY
                 dk exec "$web" /opt/privacyidea/bin/python -c 'import fcntl; f=open("/data/privacyidea/.pi_audit_rotation.lock"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)'
                 ;;
         esac
+        if [[ $scenario == kill-child || $scenario == timeout ]]; then
+            read -r _ remaining <<< "$(fixture count)"
+            expected_count=0
+            next_outcome=nothing-to-rotate
+            if (( remaining > high )); then
+                expected_count=$((remaining - 10))
+                next_outcome=ok
+            fi
+            sleep 3
+            dk logs "$web" > "$scratch/web.log" 2>&1
+            [[ $(grep -c 'task=audit outcome=' "$scratch/web.log") == 1 ]] || fail "early retry"
+            wait_line "task=audit outcome=$next_outcome rc=0 .*rows_deleted=$expected_count$" 120
+        fi
         dk exec "$web" curl -fsS http://localhost:8080/healthz/readyz >/dev/null || fail "web lost readiness"
         dk logs "$web" > "$scratch/web.log" 2>&1
         ! grep -Fq web-audit-test "$scratch/web.log" || fail "credential marker appeared in logs"
@@ -448,6 +474,50 @@ PY
     echo "PASS ($scenario)"
 done
 
+
+scenario=tls
+openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 1 -subj /CN=localhost \
+    -keyout "$scratch/server.key" -out "$scratch/server.crt" >/dev/null 2>&1
+chmod 644 "$scratch/server.key"
+probe_url=https://localhost:8443/healthz/readyz
+start_web -v "$scratch/server.key:/etc/privacyidea/server.key:ro" \
+    -v "$scratch/server.crt:/etc/privacyidea/server.crt:ro" -e PI_CRON_AUDIT_HOUR=0
+wait_line 'audit=enabled/daily@00:00Z' 15
+stop_web
+unset probe_url
+
+scenario=failed-web-gate
+status=0
+dk run --name "$web" -v "$volume:/data/privacyidea" -e PI_SECRET_KEY= -e PI_PEPPER=fixture "$image" >"$scratch/gate.log" 2>&1 || status=$?
+[[ $status != 0 && $status != 124 ]] || fail "expected the web configuration gate to refuse startup"
+! grep -q '^\[pi-cron\]' "$scratch/gate.log" || fail "rotation started before web gate completion"
+dk rm "$web" >/dev/null
+
+scenario=readonly-lock
+# Create a wrong-owner lock, then explicitly provision it as an operator.
+# Each probe sees the same inode through a read-only mount.
+for owner in 0 65534; do
+    dk run --rm --user 0 --name "$prefix-lock" -v "$volume:/data/privacyidea" \
+        --entrypoint /bin/sh "$image" -c 'touch /data/privacyidea/.pi_audit_rotation.lock &&
+            chmod 600 /data/privacyidea/.pi_audit_rotation.lock &&
+            chown "$1" /data/privacyidea/.pi_audit_rotation.lock' sh "$owner"
+    dk run --rm -i --name "$prefix-lock" -v "$volume:/data/privacyidea:ro" \
+        --entrypoint /opt/privacyidea/bin/python "$image" - "$owner" <<'PYLOCK'
+import os
+import sys
+import audit_rotation as r
+if sys.argv[1] == "0":
+    try:
+        r.lock()
+    except (OSError, ValueError):
+        pass
+    else:
+        raise AssertionError("wrong-owner lock accepted")
+else:
+    os.close(r.lock())
+PYLOCK
+done
+echo "PASS (TLS, failed web gate and read-only provisioned lock)"
 
 scenario=cleanup
 cleanup

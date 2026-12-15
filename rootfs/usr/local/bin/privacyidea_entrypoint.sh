@@ -14,7 +14,7 @@ source /usr/local/bin/_privacyidea_common.sh
 # scheduler through exec as a direct child of tini.
 function run_cron_role {
     local render_dump="" private_dir
-    if ! private_dir=$(mktemp -d /tmp/pi-cron-cfg.XXXXXX); then
+    if ! private_dir=$(mktemp -d /tmp/pi-cron-cfg.XXXXXX 2>/dev/null); then
         echo "[pi-cron] refused: configuration or required secret unavailable" >&2
         exit 1
     fi

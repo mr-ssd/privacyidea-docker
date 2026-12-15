@@ -69,10 +69,11 @@ context: |
   command tests assert the bootstrap scripts, the enckey canary script (path,
   permissions, compilation, usage exit status and its ordering before both
   gunicorn exec lines), the scheduler script (path, permissions, compilation),
-  the entrypoint's `PI_CRON_MODE` role selection before mount selection and the
+  the web module audit_rotation.py (path and compilation), the Gunicorn
+  post_worker_init and worker_exit hooks, the entrypoint's `PI_CRON_MODE` role selection before mount selection and the
   hooks (with the web role still keeping both gunicorn exec lines and the
   default empty value), the virtualenv binaries, a writable data directory,
-  stdout logging and the audit module override. The canary, scheduler and
+  stdout logging and the audit module override. The canary, scheduler, web audit rotation and
   backup/restore checks read IMAGE (default privacyidea:test) and do not build
   the image, so `make build IMAGE=privacyidea IMAGE_TAG=test` must run first;
   the backup/restore scripts also need `jq` on the host (it parses
