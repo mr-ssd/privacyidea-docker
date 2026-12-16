@@ -68,6 +68,8 @@ if _log:
                 if any(str(part).endswith("/audit_rotation.py") for part in parts):
                     with open(_log, "a", encoding="utf-8") as handle:
                         handle.write("launch\n")
+                    if _log.endswith("-loaded-override"):
+                        print("[audit-test] rotation launch", flush=True)
             except Exception:
                 pass
             super().__init__(args, *positional, **keyword)
@@ -243,8 +245,13 @@ for scenario in loaded-override environment-only; do
     actual=$(fixture count)
     [[ $actual == "$expected" ]] || fail "expected main/destination counts $expected, got $actual"
     if [[ $scenario == loaded-override ]]; then
-        launches=$(launch_count "$scenario")
-        [[ $launches -eq 1 ]] || fail "synchronous launch recorder recorded ${launches} attempts in the enabled control"
+        # The recorder and audit outcome share the worker's output stream.
+        # Later slots may already have launched by the time we read Docker's log.
+        launches=$(awk '
+            /^\[audit-test\] rotation launch$/ { launches++ }
+            /^\[pi-cron\] task=audit outcome=/ { print launches + 0; exit }
+        ' "$scratch/web.log")
+        [[ $launches == 1 ]] || fail "synchronous launch recorder recorded ${launches} attempts before the first audit outcome"
     fi
     echo "PASS ($scenario): main/destination $actual, deleted $deleted"
     stop_web
@@ -778,6 +785,7 @@ with tempfile.TemporaryDirectory() as tmp:
             self.wall = wall
             self.mono_value = 0.0
             self.runs = []
+            self.run_times = []
             self.stop = FakeStop(self, steps)
         def now_utc(self):
             return self.wall
@@ -785,6 +793,7 @@ with tempfile.TemporaryDirectory() as tmp:
             return self.mono_value
         def run(self):
             self.runs.append(self.wall)
+            self.run_times.append(self.mono_value)
     start_wall = datetime.datetime(2026,1,1,1,0,tzinfo=datetime.timezone.utc)
     forward = Probe(2, start_wall, [(3600,0,False),(0,0,True)])
     forward.timer()
@@ -797,7 +806,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(coalesced.runs) == 1 and coalesced.runs[0].day == 4, coalesced.runs
     interval_probe = Probe(0, start_wall, [(3600,0,False),(0,60,False),(0,0,True)], seconds=60)
     interval_probe.timer()
-    assert len(interval_probe.runs) == 1, interval_probe.runs
+    assert interval_probe.run_times == [60], interval_probe.run_times
+    seconds_probe = Probe(0, start_wall, [
+        (86400, 4, False), (0, 1, False),
+        (-172800, 4, False), (0, 1, False),
+        (0, 0, True),
+    ], seconds=5)
+    seconds_probe.timer()
+    assert seconds_probe.run_times == [5, 10], seconds_probe.run_times
 print("PASS (configuration, SQLite identity and lock validation)")
 PY
 
