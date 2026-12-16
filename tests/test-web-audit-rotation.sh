@@ -893,6 +893,65 @@ dk rm -f "$prefix-peer" >/dev/null
 stop_web
 echo "PASS ($scenario): one owner across workers and replicas, clean takeover"
 
+# Load a test-only post-commit pause in the audit child. A .pth file also
+# reaches the real child when launched with its intentionally empty environment.
+site_packages=$(dk run --rm --entrypoint /opt/privacyidea/bin/python "$image" \
+    -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+cat > "$scratch/lifecycle.pth" <<'PTH'
+/audit-fixture
+import sys; sys.argv and sys.argv[0] == "/opt/privacyidea/audit_rotation.py" and __import__("audit_lifecycle_gate")
+PTH
+cat > "$scratch/audit_lifecycle_gate.py" <<'PYGATE'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import time
+
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+
+fixture = Path("/audit-fixture")
+target = int((fixture / "pause-at").read_text())
+destination = "file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro"
+
+
+@event.listens_for(Session, "after_commit")
+def pause_after_batch(_session):
+    with closing(sqlite3.connect(destination, uri=True)) as db:
+        count = db.execute("SELECT count(*) FROM pidea_audit").fetchone()[0]
+    if count != target:
+        return
+
+    Path(f"/data/privacyidea/.rotation-paused-{target}").touch()
+    deadline = time.monotonic() + 30
+    while not (fixture / "resume").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("audit lifecycle fixture was not released")
+        time.sleep(0.02)
+PYGATE
+chmod 644 "$scratch/lifecycle.pth"
+
+wait_paused_batch() {
+    dk exec -i "$web" /opt/privacyidea/bin/python - "$1" "$2" <<'PYPAUSE'
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+target, limit = map(int, sys.argv[1:])
+ready = Path(f"/data/privacyidea/.rotation-paused-{target}")
+deadline = time.monotonic() + 25
+while not ready.exists():
+    if time.monotonic() >= deadline:
+        raise AssertionError("rotation did not pause after a committed batch")
+    time.sleep(0.02)
+
+with sqlite3.connect("file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro", uri=True) as db:
+    count = db.execute("SELECT count(*) FROM pidea_audit").fetchone()[0]
+assert count == target and 10 < count < limit, (count, target, limit)
+PYPAUSE
+}
+
 for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner; do
     seed=4000
     high=3990
@@ -908,8 +967,21 @@ for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner;
         timeout) seed=1200; high=1100; task_timeout=3 ;;
         kill-owner) seed=3000; high=100; task_timeout=5 ;;
     esac
+    gate_args=()
+    if [[ $scenario == drain || $scenario == gunicorn-grace ]]; then
+        gate="$scratch/$scenario"
+        mkdir -m 755 "$gate"
+        # For drain, leave only ten rows to delete once shutdown is underway.
+        # For forced shutdown, hold immediately after the first committed row.
+        pause_at=20
+        [[ $scenario == drain ]] || pause_at=$(( seed - 1 ))
+        printf '%s\n' "$pause_at" > "$gate/pause-at"
+        cp "$scratch/audit_lifecycle_gate.py" "$gate/"
+        chmod 644 "$gate/pause-at" "$gate/audit_lifecycle_gate.py"
+        gate_args=(-v "$gate:/audit-fixture:ro" -v "$scratch/lifecycle.pth:$site_packages/audit-lifecycle.pth:ro")
+    fi
     fixture seed "$seed"
-    start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" \
+    start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" "${gate_args[@]}" \
         -e GUNICORN_GRACEFUL_TIMEOUT="$graceful" -e PI_CRON_TASK_TIMEOUT="$task_timeout" \
         -e PI_CRON_AUDIT_INTERVAL=10s -e PI_CRON_AUDIT_HIGHWATERMARK="$high" \
         -e PI_CRON_AUDIT_LOWWATERMARK=10 -e PI_CRON_AUDIT_CHUNKSIZE=1
@@ -1005,11 +1077,29 @@ PYWAITKILL
     else
         partial_limit=$seed
         [[ $scenario != drain ]] || partial_limit=$(( seed / 2 + 1 ))
-        wait_partial "$partial_limit"
+        if (( ${#gate_args[@]} )); then
+            wait_paused_batch "$pause_at" "$partial_limit" || fail "rotation did not pause with a partial batch"
+        else
+            wait_partial "$partial_limit"
+        fi
     fi
     if [[ $scenario == drain || $scenario == *-grace ]]; then
         stop_started_ms=$(date +%s%3N)
-        timeout "$stop_outer" docker stop -t "$stop_grace" "$web" >/dev/null
+        if [[ $scenario == drain ]]; then
+            timeout "$stop_outer" docker stop -t "$stop_grace" "$web" >/dev/null &
+            stop_pid=$!
+            # Release only once the worker acknowledges an unfinished task.
+            # Always collect docker stop before reporting a failed handshake.
+            announced=0
+            if (wait_line 'stopping: task=audit unfinished' 4); then
+                touch "$gate/resume"
+                announced=1
+            fi
+            wait "$stop_pid"
+            (( announced )) || fail "drain did not reach the shutdown wait"
+        else
+            timeout "$stop_outer" docker stop -t "$stop_grace" "$web" >/dev/null
+        fi
         stop_elapsed_ms=$(( $(date +%s%3N) - stop_started_ms ))
         code=$(dk inspect -f '{{.State.ExitCode}}' "$web")
         expected=0
