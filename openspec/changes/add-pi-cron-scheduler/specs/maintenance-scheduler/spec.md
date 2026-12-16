@@ -87,7 +87,7 @@ The scheduler role SHALL limit each task to `PI_CRON_TASK_TIMEOUT` seconds (defa
 - **THEN** a task is stopped after 3600 seconds
 
 #### Scenario: Invalid timeout
-- **WHEN** `PI_CRON_TASK_TIMEOUT` is not a positive integer
+- **WHEN** `PI_CRON_TASK_TIMEOUT` is not a positive integer or cannot be represented as a bounded monotonic and kernel deadline
 - **THEN** the default of 3600 seconds applies and the invalid value is reported
 
 #### Scenario: A killed task reports the signed signal status
@@ -150,6 +150,10 @@ Before running any task the scheduler role SHALL make one read-only check that t
 #### Scenario: Skipped bootstrap delegates setup
 - **WHEN** the schema exists, the marker is absent and `PI_SKIP_BOOTSTRAP=true`
 - **THEN** the scheduler proceeds and runs tasks
+
+#### Scenario: SQLite readiness follows the maintenance app's URL resolution
+- **WHEN** the rendered database URI is file-backed SQLite, including a relative path, a literal-percent filename or a native `file:` URI
+- **THEN** the probe resolves relative paths against the app instance directory, preserves plain-path versus native-file semantics, escapes ordinary paths exactly once, preserves query options, and refuses ambiguous or failed conversions as database unavailable rather than connecting to another file
 
 ### Requirement: Audit rotation runs in the web role by default
 The web role SHALL run audit rotation on every start where rotation is enabled, including deployments that never start the scheduler role. It SHALL start only after the web gate — hooks, configuration render, bootstrap or explicit skip, schema upgrade and the encryption-key canary — and SHALL run daily at 02:00 UTC by default from one owning Gunicorn worker.
@@ -224,6 +228,10 @@ Audit rotation SHALL run daily at `PI_CRON_AUDIT_HOUR` (0 to 23, default 2 UTC).
 - **WHEN** `PI_CRON_AUDIT_INTERVAL` is supplied empty or whitespace-only, or is not a positive duration
 - **THEN** a warning is logged and the daily 02:00 UTC schedule applies even if an hour was provided, without disabling rotation
 
+#### Scenario: Daily slots follow the UTC wall clock
+- **WHEN** the UTC wall clock moves forward or backward while the rotation timer waits for a daily slot
+- **THEN** the daily slot is recomputed from the UTC wall clock, at most one pending occurrence runs, and interval mode and elapsed time stay on the monotonic clock
+
 ### Requirement: Only accepted audit writers rotate
 Rotation SHALL run only when the loaded configuration names the exact SQL audit module `privacyidea.lib.auditmodules.sqlaudit`, or the exact container module `privacyidea.lib.auditmodules.containeraudit` with literal `True` in `PI_AUDIT_CONTAINER_WRITE_INPUT_VALID` and an independently valid loaded writer list containing that SQL module. Missing, false, mistyped or malformed evidence, or a non-SQL writer, SHALL disable rotation with the two fixed lines and no child.
 
@@ -276,10 +284,10 @@ The owning worker SHALL freeze the writer, effective audit URI and engine option
 
 #### Scenario: Key presence selects the fallback
 - **WHEN** `PI_AUDIT_SQL_URI` or `PI_AUDIT_SQL_OPTIONS` is absent from the loaded configuration
-- **THEN** the corresponding `SQLALCHEMY_*` setting is used, and a present but empty or null value is rejected instead of falling back
+- **THEN** the corresponding `SQLALCHEMY_*` setting is used; a present empty or null `PI_AUDIT_SQL_URI` is rejected instead of falling back, a null or non-mapping `PI_AUDIT_SQL_OPTIONS` is rejected, and an explicit empty mapping is accepted without selecting the fallback
 
 #### Scenario: Unsafe destination is refused
-- **WHEN** the effective destination is empty or ambiguous, a relative or in-memory SQLite URL, or a SQLite file that does not exist
+- **WHEN** the effective destination is empty or ambiguous, a relative or in-memory SQLite URL, a SQLite file that does not exist, or a non-SQLite URL lacks an explicit database or host or depends on connection environment defaults removed from the child's empty environment
 - **THEN** rotation is disabled with the unsafe-destination refusal and no child connects
 
 #### Scenario: Engine options must round-trip as JSON
@@ -292,11 +300,11 @@ The owning worker SHALL freeze the writer, effective audit URI and engine option
 
 #### Scenario: Literal-percent and decoded SQLite names stay distinct
 - **WHEN** the destination directory holds both a literal-percent file such as `a%20b.db` and a decoded file `a b.db`
-- **THEN** ordinary paths and native file URIs are distinguished, the writer's exact target is preserved through both conversions or the destination is refused as ambiguous, and only the intended file can change
+- **THEN** ordinary paths and native file URIs are distinguished, a URI-mode value without an exact lowercase `file:` prefix is refused, the writer's exact target is preserved through both conversions or the destination is refused as ambiguous, and only the intended file can change
 
 #### Scenario: Native file URI destination
 - **WHEN** the loaded `PI_AUDIT_SQL_URI` is a native SQLite file URI
-- **THEN** the exact target it names is preserved for both the read-only inspection and the read-write rotation, or the destination is refused if ambiguity cannot be excluded
+- **THEN** the exact target it names is preserved for both the read-only inspection and the read-write rotation, or the destination is refused if ambiguity cannot be excluded or a normalized scheme would target another file
 
 ### Requirement: Operators supply the loaded configuration for audit rotation
 The generated configuration SHALL be re-rendered from the template on every web start, so the loaded configuration carrying `PI_AUDIT_SQL_URI` and `PI_AUDIT_SQL_OPTIONS` SHALL come from a modified bind-mounted template, a derived image, or `PRIVACYIDEA_CONFIGFILE`; editing the generated file SHALL be documented as overwritten.

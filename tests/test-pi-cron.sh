@@ -342,9 +342,14 @@ import importlib.util
 import io
 import json
 import os
+import pathlib
+import sqlite3
 import tempfile
 import time
 from datetime import datetime, timezone
+
+from flask import Flask
+from sqlalchemy import create_engine
 
 spec = importlib.util.spec_from_file_location("pi_cron", "/usr/local/bin/pi-cron.py")
 module = importlib.util.module_from_spec(spec)
@@ -379,23 +384,78 @@ def fake_run(args, **kwargs):
 module.subprocess.run = fake_run
 marker = "SYNTHETIC-URI-MARKER"
 os.environ["PI_SKIP_BOOTSTRAP"] = "true"
-module.readiness("sqlite:///file:/tmp/probe.db?mode=ro&marker=" + marker)
+module.readiness("sqlite:///file:/tmp/probe.db?uri=true&mode=ro&marker=" + marker)
 module.subprocess.run = real_run
 assert marker not in " ".join(captured["args"]), captured["args"]
 assert marker in captured["input"], captured["input"]
 
-# SQLite URLs keep their path semantics and options and become read-only.
+# A non-representable timeout falls back with the documented warning.
+warning = io.StringIO()
+os.environ["PI_CRON_TASK_TIMEOUT"] = "9" * 400
+with contextlib.redirect_stdout(warning):
+    timeout = module.parse_positive_int("PI_CRON_TASK_TIMEOUT", module.DEFAULT_TASK_TIMEOUT)
+os.environ.pop("PI_CRON_TASK_TIMEOUT", None)
+assert timeout == module.DEFAULT_TASK_TIMEOUT, timeout
+assert "warning: invalid PI_CRON_TASK_TIMEOUT; using 3600" in warning.getvalue(), warning.getvalue()
+
+# SQLite URLs resolve relative paths like the maintenance app and become read-only.
+base = module.instance_path()
+assert base == Flask("privacyidea.app").instance_path, base
 relative = module.readonly_database_uri("sqlite:///relative.db")
-assert "file:relative.db" in relative and "mode=ro" in relative, relative
+assert f"file:{base}/relative.db" in relative and "mode=ro" in relative and "uri=true" in relative, relative
 absolute = module.readonly_database_uri(
     "sqlite+pysqlite:////data/privacyidea/privacyidea.db?timeout=10")
 assert "sqlite+pysqlite" in absolute and "timeout=10" in absolute, absolute
-assert "file:/data/privacyidea/privacyidea.db" in absolute, absolute
+assert "file:/data/privacyidea/privacyidea.db" in absolute and "mode=ro" in absolute, absolute
 rendered = module.readonly_database_uri("sqlite://///data/privacyidea/privacyidea.db")
 assert "file:/data/privacyidea/privacyidea.db" in rendered, rendered
 native = module.readonly_database_uri(
     "sqlite:///file:/data/privacyidea/privacyidea.db?uri=true&mode=ro")
 assert native.count("file:") == 1 and "mode=ro" in native, native
+for ambiguous in ("sqlite:///FILE:/data/privacyidea/privacyidea.db?uri=true",
+                  "sqlite:///file:/data/privacyidea/privacyidea.db"):
+    try:
+        module.readonly_database_uri(ambiguous)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ambiguous URI accepted: " + ambiguous)
+
+# Actual opens keep literal-percent and decoded filenames distinct, and a
+# relative path resolves against the maintenance app's instance directory.
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    literal = root / "a%20b.db"
+    decoded = root / "a b.db"
+    for target, value in ((literal, "literal"), (decoded, "decoded")):
+        with sqlite3.connect(target) as connection:
+            connection.execute("create table marker(value text)")
+            connection.execute("insert into marker values (?)", (value,))
+    for uri, expected in ((f"sqlite:////{str(literal)[1:]}", "literal"),
+                          (f"sqlite:////{str(decoded)[1:]}", "decoded")):
+        engine = create_engine(module.readonly_database_uri(uri))
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("select value from marker").scalar() == expected, uri
+        engine.dispose()
+    missing = root / "missing%20file.db"
+    try:
+        create_engine(module.readonly_database_uri(f"sqlite:////{str(missing)[1:]}")).connect()
+    except Exception:
+        assert not missing.exists()
+    else:
+        raise AssertionError("missing literal path opened another file")
+    saved = module.instance_path
+    module.instance_path = lambda: tmp
+    try:
+        with sqlite3.connect(root / "relative.db") as connection:
+            connection.execute("create table marker(value text)")
+            connection.execute("insert into marker values ('relative')")
+        engine = create_engine(module.readonly_database_uri("sqlite:///relative.db"))
+        with engine.connect() as connection:
+            assert connection.exec_driver_sql("select value from marker").scalar() == "relative"
+        engine.dispose()
+    finally:
+        module.instance_path = saved
 
 # Output is drained while the child runs: 1 MiB does not hit the timeout.
 noisy = module.Task("noisy", True, module.Spec("minute"),
@@ -731,25 +791,31 @@ dk rm -f "$C_SHARED_B" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
 scenario "the scheduler node and the web node stay separately selectable and a task really executes"
-NODES_BEFORE=$(node_names "$VOL_DATA")
-[ -n "$NODES_BEFORE" ] || fail "the web role registered no node name"
-WEB_NODE="${NODES_BEFORE%%,*}"
-seed_periodic_task "$VOL_DATA" "pi-cron probe ${PREFIX}"
+VOL_NODES="${PREFIX}-nodes"
+new_volume "$VOL_NODES"
+bootstrap_volume "$VOL_NODES"
+NODES_BEFORE=$(node_names "$VOL_NODES")
+[[ ",$NODES_BEFORE," == *",web-probe,"* ]] \
+    || fail "the web role did not register the literal web-probe node"
+seed_periodic_task "$VOL_NODES" "pi-cron probe ${PREFIX}"
 C_NODE="${PREFIX}-node"
-run_scheduler "$C_NODE" "$VOL_DATA"
+run_scheduler "$C_NODE" "$VOL_NODES"
 if ! wait_log "$C_NODE" "[pi-cron] start timezone=UTC" 40; then
     capture_logs "$C_NODE"
     fail "the scheduler did not start for the periodic-task scenario"
 fi
-NODES_AFTER=$(node_names "$VOL_DATA")
-[[ ",$NODES_AFTER," == *",pi-cron,"* ]] || fail "the scheduler did not register the pi-cron node"
-[[ ",$NODES_AFTER," == *",$WEB_NODE,"* ]] || fail "starting the scheduler replaced the web node name"
+NODES_AFTER=""
 NODE_RUNS=0
 for _ in $(seq 1 100); do
-    NODE_RUNS=$(last_run_count "$VOL_DATA")
-    [ "$NODE_RUNS" -gt 0 ] && break
+    NODES_AFTER=$(node_names "$VOL_NODES")
+    NODE_RUNS=$(last_run_count "$VOL_NODES")
+    if [[ ",$NODES_AFTER," == *",pi-cron,"* && ",$NODES_AFTER," == *",web-probe,"* && "$NODE_RUNS" -gt 0 ]]; then
+        break
+    fi
     sleep 1
 done
+[[ ",$NODES_AFTER," == *",pi-cron,"* ]] || fail "the scheduler did not register the pi-cron node"
+[[ ",$NODES_AFTER," == *",web-probe,"* ]] || fail "starting the scheduler replaced the web node name"
 [ "$NODE_RUNS" -gt 0 ] || {
     capture_logs "$C_NODE"
     fail "a periodic task assigned to node pi-cron never recorded a run"
@@ -757,15 +823,52 @@ done
 dk stop --time 20 "$C_NODE" >/dev/null 2>&1 || true
 dk rm -f "$C_NODE" >/dev/null 2>&1 || true
 C_NODE_WEB="${PREFIX}-node-web"
-dk run -d --name "$C_NODE_WEB" --hostname web-probe -v "${VOL_DATA}:/data/privacyidea" \
+dk run -d --name "$C_NODE_WEB" --hostname web-probe -v "${VOL_NODES}:/data/privacyidea" \
     -e PI_SECRET_KEY="$SECRET_KEY_VALUE" -e PI_PEPPER="$PEPPER_VALUE" "$IMAGE" >/dev/null \
     || fail "restarting the web role for the node check failed"
-sleep 8
+NODE_WEB_READY=0
+for _ in $(seq 1 120); do
+    if dk exec "$C_NODE_WEB" curl -fsS http://localhost:8080/healthz/readyz >/dev/null 2>&1; then
+        NODE_WEB_READY=1
+        break
+    fi
+    sleep 1
+done
+[ "$NODE_WEB_READY" = 1 ] || fail "the restarted web role did not become ready"
 dk stop --time 30 "$C_NODE_WEB" >/dev/null 2>&1 || true
 dk rm -f "$C_NODE_WEB" >/dev/null 2>&1 || true
-NODES_FINAL=$(node_names "$VOL_DATA")
-[[ ",$NODES_FINAL," == *",pi-cron,"* && ",$NODES_FINAL," == *",$WEB_NODE,"* ]] \
+NODES_FINAL=$(node_names "$VOL_NODES")
+[[ ",$NODES_FINAL," == *",pi-cron,"* && ",$NODES_FINAL," == *",web-probe,"* ]] \
     || fail "a web restart removed one of the two registered node names"
+
+# ---------------------------------------------------------------------------
+scenario "scheduler false toggles flip the start line and run no task"
+C_OFF_P="${PREFIX}-off-periodic"
+run_scheduler "$C_OFF_P" "$VOL_DATA" -e PI_CRON_PERIODIC_TASKS=false
+if ! wait_log "$C_OFF_P" "[pi-cron] start timezone=UTC periodic=disabled/every-minute" 40; then
+    capture_logs "$C_OFF_P"
+    fail "PI_CRON_PERIODIC_TASKS=false did not flip the start line"
+fi
+sleep $(( 60 - $(date +%s) % 60 + 3 ))
+capture_logs "$C_OFF_P"
+assert_not_contains "$(logs_file "$C_OFF_P")" "task=periodic outcome=" \
+    "a disabled periodic task ran"
+dk stop --time 20 "$C_OFF_P" >/dev/null 2>&1 || true
+dk rm -f "$C_OFF_P" >/dev/null 2>&1 || true
+C_OFF_C="${PREFIX}-off-conditional"
+run_scheduler "$C_OFF_C" "$VOL_DATA" -e PI_CRON_CONDITIONAL_ACCESS_PURGE=false
+if ! wait_log "$C_OFF_C" "ip-block=disabled/daily@03:00Z user-lock=disabled/daily@03:00Z" 40; then
+    capture_logs "$C_OFF_C"
+    fail "PI_CRON_CONDITIONAL_ACCESS_PURGE=false did not flip the start line"
+fi
+sleep 3
+capture_logs "$C_OFF_C"
+assert_not_contains "$(logs_file "$C_OFF_C")" "task=ip-block outcome=" \
+    "a disabled IP-block task ran"
+assert_not_contains "$(logs_file "$C_OFF_C")" "task=user-lock outcome=" \
+    "a disabled user-lock task ran"
+dk stop --time 20 "$C_OFF_C" >/dev/null 2>&1 || true
+dk rm -f "$C_OFF_C" >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
 scenario "the scheduler render accepts file-delivered secrets"

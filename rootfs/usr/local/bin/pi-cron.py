@@ -19,10 +19,12 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from urllib.parse import quote, unquote
 
 UTC = datetime.timezone.utc
 READINESS_TIMEOUT = 30
 DEFAULT_TASK_TIMEOUT = 3600
+MAX_TASK_TIMEOUT = 10 * 366 * 86400
 OUTPUT_LIMIT_BYTES = 64 * 1024
 CONFIGURATION_REFUSAL = "[pi-cron] refused: configuration or required secret unavailable"
 
@@ -79,7 +81,7 @@ def parse_positive_int(name, default):
     except ValueError:
         log("[pi-cron] warning: invalid %s; using %d" % (name, default))
         return default
-    if parsed <= 0:
+    if parsed <= 0 or parsed > MAX_TASK_TIMEOUT:
         log("[pi-cron] warning: invalid %s; using %d" % (name, default))
         return default
     return parsed
@@ -196,46 +198,68 @@ sys.exit(0)
 """
 
 
+def instance_path():
+    from flask import Flask
+    return Flask("privacyidea.app").instance_path
+
+
 def readonly_database_uri(uri):
-    """Force read-only mode on a file-backed SQLite URL without changing its
-    path resolution: relative paths stay relative, an existing native file:
-    URI keeps its form, query options are preserved, and driver qualifiers such
-    as sqlite+pysqlite are supported."""
+    """Mirror the maintenance app's SQLite URL resolution and force a
+    non-creating read-only URI for inspection."""
     if not uri.startswith("sqlite"):
         return uri
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.util import asbool
     try:
-        from sqlalchemy.engine import make_url
         url = make_url(uri)
-    except Exception:
-        return uri
+    except Exception as exc:
+        raise ValueError("invalid SQLite URL") from exc
     if url.get_backend_name() != "sqlite":
         return uri
     database = url.database
-    if not database or database == ":memory:":
+    if database is None or database in ("", ":memory:"):
         return uri
     query = dict(url.query)
-    query["mode"] = "ro"
-    query["uri"] = "true"
-    if database.startswith("file:"):
-        new_database = database
-    elif database.startswith("//"):
-        # The image renders sqlite:////${PI_DATA_DIR}/..., which parses as //...
-        new_database = "file:/" + database.lstrip("/")
-    elif os.path.isabs(database):
-        new_database = "file:" + database
+    try:
+        uri_mode = bool(asbool(query.get("uri", "false")))
+    except Exception as exc:
+        raise ValueError("invalid SQLite URI flag") from exc
+    if uri_mode:
+        if not database.startswith("file:"):
+            raise ValueError("ambiguous SQLite URI")
+        raw = database[5:]
+        if not raw:
+            raise ValueError("empty SQLite URI path")
+        if os.path.isabs(raw):
+            new_database = database
+        else:
+            new_database = "file:" + os.path.join(instance_path(), raw)
     else:
-        new_database = "file:" + database
+        if database.lower().startswith("file:"):
+            raise ValueError("ambiguous SQLite path")
+        path = database if os.path.isabs(database) else os.path.join(instance_path(), database)
+        canonical = "/" + path.lstrip("/")
+        encoded = quote(canonical, safe="/")
+        if unquote(encoded) != canonical:
+            raise ValueError("SQLite path encoding is not lossless")
+        new_database = "file:" + encoded
+    query["uri"] = "true"
+    query["mode"] = "ro"
     try:
         return url.set(database=new_database, query=query).render_as_string(hide_password=False)
-    except Exception:
-        return uri
+    except Exception as exc:
+        raise ValueError("SQLite URL conversion failed") from exc
 
 
 def readiness(uri):
     try:
+        probe_uri = readonly_database_uri(uri)
+    except Exception:
+        refuse("[pi-cron] refused: database unavailable")
+    try:
         result = subprocess.run(
             [sys.executable, "-c", READINESS_CODE],
-            input=readonly_database_uri(uri) + "\n",
+            input=probe_uri + "\n",
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=READINESS_TIMEOUT,
         )

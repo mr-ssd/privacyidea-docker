@@ -18,6 +18,7 @@ SQL = "privacyidea.lib.auditmodules.sqlaudit"
 CONTAINER = "privacyidea.lib.auditmodules.containeraudit"
 DISABLED = "start timezone=UTC audit=disabled"
 MAX_INPUT = 65536
+MAX_TIMEOUT = 10 * 366 * 86400
 
 
 def log(line):
@@ -86,38 +87,69 @@ def schedule():
 
 def destinations(uri, options):
     from sqlalchemy.engine import make_url
+    from sqlalchemy.util import asbool
+    if not isinstance(uri, str) or not uri.strip():
+        raise ValueError
     url = make_url(uri)
-    if url.get_backend_name() != "sqlite":
+    backend = url.get_backend_name()
+    if backend != "sqlite":
+        database = url.database
+        if not isinstance(database, str) or not database.strip():
+            raise ValueError
+        if not (url.host or url.query.get("host")):
+            raise ValueError
+        env = os.environ
+        if backend in ("postgresql", "postgres"):
+            if any(key.startswith("PG") for key in env):
+                raise ValueError
+        elif backend in ("mysql", "mariadb"):
+            if any(key.startswith("MYSQL_") or key.startswith("MARIADB_") for key in env):
+                raise ValueError
         return uri, uri
+    if url.get_driver_name() != "pysqlite":
+        raise ValueError
     path = url.database
-    if not path or url.get_driver_name() != "pysqlite":
+    if not isinstance(path, str) or not path:
         raise ValueError
     query = dict(url.query)
     connect_args = options.get("connect_args", {})
     if not isinstance(connect_args, dict) or {"uri", "database"} & connect_args.keys():
         raise ValueError
-    if query.pop("uri", None) == "true":
+    try:
+        uri_mode = bool(asbool(query.pop("uri", "false")))
+    except Exception as exc:
+        raise ValueError from exc
+    if query.pop("mode", "rw") not in ("rw", "rwc"):
+        raise ValueError
+    if set(query) - {"timeout", "check_same_thread", "cached_statements"}:
+        raise ValueError
+    if uri_mode:
+        if not path.startswith("file:"):
+            raise ValueError
         target = urlsplit(path)
         if target.scheme != "file" or target.netloc or target.query or target.fragment:
             raise ValueError
         path = unquote(target.path, errors="strict")
-    elif not path.startswith("/") or "uri" in url.query:
+    else:
+        if path.lower().startswith("file:"):
+            raise ValueError
+    if not os.path.isabs(path) or "\x00" in path or not os.path.isfile(path):
         raise ValueError
-    if not os.path.isabs(path) or not os.path.isfile(path) or query.pop("mode", "rw") not in ("rw", "rwc"):
-        raise ValueError
-    if set(query) - {"timeout", "check_same_thread", "cached_statements"}:
+    encoded = quote("/" + path.lstrip("/"), safe="/")
+    if unquote(encoded) != "/" + path.lstrip("/"):
         raise ValueError
     def build(mode):
-        return str(url.set(database="file:" + quote("/" + path.lstrip("/"), safe="/"), query=dict(query, uri="true", mode=mode)))
+        return str(url.set(database="file:" + encoded, query=dict(query, uri="true", mode=mode)))
     return build("ro"), build("rw")
 
 
 def payload(config, args):
-    uri = config.get("PI_AUDIT_SQL_URI", config.get("SQLALCHEMY_DATABASE_URI"))
-    options = config.get("PI_AUDIT_SQL_OPTIONS", config.get("SQLALCHEMY_ENGINE_OPTIONS", {}))
-    if not isinstance(uri, str) or not isinstance(options, dict):
-        raise ValueError
-    if "PI_AUDIT_SQL_OPTIONS" in config and not options:
+    uri = config["PI_AUDIT_SQL_URI"] if "PI_AUDIT_SQL_URI" in config else config.get("SQLALCHEMY_DATABASE_URI")
+    if "PI_AUDIT_SQL_OPTIONS" in config:
+        options = config["PI_AUDIT_SQL_OPTIONS"]
+    else:
+        options = config.get("SQLALCHEMY_ENGINE_OPTIONS", {})
+    if not isinstance(uri, str) or not uri.strip() or not isinstance(options, dict):
         raise ValueError
     if json.loads(json.dumps(options, allow_nan=False)) != options:
         raise ValueError
@@ -146,6 +178,13 @@ def lock():
         raise
 
 
+def next_daily_slot(now, hour):
+    slot = now.replace(hour=hour, minute=0, second=0, microsecond=0)
+    if slot <= now:
+        slot += datetime.timedelta(days=1)
+    return slot
+
+
 class Rotation:
     def __init__(self, worker, data, minutes, hour, fd):
         self.worker = worker
@@ -156,33 +195,42 @@ class Rotation:
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.timer, daemon=True)
         try:
-            self.timeout = decimal(os.getenv("PI_CRON_TASK_TIMEOUT", "3600"))
+            timeout = decimal(os.getenv("PI_CRON_TASK_TIMEOUT", "3600"))
+            if timeout > MAX_TIMEOUT:
+                raise ValueError
+            self.timeout = timeout
         except ValueError:
             self.timeout = 3600
             log("warning: invalid PI_CRON_TASK_TIMEOUT; using 3600")
 
+    def now_utc(self):
+        return datetime.datetime.now(datetime.timezone.utc)
+
+    def mono(self):
+        return time.monotonic()
+
     def timer(self):
         interval = self.minutes * 60
-        due = time.monotonic() + interval
-        while self.worker.alive and not self.stop.is_set():
-            if interval:
-                remaining = due - time.monotonic()
-            else:
-                now = datetime.datetime.now(datetime.timezone.utc)
-                slot = now.replace(hour=self.hour, minute=0, second=0, microsecond=0)
-                if slot <= now:
-                    slot += datetime.timedelta(days=1)
-                remaining = (slot - now).total_seconds()
-            deadline = time.monotonic() + remaining
+        if interval:
+            due = self.mono() + interval
             while self.worker.alive and not self.stop.is_set():
-                remaining = deadline - time.monotonic()
+                remaining = due - self.mono()
                 if remaining <= 0:
                     self.run()
-                    if interval:
-                        elapsed = max(0, time.monotonic() - due)
-                        due += (int(elapsed // interval) + 1) * interval
-                    break
+                    elapsed = max(0, self.mono() - due)
+                    due += (int(elapsed // interval) + 1) * interval
+                    continue
                 self.stop.wait(min(remaining, 1))
+            return
+        slot = next_daily_slot(self.now_utc(), self.hour)
+        while self.worker.alive and not self.stop.is_set():
+            now = self.now_utc()
+            remaining = (slot - now).total_seconds()
+            if remaining <= 0:
+                self.run()
+                slot = next_daily_slot(max(now, slot), self.hour)
+                continue
+            self.stop.wait(min(remaining, 1))
 
     def run(self):
         start = time.monotonic()

@@ -1,6 +1,11 @@
 import json
 import multiprocessing
 import os
+import sys
+
+_config_dir = os.path.dirname(os.path.abspath(__file__))
+if _config_dir not in sys.path:
+    sys.path.insert(0, _config_dir)
 
 workers_per_core_str = os.getenv("GUNICORN_WORKERS_PER_CORE", "1")
 max_workers_str = os.getenv("GUNICORN_MAX_WORKERS")

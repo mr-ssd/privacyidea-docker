@@ -78,8 +78,17 @@ fileExistenceTests:
 
 commandTests:
   - name: Gunicorn web rotation hooks
-    command: /opt/privacyidea/bin/python
-    args: ["-c", "import gunicorn_conf as c; assert callable(c.post_worker_init) and callable(c.worker_exit)"]
+    command: /bin/bash
+    args:
+      - "-lc"
+      - |
+        cd /tmp
+        /opt/privacyidea/bin/python - <<'PY'
+        import runpy
+        ns = runpy.run_path("/opt/privacyidea/gunicorn_conf.py")
+        import audit_rotation
+        assert callable(ns["post_worker_init"]) and callable(ns["worker_exit"])
+        PY
   - name: "Entrypoint script has valid bash syntax"
     command: "bash"
     args: ["-n", "/usr/local/bin/privacyidea_entrypoint.sh"]

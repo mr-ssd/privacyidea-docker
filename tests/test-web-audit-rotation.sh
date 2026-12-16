@@ -33,12 +33,16 @@ stop_web() {
 }
 scenario=preflight
 dk image inspect "$image" >/dev/null 2>&1 || fail "build with make build IMAGE=privacyidea IMAGE_TAG=test"
+no_rotation_child() {
+    dk exec "$web" /opt/privacyidea/bin/python -c \
+        'import os, pathlib; assert not any(int(p.parent.name) != os.getpid() and b"/opt/privacyidea/audit_rotation.py" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))'
+}
 scenario=bootstrap
 dk volume create "$volume" >/dev/null
 start_web -e PI_CRON_AUDIT_ROTATE=false
 dk cp "$web:/opt/templates/pi-config.template" "$scratch/override"
-printf '%s\n' 'PI_AUDIT_SQL_URI = "sqlite:////data/privacyidea/destination.db"' \
-    'PI_AUDIT_SQL_OPTIONS = {"connect_args": {"timeout": 10}}' >> "$scratch/override"
+printf '%s\n' 'PI_AUDIT_SQL_URI = "sqlite:////data/privacyidea/destination-SYNTHETIC-URI-MARKER.db"' \
+    'PI_AUDIT_SQL_OPTIONS = {"connect_args": {"timeout": 10, "check_same_thread": "SYNTHETIC-ENGINE-OPTION-MARKER"}}' >> "$scratch/override"
 chmod 755 "$scratch"
 chmod 644 "$scratch/override"
 stop_web
@@ -49,7 +53,7 @@ import sqlite3
 import sys
 
 root = Path("/data/privacyidea")
-with sqlite3.connect(root / "privacyidea.db") as main, sqlite3.connect(root / "destination.db") as destination:
+with sqlite3.connect(root / "privacyidea.db") as main, sqlite3.connect(root / "destination-SYNTHETIC-URI-MARKER.db") as destination:
     if sys.argv[1] == "seed":
         main.backup(destination)
         for db, count in [(main, 12), (destination, int(sys.argv[2]) if len(sys.argv) > 2 else 8)]:
@@ -77,7 +81,7 @@ from flask import Flask
 from privacyidea.lib.auditmodules import containeraudit, sqlaudit
 
 root = Path("/data/privacyidea")
-uri = "sqlite:////data/privacyidea/destination.db"
+uri = "sqlite:////data/privacyidea/destination-SYNTHETIC-URI-MARKER.db"
 config = {"PI_AUDIT_MODULE": r.SQL, "SQLALCHEMY_DATABASE_URI": uri}
 def attempt(settings, args, expectation):
     data = r.payload(settings, args)
@@ -92,7 +96,7 @@ def attempt(settings, args, expectation):
     finally:
         os.close(fd)
 
-db = sqlite3.connect(root / "destination.db")
+db = sqlite3.connect(root / "destination-SYNTHETIC-URI-MARKER.db")
 def total():
     return db.execute("select count(*) from pidea_audit").fetchone()[0]
 assert total() == 8
@@ -156,7 +160,7 @@ for scenario in loaded-override environment-only; do
         expected="12 2"
         deleted=6
     else
-        args+=(-e PI_AUDIT_SQL_URI=sqlite:////data/privacyidea/destination.db)
+        args+=(-e PI_AUDIT_SQL_URI=sqlite:////data/privacyidea/destination-SYNTHETIC-URI-MARKER.db)
         expected="2 8"
         deleted=10
     fi
@@ -178,9 +182,11 @@ done
 scenario=trailing-comma
 fixture seed
 sql=privacyidea.lib.auditmodules.sqlaudit
+unique_user="rotation-probe-${prefix}"
 start_web -e PI_AUDIT_MODULE=privacyidea.lib.auditmodules.containeraudit \
     -e PI_AUDIT_CONTAINER_READ="$sql" -e PI_AUDIT_CONTAINER_WRITE="$sql," \
     -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+no_rotation_child
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
 cat > "$scratch/expected.log" <<'LOG'
@@ -188,14 +194,32 @@ cat > "$scratch/expected.log" <<'LOG'
 [pi-cron] task=audit outcome=nothing-to-rotate rc=na duration_ms=0 rows_deleted=0
 LOG
 cmp -s "$scratch/rotation.log" "$scratch/expected.log" || fail "unexpected refusal or line order"
-dk exec "$web" curl -sS -o /dev/null -X POST -d 'username=rotation-probe&password=fixture' \
-    http://localhost:8080/auth || fail "ordinary authentication request failed"
+before=$(dk exec "$web" /opt/privacyidea/bin/python -c \
+    'import sqlite3; print(",".join(str(r[0]) for r in sqlite3.connect("file:/data/privacyidea/privacyidea.db?mode=ro", uri=True).execute("SELECT id FROM pidea_audit WHERE action LIKE ? ORDER BY id", ("%/auth%",))))')
+dk exec "$web" curl -sS -o /dev/null -X POST \
+    -d "username=${unique_user}&password=fixture" http://localhost:8080/auth \
+    || fail "ordinary authentication request failed"
+dk exec -i "$web" /opt/privacyidea/bin/python - "$before" "$unique_user" <<'PY'
+import sqlite3
+import sys
+before = {int(value) for value in sys.argv[1].split(",") if value}
+unique_user = sys.argv[2]
+db = sqlite3.connect("file:/data/privacyidea/privacyidea.db?mode=ro", uri=True)
+rows = db.execute(
+    "SELECT id, action, user FROM pidea_audit WHERE action LIKE ? ORDER BY id",
+    ("%/auth%",),
+).fetchall()
+new = [row for row in rows if row[0] not in before]
+assert len(new) == 1, new
+assert new[0][1] == "POST /auth", new
+assert db.execute("SELECT count(*) FROM pidea_audit WHERE action='rotation-fixture'").fetchone() == (12,)
+PY
 sleep 62
+no_rotation_child
 dk exec -i "$web" /opt/privacyidea/bin/python - <<'PY'
 import sqlite3
 db = sqlite3.connect("file:/data/privacyidea/privacyidea.db?mode=ro", uri=True)
 assert db.execute("SELECT count(*) FROM pidea_audit WHERE action='rotation-fixture'").fetchone() == (12,)
-assert db.execute("SELECT count(*) FROM pidea_audit WHERE action LIKE '%/auth%'").fetchone()[0] >= 1
 PY
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
@@ -206,6 +230,7 @@ echo "PASS ($scenario): ordinary web write succeeded and 12 historical rows surv
 scenario=configuration-and-locks
 dk run --rm -i --entrypoint /opt/privacyidea/bin/python "$image" - <<'PY'
 import contextlib
+import datetime
 import fcntl
 import io
 import os
@@ -324,6 +349,128 @@ with tempfile.TemporaryDirectory() as tmp:
     with lock.open() as stream:
         fcntl.flock(stream,fcntl.LOCK_EX | fcntl.LOCK_NB)
     assert not hasattr(loser,"audit_rotation")
+
+    # Uppercase URL schemes are not SQLite native URIs; refuse before connecting.
+    worker,lines = startup(dict(config, PI_AUDIT_SQL_URI=f"sqlite:///FILE:{db}?uri=true"), env)
+    assert lines == ["[pi-cron] audit refused: unsafe destination or engine options","[pi-cron] "+r.DISABLED], lines
+    assert not hasattr(worker,"audit_rotation")
+
+    # Explicit empty options are accepted; null and non-mappings stay refused.
+    worker,lines = startup(dict(config, PI_AUDIT_SQL_OPTIONS={}), env)
+    assert lines == ["[pi-cron] start timezone=UTC audit=enabled/daily@02:00Z"], lines
+    hooks.worker_exit(None,worker)
+
+    # Non-SQLite targets need an explicit database and host and may not depend
+    # on libpq/MySQL environment defaults stripped from the child.
+    pg = "postgresql+psycopg2://fixture:marker@/audit?host=127.0.0.1&port=5432"
+    for settings, extra in [
+        ({"PI_AUDIT_SQL_URI": pg}, {"PGOPTIONS": "-c search_path=other"}),
+        ({"PI_AUDIT_SQL_URI": pg}, {"PGDATABASE": "other"}),
+        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@127.0.0.1:5432"}, {"PGDATABASE": "audit"}),
+        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@:5432/audit"}, {}),
+        ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306/audit"}, {"MYSQL_HOST": "elsewhere"}),
+        ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306"}, {}),
+    ]:
+        worker,lines = startup(dict(config, **settings), dict(env, **extra))
+        assert lines == ["[pi-cron] audit refused: unsafe destination or engine options","[pi-cron] "+r.DISABLED], (settings, extra, lines)
+        assert not hasattr(worker,"audit_rotation")
+    with patch.dict(os.environ, env, clear=True):
+        first = r.payload(dict(config, PI_AUDIT_SQL_URI=pg), ["--age","1"])
+        second = r.payload(dict(config, PI_AUDIT_SQL_URI="postgresql+psycopg2://fixture:marker@/second?host=127.0.0.1&port=5432"), ["--age","1"])
+        assert b"/audit?" in first and b"/second?" in second and first != second
+        assert r.destinations(pg, {}) == (pg, pg)
+        try:
+            r.destinations("postgresql+psycopg2://fixture:marker@127.0.0.1:5432", {})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("database-less destination accepted")
+
+    # A non-representable timeout uses the documented fallback in the web role.
+    worker,lines = startup(config, dict(env, PI_CRON_TASK_TIMEOUT="9"*400))
+    assert lines == [
+        "[pi-cron] warning: invalid PI_CRON_TASK_TIMEOUT; using 3600",
+        "[pi-cron] start timezone=UTC audit=enabled/daily@02:00Z",
+    ], lines
+    hooks.worker_exit(None,worker)
+
+    # The launched child gets markers only through private stdin, never argv/env.
+    marker_db = path / "SYNTHETIC-URI-MARKER.db"
+    with sqlite3.connect(marker_db) as conn:
+        conn.execute("create table pidea_audit(id integer)")
+    marker_config = dict(config, PI_AUDIT_SQL_URI=f"sqlite:///{marker_db}",
+                          PI_AUDIT_SQL_OPTIONS={"connect_args":{"check_same_thread":"SYNTHETIC-ENGINE-OPTION-MARKER"}})
+    data = r.payload(marker_config, ["--age","1"])
+    captured = {}
+    class FakePopen:
+        pid = 12345
+        returncode = 0
+        def __init__(self, args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs.get("env")
+            captured["pass_fds"] = kwargs.get("pass_fds")
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def communicate(self, data=None, timeout=None):
+            captured.setdefault("stdin", data)
+            return b"0\n", b""
+    fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        with patch.object(r.subprocess, "Popen", FakePopen), contextlib.redirect_stdout(io.StringIO()):
+            r.Rotation(SimpleNamespace(alive=True), data, 1, 0, fd).run()
+    finally:
+        os.close(fd)
+    assert captured["env"] == {} and captured["pass_fds"] == (fd,), captured
+    assert not any(marker in " ".join(captured["args"]) for marker in
+                   ("web-audit-test","SYNTHETIC-URI-MARKER","SYNTHETIC-ENGINE-OPTION-MARKER")), captured["args"]
+    assert captured["stdin"] == data and b"SYNTHETIC-URI-MARKER" in data and b"SYNTHETIC-ENGINE-OPTION-MARKER" in data
+
+    # Daily slots follow the UTC wall clock, while intervals stay monotonic.
+    class FakeStop:
+        def __init__(self, owner, steps):
+            self.owner = owner
+            self.steps = list(steps)
+            self.flag = False
+        def is_set(self):
+            return self.flag
+        def wait(self, timeout):
+            if self.steps:
+                wall_delta, mono_delta, stop_after = self.steps.pop(0)
+                self.owner.wall += datetime.timedelta(seconds=wall_delta)
+                self.owner.mono_value += mono_delta
+                if stop_after:
+                    self.flag = True
+            else:
+                self.flag = True
+            return self.flag
+    class Probe(r.Rotation):
+        def __init__(self, hour, wall, steps, minutes=0):
+            self.worker = SimpleNamespace(alive=True)
+            self.minutes = minutes
+            self.hour = hour
+            self.wall = wall
+            self.mono_value = 0.0
+            self.runs = []
+            self.stop = FakeStop(self, steps)
+        def now_utc(self):
+            return self.wall
+        def mono(self):
+            return self.mono_value
+        def run(self):
+            self.runs.append(self.wall)
+    start_wall = datetime.datetime(2026,1,1,1,0,tzinfo=datetime.timezone.utc)
+    forward = Probe(2, start_wall, [(3600,0,False),(0,0,True)])
+    forward.timer()
+    assert forward.runs == [datetime.datetime(2026,1,1,2,0,tzinfo=datetime.timezone.utc)], forward.runs
+    backward = Probe(2, start_wall, [(-1800,0,False),(5400,0,False),(0,0,True)])
+    backward.timer()
+    assert backward.runs == [datetime.datetime(2026,1,1,2,0,tzinfo=datetime.timezone.utc)], backward.runs
+    coalesced = Probe(2, start_wall, [(3*86400+2*3600,0,False),(0,0,True)])
+    coalesced.timer()
+    assert len(coalesced.runs) == 1 and coalesced.runs[0].day == 4, coalesced.runs
+    interval_probe = Probe(0, start_wall, [(3600,0,False),(0,60,False),(0,0,True)], minutes=1)
+    interval_probe.timer()
+    assert len(interval_probe.runs) == 1, interval_probe.runs
 print("PASS (configuration, SQLite identity and lock validation)")
 PY
 
@@ -333,7 +480,7 @@ wait_partial() {
     local limit=${1:-4000}
     for ((i=0;i<120;i++)); do
         count=$(dk exec "$web" /opt/privacyidea/bin/python -c \
-          'import sqlite3; print(sqlite3.connect("file:/data/privacyidea/destination.db?mode=ro", uri=True).execute("select count(*) from pidea_audit").fetchone()[0])')
+          'import sqlite3; print(sqlite3.connect("file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro", uri=True).execute("select count(*) from pidea_audit").fetchone()[0])')
         if ((count > 10 && count < limit)); then return; fi
         sleep 0.2
     done
@@ -399,7 +546,7 @@ for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner;
         gunicorn-grace) graceful=2; seed=6000 ;;
         kill-child) high=3000 ;;
         timeout) seed=8000; high=7900; task_timeout=3 ;;
-        kill-owner) seed=10000; task_timeout=5 ;;
+        kill-owner) seed=20000; task_timeout=5 ;;
     esac
     fixture seed "$seed"
     start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" \
@@ -411,8 +558,10 @@ for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner;
     sleep 45
     if [[ $scenario == kill-child || $scenario == kill-owner ]]; then
         # Detect the first committed batch and signal the target process in one
-        # container exec, so a fast rotation cannot finish in between.
-        dk exec -i "$web" /opt/privacyidea/bin/python - "$scenario" "$seed" <<'PYWAITKILL'
+        # container exec, so a fast rotation cannot finish in between. The
+        # kill-owner case also observes the orphan deadline and lock release.
+        dk exec -i "$web" /opt/privacyidea/bin/python - "$scenario" "$seed" "$task_timeout" <<'PYWAITKILL'
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -421,8 +570,9 @@ import sys
 import time
 
 lock = "/data/privacyidea/.pi_audit_rotation.lock"
-scenario, seed = sys.argv[1], int(sys.argv[2])
-db = sqlite3.connect("file:/data/privacyidea/destination.db?mode=ro", uri=True)
+scenario, seed, task_timeout = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+markers = (b"web-audit-test", b"SYNTHETIC-URI-MARKER", b"SYNTHETIC-ENGINE-OPTION-MARKER")
+db = sqlite3.connect("file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro", uri=True)
 deadline = time.monotonic() + 30
 while True:
     try:
@@ -443,13 +593,41 @@ for proc in Path("/proc").glob("[0-9]*"):
         env = (proc / "environ").read_bytes()
         child = b"/opt/privacyidea/audit_rotation.py" in argv
         if child:
-            assert b"web-audit-test" not in env and all(b"web-audit-test" not in arg for arg in argv)
+            assert env == b"", env
+            assert all(marker not in env and all(marker not in arg for arg in argv) for marker in markers), (argv, env)
         holders.append((int(proc.name), child))
     except (PermissionError, FileNotFoundError, ProcessLookupError):
         continue
 assert sorted(role for _, role in holders) == [False, True], holders
-target_child = scenario == "kill-child"
-os.kill(next(pid for pid, role in holders if role == target_child), signal.SIGKILL)
+worker_pid = next(pid for pid, role in holders if not role)
+child_pid = next(pid for pid, role in holders if role)
+if scenario == "kill-child":
+    os.kill(child_pid, signal.SIGKILL)
+else:
+    os.kill(worker_pid, signal.SIGKILL)
+    if not os.path.exists(f"/proc/{child_pid}"):
+        raise AssertionError("orphan child was not alive after the owner was killed")
+    held = os.open(lock, os.O_RDONLY)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(held)
+    else:
+        os.close(held)
+        raise AssertionError("lock was free while the orphan child was alive")
+    started = time.monotonic()
+    while os.path.exists(f"/proc/{child_pid}"):
+        if time.monotonic() - started > task_timeout + 3:
+            raise AssertionError("orphan outlived its independent deadline")
+        time.sleep(0.05)
+    elapsed = time.monotonic() - started
+    free = os.open(lock, os.O_RDONLY)
+    fcntl.flock(free, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    os.close(free)
+    remaining_db = sqlite3.connect("/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db")
+    remaining = remaining_db.execute("select count(*) from pidea_audit").fetchone()[0]
+    assert remaining > 10, remaining
+    assert elapsed <= task_timeout + 3, elapsed
 PYWAITKILL
     else
         wait_partial "$seed"
@@ -457,7 +635,9 @@ PYWAITKILL
     if [[ $scenario == drain || $scenario == *-grace ]]; then
         grace=120
         [[ $scenario != docker-grace ]] || grace=1
+        stop_started_ms=$(date +%s%3N)
         timeout 135 docker stop -t "$grace" "$web" >/dev/null
+        stop_elapsed_ms=$(( $(date +%s%3N) - stop_started_ms ))
         code=$(dk inspect -f '{{.State.ExitCode}}' "$web")
         expected=0
         [[ $scenario != docker-grace ]] || expected=137
@@ -468,6 +648,18 @@ PYWAITKILL
             [[ $(fixture count) == '12 10' ]] || fail "drained rotation left unexpected counts"
         else
             ! grep -q 'task=audit outcome=' "$scratch/web.log" || fail "forced stop reported completion"
+            if [[ $scenario == gunicorn-grace ]]; then
+                (( stop_elapsed_ms >= 1500 && stop_elapsed_ms <= 20000 )) \
+                    || fail "gunicorn graceful stop took ${stop_elapsed_ms}ms, outside the inner-grace bound"
+                dk run --rm -i --name "$prefix-lock" -v "$volume:/data/privacyidea" \
+                    --entrypoint /opt/privacyidea/bin/python "$image" - <<'PYFREE'
+import fcntl
+import os
+fd = os.open("/data/privacyidea/.pi_audit_rotation.lock", os.O_RDONLY)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.close(fd)
+PYFREE
+            fi
         fi
     else
         case "$scenario" in
@@ -480,11 +672,11 @@ PYWAITKILL
                 ;;
             kill-owner)
                 wait_line 'audit refused: another worker holds rotation' 15
-                sleep 12
-                before=$(fixture count)
-                sleep 2
-                [[ $(fixture count) == "$before" ]] || fail "orphan kept deleting beyond the deadline"
-                dk exec "$web" /opt/privacyidea/bin/python -c 'import fcntl; f=open("/data/privacyidea/.pi_audit_rotation.lock"); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)'
+                wait_line 'start timezone=UTC audit=disabled' 5
+                sleep $(( 60 - $(date +%s) % 60 + 3 ))
+                dk logs "$web" > "$scratch/web.log" 2>&1
+                ! grep -q 'task=audit outcome=' "$scratch/web.log" \
+                    || fail "the refused replacement promoted after the lock was freed"
                 ;;
         esac
         if [[ $scenario == kill-child || $scenario == timeout ]]; then
@@ -503,6 +695,8 @@ PYWAITKILL
         dk exec "$web" curl -fsS http://localhost:8080/healthz/readyz >/dev/null || fail "web lost readiness"
         dk logs "$web" > "$scratch/web.log" 2>&1
         ! grep -Fq web-audit-test "$scratch/web.log" || fail "credential marker appeared in logs"
+        ! grep -Fq SYNTHETIC-URI-MARKER "$scratch/web.log" || fail "URI marker appeared in logs"
+        ! grep -Fq SYNTHETIC-ENGINE-OPTION-MARKER "$scratch/web.log" || fail "engine-option marker appeared in logs"
         stop_web
     fi
     dk rm -f "$web" >/dev/null 2>&1 || :
@@ -527,6 +721,13 @@ dk run --name "$web" -v "$volume:/data/privacyidea" -e PI_SECRET_KEY= -e PI_PEPP
 [[ $status != 0 && $status != 124 ]] || fail "expected the web configuration gate to refuse startup"
 ! grep -q '^\[pi-cron\]' "$scratch/gate.log" || fail "rotation started before web gate completion"
 dk rm "$web" >/dev/null
+
+scenario=skip-bootstrap
+fixture seed
+start_web -e PI_SKIP_BOOTSTRAP=true -e PI_CRON_AUDIT_HOUR=0
+wait_line 'audit=enabled/daily@00:00Z' 15
+stop_web
+echo "PASS ($scenario): rotation starts on a bootstrapped volume with bootstrap explicitly skipped"
 
 scenario=readonly-lock
 # Create a wrong-owner lock, then explicitly provision it as an operator.
