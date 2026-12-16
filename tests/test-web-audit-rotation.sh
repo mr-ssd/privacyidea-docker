@@ -221,6 +221,21 @@ for module,reader,raw,flag,allowed,error in [
 print("PASS (thresholds, age, non-creating inspection, unavailable and blocked databases, real writer construction)")
 PYTEST
 
+first_audit_outcome_ok() {
+    # The recorder and outcome share the worker's output stream. Stop at the
+    # first outcome so a later slot cannot rescue or invalidate the first.
+    awk -v deleted="$1" '
+        /^\[audit-test\] rotation launch$/ { launches++ }
+        /^\[pi-cron\] task=audit outcome=/ {
+            passed = (launches == 1 &&
+                      /^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=[0-9]+$/ &&
+                      $NF == "rows_deleted=" deleted)
+            exit
+        }
+        END { exit !passed }
+    ' "$2"
+}
+
 for scenario in loaded-override environment-only; do
     fixture seed
     args=(-e PI_CRON_AUDIT_INTERVAL=5s -e PI_CRON_AUDIT_HIGHWATERMARK=5 -e PI_CRON_AUDIT_LOWWATERMARK=2)
@@ -233,26 +248,25 @@ for scenario in loaded-override environment-only; do
         expected="2 8"
         deleted=10
     fi
+    outcome_pattern="^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=$deleted$"
+    if [[ $scenario == loaded-override ]]; then
+        outcome_pattern='^\[pi-cron\] task=audit outcome='
+    fi
     start_web "${args[@]}"
     for ((i=0;i<100;i++)); do
         if dk logs "$web" > "$scratch/web.log" 2>&1 &&
-            grep -Eq "^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=$deleted$" "$scratch/web.log"; then
+            grep -Eq "$outcome_pattern" "$scratch/web.log"; then
             break
         fi
         sleep 1
     done
-    (( i < 100 )) || fail "missing audit result with rows_deleted=$deleted"
+    (( i < 100 )) || fail "missing expected audit outcome"
+    if [[ $scenario == loaded-override ]]; then
+        first_audit_outcome_ok "$deleted" "$scratch/web.log" ||
+            fail "expected one launch and a successful first outcome with rows_deleted=$deleted"
+    fi
     actual=$(fixture count)
     [[ $actual == "$expected" ]] || fail "expected main/destination counts $expected, got $actual"
-    if [[ $scenario == loaded-override ]]; then
-        # The recorder and audit outcome share the worker's output stream.
-        # Later slots may already have launched by the time we read Docker's log.
-        launches=$(awk '
-            /^\[audit-test\] rotation launch$/ { launches++ }
-            /^\[pi-cron\] task=audit outcome=/ { print launches + 0; exit }
-        ' "$scratch/web.log")
-        [[ $launches == 1 ]] || fail "synchronous launch recorder recorded ${launches} attempts before the first audit outcome"
-    fi
     echo "PASS ($scenario): main/destination $actual, deleted $deleted"
     stop_web
 done
@@ -814,6 +828,11 @@ with tempfile.TemporaryDirectory() as tmp:
     ], seconds=5)
     seconds_probe.timer()
     assert seconds_probe.run_times == [5, 10], seconds_probe.run_times
+    with patch.dict(os.environ, {"PI_CRON_AUDIT_INTERVAL": "90s"}, clear=True):
+        seconds, hour = r.schedule()
+    no_hour_probe = Probe(hour, start_wall, [(3600,89,False),(0,1,False),(0,0,True)], seconds=seconds)
+    no_hour_probe.timer()
+    assert no_hour_probe.run_times == [90], no_hour_probe.run_times
 print("PASS (configuration, SQLite identity and lock validation)")
 PY
 

@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Audit rotation schedule is configurable by hour or interval
-Audit rotation SHALL run daily at `PI_CRON_AUDIT_HOUR` (0–23, default 2 UTC). A valid `PI_CRON_AUDIT_INTERVAL` (positive whole minutes or `s`/`m`/`h`/`d`) SHALL override the hour and warn on conflict. An invalid interval SHALL warn and select daily 02:00 UTC. Rotation SHALL run only after startup checks pass. The start line SHALL show `every:<minutes>m` for whole-minute intervals and `every:<seconds>s` otherwise. Intervals under 60 seconds SHALL warn.
+Audit rotation SHALL run daily at `PI_CRON_AUDIT_HOUR` (0–23, default 2 UTC). Valid `PI_CRON_AUDIT_INTERVAL` values (positive whole minutes or `s`/`m`/`h`/`d`) SHALL override the hour, warn on conflict and first run one full interval after scheduler startup. An invalid interval SHALL warn and select daily 02:00 UTC. Rotation SHALL run only after startup checks pass. Start lines SHALL show whole minutes as `every:<minutes>m` and others as `every:<seconds>s`. Intervals under 60 seconds SHALL warn.
 
 #### Scenario: Interval takes precedence over the hour
 - **WHEN** both `PI_CRON_AUDIT_HOUR` and a valid positive `PI_CRON_AUDIT_INTERVAL` are set and the worker passes all startup checks (accepted destination, accepted writer, rotation lock won)
