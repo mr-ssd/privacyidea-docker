@@ -104,6 +104,10 @@ The operator compose stack SHALL put the seven `PI_CRON_AUDIT_*` variables on th
 - **WHEN** the `pi` service is stopped
 - **THEN** its stop grace period is strictly greater than Gunicorn's effective graceful timeout, so the arbiter's graceful limit is the inner rotation-drain bound and Docker's grace the outer
 
-#### Scenario: Rotation works without the scheduler
-- **WHEN** an operator runs only the web and database services without the `cron` profile
+#### Scenario: Rotation works without the scheduler on a file-backed SQLite destination
+- **WHEN** an operator runs only the web and database services without the `cron` profile and the loaded effective audit destination is an existing file-backed SQLite file
 - **THEN** the web service carries its audit settings and runs audit rotation on its schedule
+
+#### Scenario: The shipped MariaDB stack gets no automatic rotation
+- **WHEN** the operator stack is rendered with its MariaDB database and no file-backed SQLite audit override
+- **THEN** the effective audit destination is external, so the web role refuses rotation with the unsafe-destination pair and no audit rows are deleted; external audit rotation is documented as deferred

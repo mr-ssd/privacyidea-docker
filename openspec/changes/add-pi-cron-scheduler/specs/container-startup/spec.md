@@ -45,5 +45,9 @@ For the web role the entrypoint SHALL replace itself with gunicorn through `exec
 - **THEN** startup stops before gunicorn starts, no rotation timer starts and no audit rotation runs
 
 #### Scenario: Worker lifecycle owns rotation
-- **WHEN** the web gate passes over the HTTP or the TLS path
+- **WHEN** the web gate passes over the HTTP or the TLS path with an existing file-backed SQLite audit destination
 - **THEN** the entrypoint execs gunicorn directly, it serves requests, and the rotation timer and its drain run inside its worker lifecycle
+
+#### Scenario: External audit destination starts no rotation timer
+- **WHEN** the web gate passes with an external (non-SQLite) audit destination
+- **THEN** the entrypoint execs gunicorn directly, the workers serve HTTP, no rotation timer starts, and each eligible worker logs the refusal pair

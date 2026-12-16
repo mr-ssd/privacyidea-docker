@@ -30,7 +30,7 @@ The scheduler role SHALL read the same rendered `pi.cfg`, database URI and secre
 - **THEN** the scheduler reads none of them and runs no audit rotation
 
 ### Requirement: Audit rotation settings are owned by the web role and use its loaded configuration
-The seven `PI_CRON_AUDIT_*` variables SHALL apply to the `pi` service only as pass-through entries without `=`, preserving absent versus explicitly blank inputs. The web role SHALL read the audit destination and engine options only from its loaded configuration and SHALL keep no parity record.
+The seven `PI_CRON_AUDIT_*` variables SHALL apply to the `pi` service only as pass-through entries without `=`, preserving absent versus explicitly blank inputs. The web role SHALL read the audit destination and engine options only from its loaded configuration, SHALL rotate only an existing file-backed SQLite destination, and SHALL keep no parity record.
 
 #### Scenario: Audit settings live on the web service only
 - **WHEN** the operator stack is rendered
@@ -40,13 +40,21 @@ The seven `PI_CRON_AUDIT_*` variables SHALL apply to the `pi` service only as pa
 - **WHEN** a host `PI_CRON_AUDIT_*` variable is unset and another is set to an empty string
 - **THEN** the unset variable renders as a null entry removed from the container environment and the empty one renders as an explicit empty string
 
-#### Scenario: Destination override is honoured from the loaded configuration
-- **WHEN** the loaded configuration sets `PI_AUDIT_SQL_URI` and `PI_AUDIT_SQL_OPTIONS`
+#### Scenario: File-backed SQLite destination override is honoured from the loaded configuration
+- **WHEN** the loaded configuration sets `PI_AUDIT_SQL_URI` to an existing file-backed SQLite file and sets `PI_AUDIT_SQL_OPTIONS`
 - **THEN** the web role uses those values as its audit destination and engine options
+
+#### Scenario: External destination override is refused
+- **WHEN** the loaded configuration sets `PI_AUDIT_SQL_URI` to a MariaDB, MySQL or PostgreSQL audit database, or the effective destination is the shipped MariaDB main database with no override
+- **THEN** the web role refuses rotation before the lock or timer with the unsafe-destination refusal and never substitutes the main database as the destination
+
+#### Scenario: File-backed SQLite override is independent of the main database vendor
+- **WHEN** `PI_DB_VENDOR` selects MariaDB, MySQL or PostgreSQL and the loaded `PI_AUDIT_SQL_URI` is an existing file-backed SQLite file
+- **THEN** rotation uses that SQLite destination while the external main database serves the scheduler's own tasks and is never targeted for audit deletion
 
 #### Scenario: Raw environment alone does not select a destination
 - **WHEN** `PI_AUDIT_SQL_URI` is set only as a raw environment variable
-- **THEN** it is not part of the loaded configuration, the main database remains the effective destination, and the README states the override must be set in the loaded configuration
+- **THEN** it is not part of the loaded configuration, the main database remains the effective destination only if it is an existing file-backed SQLite file and rotation is refused otherwise, and the README states the override must be set in the loaded configuration
 
 #### Scenario: The shipped template renders neither override key
 - **WHEN** the image renders `pi.cfg` from its shipped template

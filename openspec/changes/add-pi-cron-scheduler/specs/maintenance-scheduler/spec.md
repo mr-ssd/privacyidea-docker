@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the maintenance scheduler role the image provides and the web-owned audit rotation: the tasks the scheduler runs on a UTC schedule, the audit rotation the web workers run, their settings and refusals, their single-owner guarantees, stop behaviour and log contract.
+Defines the maintenance scheduler role the image provides and the web-owned audit rotation restricted to the verified file-backed SQLite path: the tasks the scheduler runs on a UTC schedule, the audit rotation the web workers run and the external audit destinations they refuse, their settings and refusals, their single-owner guarantees, stop behaviour and log contract.
 
 ## ADDED Requirements
 
@@ -156,10 +156,10 @@ Before running any task the scheduler role SHALL make one read-only check that t
 - **THEN** the probe resolves relative paths against the app instance directory, preserves plain-path versus native-file semantics, escapes ordinary paths exactly once, preserves query options, refuses native in-memory targets before converting them to file-backed read-only opens, and refuses ambiguous or failed conversions as database unavailable rather than connecting to another file
 
 ### Requirement: Audit rotation runs in the web role by default
-The web role SHALL run audit rotation on every start where rotation is enabled, including deployments that never start the scheduler role. It SHALL start only after the web gate — hooks, configuration render, bootstrap or explicit skip, schema upgrade and the encryption-key canary — and SHALL run daily at 02:00 UTC by default from one owning Gunicorn worker.
+The web role SHALL run audit rotation on every start where rotation is enabled and the loaded effective audit destination is an existing file-backed SQLite file, including deployments that never start the scheduler role. It SHALL start only after the web gate — hooks, configuration render, bootstrap or explicit skip, schema upgrade and the encryption-key canary — and SHALL run daily at 02:00 UTC by default from one owning Gunicorn worker.
 
 #### Scenario: Rotation is on by default
-- **WHEN** the web role starts and `PI_CRON_AUDIT_ROTATE` is absent
+- **WHEN** the web role starts with an existing file-backed SQLite audit destination and `PI_CRON_AUDIT_ROTATE` is absent
 - **THEN** the web role reports an enabled rotation schedule and runs a rotation at its first due slot
 
 #### Scenario: A failed web gate starts no rotation
@@ -171,8 +171,43 @@ The web role SHALL run audit rotation on every start where rotation is enabled, 
 - **THEN** gunicorn is still the process the entrypoint execs directly, serves requests, and the rotation timer runs inside one worker
 
 #### Scenario: A web-only deployment rotates
-- **WHEN** the web role runs without the scheduler profile
+- **WHEN** the web role runs without the scheduler profile and its audit destination is an existing file-backed SQLite file
 - **THEN** audit rotation still runs on its schedule
+
+#### Scenario: An external audit destination gets no rotation
+- **WHEN** the loaded effective audit destination is external (non-SQLite), including the shipped MariaDB stack with no override
+- **THEN** rotation is disabled before any lock or timer and no audit rows are deleted
+
+### Requirement: Audit rotation is limited to file-backed SQLite
+Audit rotation SHALL delete rows only when the loaded effective audit destination is an existing file-backed SQLite pysqlite file. Every external (non-SQLite) audit destination SHALL be refused before the lock is taken or a timer starts, regardless of the main database vendor, and the main database SHALL never be substituted for a refused override.
+
+#### Scenario: Shipped MariaDB stack refuses rotation
+- **WHEN** the web role starts with the shipped MariaDB database and no audit override
+- **THEN** each eligible worker logs `[pi-cron] audit refused: unsafe destination or engine options` followed by `[pi-cron] start timezone=UTC audit=disabled`, with no `audit=enabled` line, no `task=audit outcome=` line, no `.pi_audit_rotation.lock`, no rotation child, HTTP 200, and 12 seeded audit rows unchanged
+
+#### Scenario: Distinct external audit override is refused
+- **WHEN** the main database is SQLite and the loaded `PI_AUDIT_SQL_URI` is a MariaDB or PostgreSQL audit database
+- **THEN** each eligible worker logs the same refusal pair, no lock file or child is created, both the main audit rows and the external audit rows remain unchanged, and the main database is never substituted as the destination
+
+#### Scenario: File-backed SQLite override with an external main database rotates
+- **WHEN** the main database is MariaDB, MySQL or PostgreSQL and the loaded `PI_AUDIT_SQL_URI` is an existing file-backed SQLite file at high 10 / low 5 with 12 seeded rows
+- **THEN** the enabled start line is written, the rotation reports `task=audit outcome=ok rc=0 ... rows_deleted=7`, the SQLite destination falls 12 → 5, the external main audit table is untouched, and HTTP stays 200
+
+#### Scenario: SQLite default destination rotates
+- **WHEN** the main database is the default file-backed SQLite file at high 10 / low 5 with 12 seeded rows
+- **THEN** the enabled start line is written and the rotation reports `task=audit outcome=ok rc=0 ... rows_deleted=7`, taking the table 12 → 5
+
+#### Scenario: External refusal emits only the startup pair
+- **WHEN** an external audit destination is refused
+- **THEN** only the two startup lines are emitted, in order, with no `[pi-cron] task=audit outcome=nothing-to-rotate ...` skip line, no lock file, no timer and no rotation child
+
+#### Scenario: Refusal multiplicity is one pair per eligible worker
+- **WHEN** a container runs several eligible Gunicorn workers and an external destination is refused
+- **THEN** each eligible worker emits the refusal pair once, so the lines repeat once per worker and not once per container; tests fix the worker count for deterministic assertions and add a multi-worker case asserting one pair per eligible worker
+
+#### Scenario: Unsafe or missing SQLite target is refused before the lock
+- **WHEN** the file-backed SQLite destination is missing, relative or in memory
+- **THEN** the refusal pair is emitted, no file is created, the main rows stay unchanged, and no lock file or child exists
 
 ### Requirement: Audit rotation settings live on the web role and refuse invalid active inputs
 The seven `PI_CRON_AUDIT_*` settings SHALL be read by the web role only, checking presence before trimming: only an absent `ROTATE` defaults on, an explicit off switch bypasses the retention inputs, a positive age bypasses the watermarks, and supplied blank or invalid enablement or active retention disables rotation alone with the audit refusal and no default retention.
@@ -272,23 +307,23 @@ Rotation SHALL run only when the loaded configuration names the exact SQL audit 
 - **THEN** rotation is disabled and no rotation child runs
 
 ### Requirement: Audit rotation uses only the loaded effective configuration
-The owning worker SHALL freeze the writer, effective audit URI and engine options from its loaded configuration and SHALL never evaluate a second configuration file for deletion. Only an absent `PI_AUDIT_SQL_URI` selects `SQLALCHEMY_DATABASE_URI` and only an absent `PI_AUDIT_SQL_OPTIONS` selects `SQLALCHEMY_ENGINE_OPTIONS`; overrides are effective-config-only.
+The owning worker SHALL freeze the writer, effective audit URI and engine options from its loaded configuration and SHALL never evaluate a second configuration file for deletion. Only an absent `PI_AUDIT_SQL_URI` selects `SQLALCHEMY_DATABASE_URI` and only an absent `PI_AUDIT_SQL_OPTIONS` selects `SQLALCHEMY_ENGINE_OPTIONS`; overrides are effective-config-only and only an existing file-backed SQLite destination is accepted.
 
-#### Scenario: Loaded destination override
-- **WHEN** the loaded configuration sets `PI_AUDIT_SQL_URI` to a distinct database
+#### Scenario: Loaded file-backed SQLite destination override
+- **WHEN** the loaded configuration sets `PI_AUDIT_SQL_URI` to an existing file-backed SQLite file distinct from the main database
 - **THEN** rotation deletes only in that destination and the main database is unchanged
 
 #### Scenario: Raw environment alone does not select a destination
 - **WHEN** `PI_AUDIT_SQL_URI` is set only as a raw environment variable and absent from the loaded configuration
-- **THEN** rotation treats the main database as the destination and the README states that the override is effective-config-only
+- **THEN** the main database remains the effective destination, rotation runs only if that destination is an existing file-backed SQLite file and is refused otherwise, and the README states that the override is effective-config-only
 
 #### Scenario: Key presence selects the fallback
 - **WHEN** `PI_AUDIT_SQL_URI` or `PI_AUDIT_SQL_OPTIONS` is absent from the loaded configuration
 - **THEN** the corresponding `SQLALCHEMY_*` setting is used; a present empty or null `PI_AUDIT_SQL_URI` is rejected instead of falling back, a null or non-mapping `PI_AUDIT_SQL_OPTIONS` is rejected, and an explicit empty mapping is accepted without selecting the fallback
 
 #### Scenario: Unsafe destination is refused
-- **WHEN** the effective destination is empty or ambiguous, a relative or in-memory SQLite URL, a SQLite file that does not exist, or a non-SQLite destination lacks an explicit effective database or host, depends on connection environment defaults removed from the child's empty environment, overrides the endpoint through `connect_args`, or supplies a multi-host or fallback query list
-- **THEN** rotation is disabled with the unsafe-destination refusal and no child connects
+- **WHEN** the effective destination is empty or ambiguous, a relative or in-memory SQLite URL, a SQLite file that does not exist, or any external (non-SQLite) audit destination
+- **THEN** rotation is disabled before any lock or timer with the unsafe-destination refusal and no child connects
 
 #### Scenario: Engine options must round-trip as JSON
 - **WHEN** the effective audit options are null, not a mapping, or cannot round-trip losslessly as plain JSON
@@ -467,6 +502,10 @@ The scheduler role SHALL write its one-line start summary after readiness; the w
 #### Scenario: Non-SQL writer skip order
 - **WHEN** the writer is not accepted
 - **THEN** the disabled start line is followed by one `task=audit outcome=nothing-to-rotate rc=na duration_ms=0 rows_deleted=0` line
+
+#### Scenario: External destination refusal pair
+- **WHEN** the effective audit destination is external and refused
+- **THEN** each eligible worker writes `[pi-cron] audit refused: unsafe destination or engine options` followed by `[pi-cron] start timezone=UTC audit=disabled`, emits no `task=audit outcome=nothing-to-rotate` skip line, and creates no lock file or child
 
 #### Scenario: Task run line
 - **WHEN** a scheduled task runs
