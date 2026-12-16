@@ -275,11 +275,6 @@ jobs:
           IMAGE: privacyidea:test
         run: bash tests/test-enckey-canary.sh
 
-      - name: pi-cron scheduler test
-        env:
-          IMAGE: privacyidea:test
-        run: bash tests/test-pi-cron.sh
-
       # The SQLite round trip starts, stops and restarts the image, so it
       # carries its own budget of roughly 2-4 min (the starts alone are ~35-42 s)
       # and must not be folded into the 120 s compose integration timeout. It

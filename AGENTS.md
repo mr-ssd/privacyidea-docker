@@ -36,11 +36,13 @@ bash tests/test-compose-hardening.sh                                           #
 bash tests/test-compose-hardening-cases.sh                                     # ci.yml compose-hardening job fail-closed cases
 bash tests/test-healthcheck-probe.sh                                           # ci.yml healthcheck-probe job (local listeners, no image)
 bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
-bash tests/test-pi-cron.sh                                                     # ci.yml pi-cron step (same image prerequisite)
+bash tests/test-pi-cron.sh                                                     # declared checks: pi-cron (run at Apply/Verify; no longer a ci.yml step)
 bash tests/test-web-audit-rotation.sh                                         # ci.yml web-audit-rotation step (same image prerequisite)
 bash tests/test-backup-restore.sh                                              # ci.yml round-trip step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
 BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh                # ci.yml amd64 MariaDB step
 ```
+
+`tests/test-pi-cron.sh` remains the declared `pi-cron` check run at Apply and Verify, but it is no longer a pull-request CI step; pull-request CI keeps the web-audit-rotation step above.
 
 The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
 
@@ -52,7 +54,7 @@ bash tests/test-compose-secrets.sh                        # checks: compose-secr
 bash tests/test-compose-hardening.sh                      # checks: compose-hardening (needs make build IMAGE=privacyidea IMAGE_TAG=test; --no-image without)
 bash tests/test-healthcheck-probe.sh                      # checks: healthcheck-probe (local listeners, no image)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
-bash tests/test-pi-cron.sh                                # checks: pi-cron (same image prerequisite)
+bash tests/test-pi-cron.sh                                # checks: pi-cron (run at Apply/Verify; not a PR CI step; same image prerequisite)
 bash tests/test-web-audit-rotation.sh                     # checks: web-audit-rotation (same image prerequisite)
 bash tests/test-backup-restore.sh                         # checks: backup-restore (needs make build IMAGE=privacyidea IMAGE_TAG=test and jq; BACKUP_RESTORE_VENDOR=mariadb runs the backup-only external-database scenario)
 npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
