@@ -2,21 +2,33 @@
 # Exercise loaded audit destination selection in the running web role.
 set -euo pipefail
 image=${IMAGE:-privacyidea:test}
+mariadb_image=${MARIADB_IMAGE:-mariadb:10.11}
 prefix="web-audit-${RANDOM}-$$"
+network="$prefix-net"
 volume="$prefix-data"
+volume_mariadb="$prefix-mariadb-data"
+volume_mariadb_override="$prefix-mariadb-override-data"
+web_volume="$volume"
 web="$prefix-web"
+db_name="$prefix-mariadb"
+db_password="web-audit-db-pass"
+db_root_password="web-audit-root-pass"
+admin_password="web-audit-admin-pass"
 scratch=$(mktemp -d)
+chmod 755 "$scratch"
 dk() { timeout 90 docker "$@"; }
 cleanup() {
-    dk rm -f "$web" "$prefix-peer" "$prefix-db" "$prefix-lock" >/dev/null 2>&1 || :
-    dk volume rm "$volume" >/dev/null 2>&1 || :
+    dk rm -f "$web" "$prefix-peer" "$prefix-db" "$prefix-lock" "$prefix-lock-clear" "$db_name" >/dev/null 2>&1 || :
+    dk volume rm "$volume" "$volume_mariadb" "$volume_mariadb_override" >/dev/null 2>&1 || :
+    dk network rm "$network" >/dev/null 2>&1 || :
     rm -rf "$scratch"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 fail() { echo "FAIL ($scenario): $*" >&2; exit 1; }
 start_web() {
-    dk run -d --name "$web" -v "$volume:/data/privacyidea" \
+    dk run -d --name "$web" --network "$network" -v "$web_volume:/data/privacyidea" \
+        -e PYTHONPATH=/data/privacyidea -e ROTATION_LAUNCH_LOG="/data/privacyidea/.rotation-launch-${scenario}" \
         -e PI_SECRET_KEY=web-audit-test -e PI_PEPPER=web-audit-test \
         -e GUNICORN_WEB_CONCURRENCY=1 "$@" "$image" >/dev/null
     for ((i=0;i<120;i++)); do
@@ -33,12 +45,46 @@ stop_web() {
 }
 scenario=preflight
 dk image inspect "$image" >/dev/null 2>&1 || fail "build with make build IMAGE=privacyidea IMAGE_TAG=test"
+if ! dk image inspect "$mariadb_image" >/dev/null 2>&1; then
+    timeout 300 docker pull "$mariadb_image" >/dev/null 2>&1 || fail "cannot pull mariadb test image $mariadb_image"
+fi
+dk run --rm --entrypoint /bin/cat "$image" /opt/templates/pi-config.template > "$scratch/template.base"
+chmod 644 "$scratch/template.base"
+dk network create "$network" >/dev/null
+write_sitecustomize() {
+    local target_volume="$1"
+    dk run --rm -i -v "$target_volume:/data/privacyidea" --entrypoint /bin/sh "$image" -c \
+        'cat > /data/privacyidea/sitecustomize.py && chmod 644 /data/privacyidea/sitecustomize.py' <<'PY'
+import os
+import subprocess
+
+_original = subprocess.Popen
+_log = os.environ.get("ROTATION_LAUNCH_LOG")
+if _log:
+    class RecorderPopen(_original):
+        def __init__(self, args, *positional, **keyword):
+            try:
+                parts = list(args) if isinstance(args, (list, tuple)) else [args]
+                if any(str(part).endswith("/audit_rotation.py") for part in parts):
+                    with open(_log, "a", encoding="utf-8") as handle:
+                        handle.write("launch\n")
+            except Exception:
+                pass
+            super().__init__(args, *positional, **keyword)
+    subprocess.Popen = RecorderPopen
+PY
+}
 no_rotation_child() {
     dk exec "$web" /opt/privacyidea/bin/python -c \
         'import os, pathlib; target = b"/opt/privacyidea/audit_" + b"rotation.py"; assert not any(int(p.parent.name) != os.getpid() and target in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))'
 }
+launch_count() {
+    local path="/data/privacyidea/.rotation-launch-$1"
+    dk exec "$web" sh -c "test -f '$path' && wc -l < '$path' || echo 0" | tr -d '[:space:]'
+}
 scenario=bootstrap
 dk volume create "$volume" >/dev/null
+write_sitecustomize "$volume"
 start_web -e PI_CRON_AUDIT_ROTATE=false
 dk cp "$web:/opt/templates/pi-config.template" "$scratch/override"
 printf '%s\n' 'PI_AUDIT_SQL_URI = "sqlite:////data/privacyidea/destination-SYNTHETIC-URI-MARKER.db"' \
@@ -63,6 +109,22 @@ with sqlite3.connect(root / "privacyidea.db") as main, sqlite3.connect(root / "d
     else:
         print(*(db.execute("SELECT count(*) FROM pidea_audit").fetchone()[0] for db in (main, destination)))
 PY
+}
+clear_rotation_lock() {
+    dk run --rm --name "$prefix-lock-clear" -v "$volume:/data/privacyidea" \
+        --entrypoint /bin/rm "$image" -f /data/privacyidea/.pi_audit_rotation.lock >/dev/null 2>&1 || :
+}
+mariadb_exec() {
+    dk exec -e MYSQL_PWD="$db_root_password" "$db_name" mariadb -uroot -e "$1" >/dev/null 2>&1
+}
+mariadb_scalar() {
+    dk exec -e MYSQL_PWD="$db_root_password" "$db_name" mariadb -N -uroot -e "$1" 2>/dev/null | tr -d '[:space:]'
+}
+seed_mariadb_audit() {
+    local database="$1" count="${2:-12}" values="" i
+    for ((i=1;i<=count;i++)); do values+="($i, NOW(), 'rotation-fixture', 1),"; done
+    values=${values%,}
+    mariadb_exec "DELETE FROM ${database}.pidea_audit; INSERT INTO ${database}.pidea_audit (id, date, action, success) VALUES ${values};"
 }
 scenario=retention
 fixture seed
@@ -112,8 +174,13 @@ sqlite3.connect(empty).close()
 attempt(dict(config, PI_AUDIT_SQL_URI=f"sqlite:///{empty}"), ["--age","1"], "audit schema missing")
 with sqlite3.connect(empty) as empty_db:
     assert not empty_db.execute("select name from sqlite_master").fetchall()
-attempt(dict(config,PI_AUDIT_SQL_URI="mysql+pymysql://fixture:marker@127.0.0.1:1/unavailable"),
-        ["--age","1"], "database unavailable")
+unreadable = root / "unreadable.db"
+sqlite3.connect(unreadable).close()
+os.chmod(unreadable, 0o000)
+result = attempt(dict(config, PI_AUDIT_SQL_URI=f"sqlite:///{unreadable}"),
+                 ["--age","1"], "audit refused: database unavailable")
+assert "task=audit outcome=failed rc=na" in result, result
+os.chmod(unreadable, 0o600)
 with patch.dict(os.environ, PI_CRON_TASK_TIMEOUT="3"):
     db.execute("begin exclusive")
     try:
@@ -175,6 +242,10 @@ for scenario in loaded-override environment-only; do
     (( i < 100 )) || fail "missing audit result with rows_deleted=$deleted"
     actual=$(fixture count)
     [[ $actual == "$expected" ]] || fail "expected main/destination counts $expected, got $actual"
+    if [[ $scenario == loaded-override ]]; then
+        launches=$(launch_count "$scenario")
+        [[ $launches -eq 1 ]] || fail "synchronous launch recorder recorded ${launches} attempts in the enabled control"
+    fi
     echo "PASS ($scenario): main/destination $actual, deleted $deleted"
     stop_web
 done
@@ -194,25 +265,6 @@ cat > "$scratch/expected.log" <<'LOG'
 [pi-cron] task=audit outcome=nothing-to-rotate rc=na duration_ms=0 rows_deleted=0
 LOG
 cmp -s "$scratch/rotation.log" "$scratch/expected.log" || fail "unexpected refusal or line order"
-watch_log="$scratch/watch.log"
-dk exec "$web" /opt/privacyidea/bin/python -c '
-import os, pathlib, sys, time
-name = b"/opt/privacyidea/audit_" + b"rotation.py"
-end = time.monotonic() + 75
-while time.monotonic() < end:
-    for path in pathlib.Path("/proc").glob("[0-9]*/cmdline"):
-        if int(path.parent.name) == os.getpid():
-            continue
-        try:
-            if name in path.read_bytes():
-                print("CHILD_SEEN", flush=True)
-                sys.exit(1)
-        except OSError:
-            pass
-    time.sleep(0.02)
-print("NO_CHILD", flush=True)
-' > "$watch_log" 2>&1 &
-watcher_pid=$!
 before=$(dk exec "$web" /opt/privacyidea/bin/python -c \
     'import sqlite3; print(",".join(str(r[0]) for r in sqlite3.connect("file:/data/privacyidea/privacyidea.db?mode=ro", uri=True).execute("SELECT id FROM pidea_audit WHERE action LIKE ? ORDER BY id", ("%/auth%",))))')
 dk exec -e PRIVACYIDEA_CONFIGFILE=/etc/privacyidea/pi.cfg "$web" \
@@ -246,12 +298,219 @@ PY
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
 cmp -s "$scratch/rotation.log" "$scratch/expected.log" || fail "a refused rotation ran at the next slot"
-WATCH_STATUS=0
-wait "$watcher_pid" || WATCH_STATUS=$?
-[[ $WATCH_STATUS == 0 ]] && grep -Fxq "NO_CHILD" "$watch_log" \
-    || fail "a rotation child launched during the refused slot"
+launches=$(launch_count "$scenario")
+[[ $launches -eq 0 ]] || fail "rotation launch recorder recorded ${launches} attempt(s) during the refused slot"
 stop_web
 echo "PASS ($scenario): ordinary web write succeeded and 12 historical rows survived the slot"
+
+scenario=mariadb-service
+dk run -d --name "$db_name" --network "$network" --network-alias pi-db \
+    -e MARIADB_DATABASE=privacyidea -e MARIADB_USER=privacyidea -e MARIADB_PASSWORD="$db_password" \
+    -e MARIADB_ROOT_PASSWORD="$db_root_password" "$mariadb_image" >/dev/null
+DB_READY=0
+for ((i=0;i<90;i++)); do
+    if dk exec -e MYSQL_PWD="$db_root_password" "$db_name" mariadb -uroot -N -e 'SELECT 1' >/dev/null 2>&1; then
+        DB_READY=1
+        break
+    fi
+    sleep 1
+done
+[ "$DB_READY" = 1 ] || fail "mariadb test service did not become ready"
+mariadb_exec "CREATE DATABASE IF NOT EXISTS auditdb; GRANT ALL ON auditdb.* TO 'privacyidea'@'%'; FLUSH PRIVILEGES; CREATE TABLE IF NOT EXISTS auditdb.pidea_audit (id BIGINT PRIMARY KEY, date DATETIME NULL, action VARCHAR(200) NULL, success INT NULL);"
+mariadb_exec "CREATE DATABASE IF NOT EXISTS probe_pri3; GRANT ALL ON probe_pri3.* TO 'privacyidea'@'%'; FLUSH PRIVILEGES;"
+mariadb_args=(-e PI_DB_VENDOR=mariadb -e PI_DB_NAME=privacyidea -e PI_DB_HOST="$db_name" -e PI_DB_USER=privacyidea -e PI_DB_PASSWORD="$db_password" -e PI_ADMIN_USER=admin -e PI_ADMIN_PASSWORD="$admin_password")
+
+scenario=mariadb-shipped-refusal
+dk volume create "$volume_mariadb" >/dev/null
+write_sitecustomize "$volume_mariadb"
+web_volume="$volume_mariadb"
+start_web "${mariadb_args[@]}" -e GUNICORN_WEB_CONCURRENCY=8
+seed_mariadb_audit privacyidea 12
+[[ $(mariadb_scalar "SELECT COUNT(*) FROM privacyidea.pidea_audit") == 12 ]] || fail "seeding MariaDB audit rows failed"
+sleep 3
+[[ $(mariadb_scalar "SELECT COUNT(*) FROM privacyidea.pidea_audit") == 12 ]] || fail "shipped MariaDB stack audit rows changed"
+dk logs "$web" > "$scratch/web.log" 2>&1
+grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
+[[ $(grep -Fxc '[pi-cron] audit refused: unsafe destination or engine options' "$scratch/rotation.log") == 8 ]] || fail "shipped MariaDB stack did not emit 8 refusal lines"
+[[ $(grep -Fxc '[pi-cron] start timezone=UTC audit=disabled' "$scratch/rotation.log") == 8 ]] || fail "shipped MariaDB stack did not emit 8 disabled lines"
+[[ $(wc -l < "$scratch/rotation.log") -eq 16 ]] || fail "shipped MariaDB stack emitted extra audit lines"
+awk -v a='[pi-cron] audit refused: unsafe destination or engine options' -v b='[pi-cron] start timezone=UTC audit=disabled' '($0 != a && $0 != b) {exit 1}' "$scratch/rotation.log" || fail "unexpected shipped MariaDB refusal line"
+! grep -Fq 'audit=enabled' "$scratch/rotation.log" || fail "shipped MariaDB stack enabled rotation"
+! grep -Fq 'task=audit outcome=' "$scratch/rotation.log" || fail "shipped MariaDB stack emitted a task line"
+[[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/.pi_audit_rotation.lock && echo yes || echo no') == no ]] || fail "shipped MariaDB stack created a rotation lock"
+[[ $(launch_count "$scenario") == 0 ]] || fail "shipped MariaDB stack launched a rotation child"
+no_rotation_child
+[[ $(dk exec "$web" curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/healthz/readyz) == 200 ]] || fail "shipped MariaDB stack lost HTTP readiness"
+! grep -Fq "$db_password" "$scratch/web.log" || fail "shipped MariaDB stack logged a credential"
+! grep -Fq "$admin_password" "$scratch/web.log" || fail "shipped MariaDB stack logged an admin credential"
+stop_web
+web_volume="$volume"
+echo "PASS ($scenario): 8 workers emitted 8 refusal pairs, no lock/timer/child, rows unchanged"
+
+scenario=mariadb-raw-env-refusal
+web_volume="$volume_mariadb"
+start_web "${mariadb_args[@]}" -e GUNICORN_WEB_CONCURRENCY=1 -e PI_AUDIT_SQL_URI="sqlite:////data/privacyidea/raw-env.db" -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+dk logs "$web" > "$scratch/web.log" 2>&1
+grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
+cat > "$scratch/expected.log" <<'LOG'
+[pi-cron] audit refused: unsafe destination or engine options
+[pi-cron] start timezone=UTC audit=disabled
+LOG
+cmp -s "$scratch/rotation.log" "$scratch/expected.log" || fail "raw-env SQLite URI changed the external MariaDB refusal pair"
+[[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/raw-env.db && echo yes || echo no') == no ]] || fail "raw-env SQLite destination file was created"
+[[ $(mariadb_scalar "SELECT COUNT(*) FROM privacyidea.pidea_audit") == 12 ]] || fail "raw-env refusal changed MariaDB audit rows"
+[[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/.pi_audit_rotation.lock && echo yes || echo no') == no ]] || fail "raw-env refusal created a rotation lock"
+[[ $(launch_count "$scenario") == 0 ]] || fail "raw-env refusal launched a rotation child"
+[[ $(dk exec "$web" curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/healthz/readyz) == 200 ]] || fail "raw-env external refusal lost HTTP readiness"
+stop_web
+web_volume="$volume"
+echo "PASS ($scenario): raw env alone on an external main DB refused, no file created, rows intact"
+
+scenario=external-override-refusal
+fixture seed
+clear_rotation_lock
+seed_mariadb_audit auditdb 12
+cp "$scratch/template.base" "$scratch/override-mariadb-external"
+printf 'PI_AUDIT_SQL_URI = "mariadb+pymysql://privacyidea:%s@%s:3306/auditdb"\n' "$db_password" "$db_name" >> "$scratch/override-mariadb-external"
+chmod 644 "$scratch/override-mariadb-external"
+start_web -e GUNICORN_WEB_CONCURRENCY=1 -v "$scratch/override-mariadb-external:/opt/templates/pi-config.template:ro" \
+    -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+sleep 65
+dk logs "$web" > "$scratch/web.log" 2>&1
+grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
+cat > "$scratch/expected-external-mariadb.log" <<'LOG'
+[pi-cron] audit refused: unsafe destination or engine options
+[pi-cron] start timezone=UTC audit=disabled
+LOG
+cmp -s "$scratch/rotation.log" "$scratch/expected-external-mariadb.log" || fail "distinct external override did not emit refusal pair only"
+[[ $(fixture count) == '12 8' ]] || fail "distinct external override changed SQLite main/destination rows"
+[[ $(mariadb_scalar "SELECT COUNT(*) FROM auditdb.pidea_audit") == 12 ]] || fail "distinct external override changed external audit rows"
+[[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/.pi_audit_rotation.lock && echo yes || echo no') == no ]] || fail "distinct external override created a rotation lock"
+[[ $(launch_count "$scenario") == 0 ]] || fail "distinct external override launched a rotation child"
+no_rotation_child
+[[ $(dk exec "$web" curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/healthz/readyz) == 200 ]] || fail "distinct external override lost HTTP readiness"
+! grep -Fq "$db_password" "$scratch/web.log" || fail "distinct external override logged a credential"
+stop_web
+echo "PASS ($scenario): distinct external override refused, main and external rows unchanged"
+
+scenario=mariadb-sqlite-override
+dk volume create "$volume_mariadb_override" >/dev/null
+write_sitecustomize "$volume_mariadb_override"
+dk run --rm -i -v "$volume:/src:ro" -v "$volume_mariadb_override:/data/privacyidea" \
+    --entrypoint /opt/privacyidea/bin/python "$image" - <<'PYSEED'
+import shutil
+import sqlite3
+shutil.copy("/src/privacyidea.db", "/data/privacyidea/destination.db")
+db = sqlite3.connect("/data/privacyidea/destination.db")
+db.execute("delete from pidea_audit")
+db.executemany("insert into pidea_audit(id, date, action, success) values (?, CURRENT_TIMESTAMP, ?, 1)",
+               [(i, "rotation-fixture") for i in range(1, 13)])
+db.commit()
+PYSEED
+cp "$scratch/template.base" "$scratch/override-sqlite"
+printf 'PI_AUDIT_SQL_URI = "sqlite:////data/privacyidea/destination.db"\n' >> "$scratch/override-sqlite"
+chmod 644 "$scratch/override-sqlite"
+web_volume="$volume_mariadb_override"
+start_web -e GUNICORN_WEB_CONCURRENCY=1 -e PI_DB_VENDOR=mariadb -e PI_DB_NAME=probe_pri3 \
+    -e PI_DB_HOST="$db_name" -e PI_DB_USER=privacyidea -e PI_DB_PASSWORD="$db_password" \
+    -e PI_ADMIN_USER=admin -e PI_ADMIN_PASSWORD="$admin_password" \
+    -v "$scratch/override-sqlite:/opt/templates/pi-config.template:ro" \
+    -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+for ((i=0;i<100;i++)); do
+    dk logs "$web" > "$scratch/web.log" 2>&1
+    if grep -Eq '^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=7$' "$scratch/web.log"; then break; fi
+    sleep 1
+done
+(( i < 100 )) || fail "file-backed SQLite override with MariaDB main did not report rows_deleted=7"
+grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
+[[ $(grep -Fxc '[pi-cron] start timezone=UTC audit=enabled/every:1m' "$scratch/rotation.log") == 1 ]] || fail "MariaDB main SQLite override did not emit one enabled start line"
+[[ $(dk exec -i "$web" /opt/privacyidea/bin/python -c "import sqlite3;print(sqlite3.connect('/data/privacyidea/destination.db').execute('select count(*) from pidea_audit').fetchone()[0])") == 5 ]] || fail "SQLite destination did not fall 12 -> 5"
+[[ $(mariadb_scalar "SELECT COUNT(*) FROM probe_pri3.pidea_audit") == 0 ]] || fail "MariaDB main audit table changed"
+[[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/.pi_audit_rotation.lock && echo yes || echo no') == yes ]] || fail "accepted SQLite override did not take the rotation lock"
+[[ $(dk exec "$web" curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/healthz/readyz) == 200 ]] || fail "accepted SQLite override lost HTTP readiness"
+! grep -Fq "$db_password" "$scratch/web.log" || fail "SQLite override logged a credential"
+stop_web
+web_volume="$volume"
+echo "PASS ($scenario): MariaDB main + SQLite override rotated 12 -> 5, main untouched"
+
+scenario=sqlite-default-control
+fixture seed
+start_web -e GUNICORN_WEB_CONCURRENCY=1 -e PI_CRON_AUDIT_INTERVAL=1m \
+    -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+for ((i=0;i<100;i++)); do
+    dk logs "$web" > "$scratch/web.log" 2>&1
+    if grep -Eq '^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=7$' "$scratch/web.log"; then break; fi
+    sleep 1
+done
+(( i < 100 )) || fail "SQLite default control did not report rows_deleted=7"
+[[ $(fixture count) == '5 8' ]] || fail "SQLite default control did not take main 12 -> 5"
+dk logs "$web" > "$scratch/web.log" 2>&1
+grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
+[[ $(grep -Fxc '[pi-cron] start timezone=UTC audit=enabled/every:1m' "$scratch/rotation.log") == 1 ]] || fail "SQLite default control did not emit one enabled start line"
+[[ $(dk exec "$web" curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/healthz/readyz) == 200 ]] || fail "SQLite default control lost HTTP readiness"
+stop_web
+echo "PASS ($scenario): SQLite default control rotated 12 -> 5"
+
+for case in missing relative memory closed-port invalid-rotate invalid-watermarks; do
+    scenario="absence-$case"
+    fixture seed
+    clear_rotation_lock
+    cp "$scratch/template.base" "$scratch/override-$case"
+    expected_refusal='[pi-cron] audit refused: unsafe destination or engine options'
+    args=(-e GUNICORN_WEB_CONCURRENCY=1 -e PI_CRON_AUDIT_INTERVAL=1m)
+    case "$case" in
+        missing)
+            printf 'PI_AUDIT_SQL_URI = "sqlite:////data/privacyidea/missing.db"\n' >> "$scratch/override-$case"
+            args+=(-v "$scratch/override-$case:/opt/templates/pi-config.template:ro")
+            ;;
+        relative)
+            printf 'PI_AUDIT_SQL_URI = "sqlite:///relative.db"\n' >> "$scratch/override-$case"
+            args+=(-v "$scratch/override-$case:/opt/templates/pi-config.template:ro")
+            ;;
+        memory)
+            printf 'PI_AUDIT_SQL_URI = "sqlite:///:memory:"\n' >> "$scratch/override-$case"
+            args+=(-v "$scratch/override-$case:/opt/templates/pi-config.template:ro")
+            ;;
+        closed-port)
+            printf 'PI_AUDIT_SQL_URI = "mysql+pymysql://fixture:marker@127.0.0.1:1/closed"\n' >> "$scratch/override-$case"
+            args+=(-v "$scratch/override-$case:/opt/templates/pi-config.template:ro")
+            ;;
+        invalid-rotate)
+            args+=(-e PI_CRON_AUDIT_ROTATE=maybe)
+            expected_refusal='[pi-cron] audit refused: invalid rotation arguments'
+            ;;
+        invalid-watermarks)
+            args+=(-e PI_CRON_AUDIT_HIGHWATERMARK=5 -e PI_CRON_AUDIT_LOWWATERMARK=5)
+            expected_refusal='[pi-cron] audit refused: invalid rotation arguments'
+            ;;
+    esac
+    chmod 644 "$scratch/override-$case"
+    start_web "${args[@]}"
+    sleep 2
+    dk logs "$web" > "$scratch/web.log" 2>&1
+    grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
+    printf '%s\n' "$expected_refusal" '[pi-cron] start timezone=UTC audit=disabled' > "$scratch/expected.log"
+    cmp -s "$scratch/rotation.log" "$scratch/expected.log" || fail "absence case $case did not emit the exact refusal pair"
+    [[ $(fixture count) == '12 8' ]] || fail "absence case $case changed main/destination rows"
+    [[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/.pi_audit_rotation.lock && echo yes || echo no') == no ]] || fail "absence case $case created a rotation lock"
+    [[ $(launch_count "$scenario") == 0 ]] || fail "absence case $case launched a rotation child"
+    no_rotation_child
+    [[ $(dk exec "$web" curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/healthz/readyz) == 200 ]] || fail "absence case $case lost HTTP readiness"
+    case "$case" in
+        missing)
+            [[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/missing.db && echo yes || echo no') == no ]] || fail "missing SQLite file was created"
+            ;;
+        relative)
+            [[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/relative.db && echo yes || echo no') == no ]] || fail "relative SQLite file was created in data"
+            [[ $(dk exec "$web" sh -c 'test -e /opt/privacyidea/var/privacyidea.app-instance/relative.db && echo yes || echo no') == no ]] || fail "relative SQLite file was created in instance path"
+            ;;
+        closed-port)
+            [[ $(fixture count) == '12 8' ]] || fail "closed-port external refusal changed rows"
+            ;;
+    esac
+    stop_web
+    echo "PASS ($scenario)"
+done
 
 scenario=configuration-and-locks
 dk run --rm -i --entrypoint /opt/privacyidea/bin/python "$image" - <<'PY'
@@ -312,13 +571,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not hasattr(worker, "audit_rotation")
     worker, lines = startup(config, dict(env, PI_CRON_AUDIT_ROTATE="false", PI_CRON_AUDIT_AGE="bad"))
     assert lines == ["[pi-cron] "+r.DISABLED]
+    missing = path / "missing.db"
     for key,val in [("PI_AUDIT_SQL_URI",""), ("PI_AUDIT_SQL_URI","sqlite:///relative"),
                     ("PI_AUDIT_SQL_URI","sqlite:///:memory:"), ("PI_AUDIT_SQL_URI",f"sqlite:///{alternate}"),
+                    ("PI_AUDIT_SQL_URI",f"sqlite:///{missing}"),
                     ("PI_AUDIT_SQL_OPTIONS",None), ("PI_AUDIT_SQL_OPTIONS",["bad"]),
                     ("PI_AUDIT_SQL_OPTIONS",{"connect_args":{"timeout":(2,)}}),
                     ("PI_AUDIT_SQL_OPTIONS",{"connect_args":{"uri":False}})]:
         worker,lines = startup(dict(config, **{key:val}), env)
         assert lines == ["[pi-cron] audit refused: unsafe destination or engine options", "[pi-cron] "+r.DISABLED]
+    assert not missing.exists()
     for writers,flag,eligible in [([sql],True,True), ([sql],1,False), ([sql],"true",False),
                                   (sql,True,False), ((sql,),True,False), ([sql,0],True,False),
                                   ([sql," "],True,False), ([],True,False), ([sql,"bad-name"],True,False)]:
@@ -405,40 +667,36 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lines == ["[pi-cron] start timezone=UTC audit=enabled/daily@02:00Z"], lines
     hooks.worker_exit(None,worker)
 
-    # Non-SQLite targets need an explicit database and host and may not depend
-    # on libpq/MySQL environment defaults stripped from the child.
+    # Every external (non-SQLite) destination is refused before any lock or
+    # timer, including explicit overrides and closed-port/unreachable URLs,
+    # without substituting the SQLite main database.
     pg = "postgresql+psycopg2://fixture:marker@/audit?host=127.0.0.1&port=5432"
-    for settings, extra in [
+    external_cases = [
+        ({"PI_AUDIT_SQL_URI": pg}, {}),
         ({"PI_AUDIT_SQL_URI": pg}, {"PGOPTIONS": "-c search_path=other"}),
         ({"PI_AUDIT_SQL_URI": pg}, {"PGDATABASE": "other"}),
-        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@127.0.0.1:5432"}, {"PGDATABASE": "audit"}),
-        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@:5432/audit"}, {}),
+        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@127.0.0.1:5432/audit"}, {}),
+        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@127.0.0.1:5432"}, {}),
         ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306/audit"}, {"MYSQL_HOST": "elsewhere"}),
-        ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306"}, {}),
+        ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:1/closed"}, {}),
+        ({"PI_AUDIT_SQL_URI": "mariadb+pymysql://privacyidea:marker@db.example:3306/audit"}, {"MARIADB_HOST": "elsewhere"}),
         ({"PI_AUDIT_SQL_URI": pg, "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"host": "", "dbname": ""}}}, {}),
-        ({"PI_AUDIT_SQL_URI": pg, "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"options": "-c search_path=other"}}}, {}),
-        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@/audit?host=127.0.0.1&host=127.0.0.2&port=5432"}, {}),
-        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@/audit?host=127.0.0.1,127.0.0.2&port=5432"}, {}),
+        ({"PI_AUDIT_SQL_URI": pg, "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"init_command": "USE other"}}}, {}),
+        ({"PI_AUDIT_SQL_URI": pg, "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"read_default_file": "/tmp/my.cnf"}}}, {}),
         ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306/audit", "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"host": "", "db": ""}}}, {}),
-        ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306/audit?host=a&host=b"}, {}),
-    ]:
+        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@/audit?host=127.0.0.1&host=127.0.0.2&port=5432"}, {}),
+    ]
+    for settings, extra in external_cases:
         worker,lines = startup(dict(config, **settings), dict(env, **extra))
         assert lines == ["[pi-cron] audit refused: unsafe destination or engine options","[pi-cron] "+r.DISABLED], (settings, extra, lines)
         assert not hasattr(worker,"audit_rotation")
-    with patch.dict(os.environ, env, clear=True):
-        first = r.payload(dict(config, PI_AUDIT_SQL_URI=pg), ["--age","1"])
-        second = r.payload(dict(config, PI_AUDIT_SQL_URI="postgresql+psycopg2://fixture:marker@/second?host=127.0.0.1&port=5432"), ["--age","1"])
-        assert b"/audit?" in first and b"/second?" in second and first != second
-        assert r.destinations(pg, {}) == (pg, pg)
-        from sqlalchemy.dialects.postgresql import psycopg2 as pg_driver
-        _, driver_params = pg_driver.dialect().create_connect_args(make_url(pg))
-        assert driver_params["host"] == "127.0.0.1" and driver_params["dbname"] == "audit", driver_params
+        uri = settings["PI_AUDIT_SQL_URI"]
         try:
-            r.destinations("postgresql+psycopg2://fixture:marker@127.0.0.1:5432", {})
+            r.destinations(uri, settings.get("PI_AUDIT_SQL_OPTIONS", {}))
         except ValueError:
             pass
         else:
-            raise AssertionError("database-less destination accepted")
+            raise AssertionError("external destination accepted: " + uri)
 
     # A non-representable timeout uses the documented fallback in the web role.
     worker,lines = startup(config, dict(env, PI_CRON_TASK_TIMEOUT="9"*400))
@@ -628,36 +886,48 @@ scenario, seed, task_timeout = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 markers = (b"web-audit-test", b"SYNTHETIC-URI-MARKER", b"SYNTHETIC-ENGINE-OPTION-MARKER")
 db = sqlite3.connect("file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro", uri=True)
 deadline = time.monotonic() + 30
+child = None
+last_absent = time.monotonic()
 while True:
+    scan_start = time.monotonic()
+    if child is None:
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                argv = (proc / "cmdline").read_bytes().split(b"\0")
+                if b"/opt/privacyidea/audit_rotation.py" not in argv:
+                    continue
+                env = (proc / "environ").read_bytes()
+                assert env == b"", env
+                assert all(marker not in env and all(marker not in arg for arg in argv) for marker in markers), (argv, env)
+                child = (int(proc.name), argv, float(argv[2]))
+                present = time.monotonic()
+                assert last_absent + task_timeout <= child[2] <= present + task_timeout, (last_absent, present, child[2], task_timeout)
+                break
+            except (PermissionError, FileNotFoundError, ProcessLookupError):
+                continue
+        if child is None:
+            last_absent = scan_start
     try:
         count = db.execute("select count(*) from pidea_audit").fetchone()[0]
     except sqlite3.OperationalError:
         count = seed
-    if 10 < count < seed:
+    if child is not None and 10 < count < seed:
         break
     if time.monotonic() >= deadline:
         raise AssertionError("rotation did not commit a partial batch")
-    time.sleep(0.05)
+    time.sleep(0.02)
 holders = []
-child_deadline = None
 for proc in Path("/proc").glob("[0-9]*"):
     try:
         if not any(os.readlink(fd) == lock for fd in (proc / "fd").iterdir()):
             continue
         argv = (proc / "cmdline").read_bytes().split(b"\0")
-        env = (proc / "environ").read_bytes()
-        child = b"/opt/privacyidea/audit_rotation.py" in argv
-        if child:
-            assert env == b"", env
-            assert all(marker not in env and all(marker not in arg for arg in argv) for marker in markers), (argv, env)
-            child_deadline = float(argv[2])
-        holders.append((int(proc.name), child))
+        holders.append((int(proc.name), b"/opt/privacyidea/audit_rotation.py" in argv))
     except (PermissionError, FileNotFoundError, ProcessLookupError):
         continue
 assert sorted(role for _, role in holders) == [False, True], holders
-assert child_deadline is not None
+child_pid, _argv, child_deadline = child
 worker_pid = next(pid for pid, role in holders if not role)
-child_pid = next(pid for pid, role in holders if role)
 if scenario == "kill-child":
     os.kill(child_pid, signal.SIGKILL)
 else:
