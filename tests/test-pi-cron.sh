@@ -372,6 +372,29 @@ for _ in range(4):
 assert ran == ["periodic", "challenge", "authcache"], ran
 assert module.dispatch_due(tasks, now, 100.0, 5, runner=lambda *a: None) is None
 
+# Hourly and daily slots fire at the boundary just ahead of the run, and each
+# due task runs once at that boundary rather than being dropped.
+before_slot = datetime(2026, 1, 1, 2, 59, 59, tzinfo=timezone.utc)
+slot = datetime(2026, 1, 1, 3, 0, 0, tzinfo=timezone.utc)
+assert module.Spec("hour").next_after(before_slot) == slot
+assert module.Spec("daily", hour=3).next_after(before_slot) == slot
+assert module.Spec("hour").next_after(slot) == datetime(2026, 1, 1, 4, 0, 0, tzinfo=timezone.utc)
+assert module.Spec("daily", hour=3).next_after(slot) == datetime(2026, 1, 2, 3, 0, 0, tzinfo=timezone.utc)
+slot_tasks = [
+    module.Task("challenge", True, module.Spec("hour"), ["true"]),
+    module.Task("user-lock", True, module.Spec("daily", hour=3), ["true"]),
+]
+module.initialise_schedule(slot_tasks, before_slot, 50.0)
+assert [task.due for task in slot_tasks] == [slot, slot]
+ran_before = []
+assert module.dispatch_due(slot_tasks, before_slot, 50.0, 5,
+                           runner=lambda task, timeout: ran_before.append(task.name)) is None
+ran_slot = []
+for _ in range(3):
+    module.dispatch_due(slot_tasks, slot, 51.0, 5,
+                        runner=lambda task, timeout: ran_slot.append(task.name))
+assert ran_slot == ["challenge", "user-lock"], ran_slot
+
 # The database URI travels over stdin, never argv.
 captured = {}
 class Result:
@@ -456,6 +479,19 @@ with tempfile.TemporaryDirectory() as tmp:
         engine.dispose()
     finally:
         module.instance_path = saved
+    memory_decoy = root / "memory-decoy.db"
+    with sqlite3.connect(memory_decoy) as connection:
+        connection.execute("create table marker(value text)")
+        connection.execute("insert into marker values ('decoy')")
+    for uri in (f"sqlite:///file:{memory_decoy}?uri=true&mode=memory",
+                "sqlite:///file::memory:?uri=true"):
+        try:
+            module.readonly_database_uri(uri)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("in-memory URI accepted: " + uri)
+    assert memory_decoy.exists()
 
 # Output is drained while the child runs: 1 MiB does not hit the timeout.
 noisy = module.Task("noisy", True, module.Spec("minute"),

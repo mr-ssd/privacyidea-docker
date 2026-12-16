@@ -85,26 +85,65 @@ def schedule():
     return 0, int(raw)
 
 
+def _external_destination(url, options, backend):
+    query = url.query
+    for value in query.values():
+        if not isinstance(value, str):
+            raise ValueError
+    connect_args = options.get("connect_args", {})
+    if not isinstance(connect_args, dict):
+        raise ValueError
+    if backend in ("postgresql", "postgres"):
+        forbidden = {"host", "hostaddr", "port", "dbname", "database", "user",
+                     "password", "passfile", "service", "options", "dsn"}
+        db_keys = ("dbname",)
+    elif backend in ("mysql", "mariadb"):
+        forbidden = {"host", "port", "db", "database", "user", "passwd",
+                     "password", "unix_socket"}
+        db_keys = ("db",)
+    else:
+        raise ValueError
+    if forbidden & set(connect_args):
+        raise ValueError
+    host = query.get("host")
+    if host is None:
+        host = url.host
+    database = None
+    for key in db_keys:
+        if key in query:
+            database = query[key]
+            break
+    if database is None:
+        database = url.database
+    for value in (host, database):
+        if not isinstance(value, str) or not value.strip() or "," in value or any(ch.isspace() for ch in value):
+            raise ValueError
+    if "port" in query:
+        port = query["port"]
+        if not isinstance(port, str) or not port.isdigit():
+            raise ValueError
+    if "hostaddr" in query:
+        hostaddr = query["hostaddr"]
+        if not isinstance(hostaddr, str) or not hostaddr.strip() or "," in hostaddr or any(ch.isspace() for ch in hostaddr):
+            raise ValueError
+    env = os.environ
+    if backend in ("postgresql", "postgres"):
+        if any(key.startswith("PG") for key in env):
+            raise ValueError
+    elif any(key.startswith("MYSQL_") or key.startswith("MARIADB_") for key in env):
+        raise ValueError
+    return url, host, database
+
+
 def destinations(uri, options):
     from sqlalchemy.engine import make_url
     from sqlalchemy.util import asbool
-    if not isinstance(uri, str) or not uri.strip():
+    if not isinstance(uri, str) or not uri.strip() or any(ch in uri for ch in "\t\r\n\x00"):
         raise ValueError
     url = make_url(uri)
     backend = url.get_backend_name()
     if backend != "sqlite":
-        database = url.database
-        if not isinstance(database, str) or not database.strip():
-            raise ValueError
-        if not (url.host or url.query.get("host")):
-            raise ValueError
-        env = os.environ
-        if backend in ("postgresql", "postgres"):
-            if any(key.startswith("PG") for key in env):
-                raise ValueError
-        elif backend in ("mysql", "mariadb"):
-            if any(key.startswith("MYSQL_") or key.startswith("MARIADB_") for key in env):
-                raise ValueError
+        _external_destination(url, options, backend)
         return uri, uri
     if url.get_driver_name() != "pysqlite":
         raise ValueError
@@ -127,7 +166,7 @@ def destinations(uri, options):
         if not path.startswith("file:"):
             raise ValueError
         target = urlsplit(path)
-        if target.scheme != "file" or target.netloc or target.query or target.fragment:
+        if target.scheme != "file" or target.netloc or target.query or target.fragment or path != "file:" + target.path:
             raise ValueError
         path = unquote(target.path, errors="strict")
     else:

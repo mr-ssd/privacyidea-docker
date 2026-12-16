@@ -35,7 +35,7 @@ scenario=preflight
 dk image inspect "$image" >/dev/null 2>&1 || fail "build with make build IMAGE=privacyidea IMAGE_TAG=test"
 no_rotation_child() {
     dk exec "$web" /opt/privacyidea/bin/python -c \
-        'import os, pathlib; assert not any(int(p.parent.name) != os.getpid() and b"/opt/privacyidea/audit_rotation.py" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))'
+        'import os, pathlib; target = b"/opt/privacyidea/audit_" + b"rotation.py"; assert not any(int(p.parent.name) != os.getpid() and target in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))'
 }
 scenario=bootstrap
 dk volume create "$volume" >/dev/null
@@ -194,8 +194,30 @@ cat > "$scratch/expected.log" <<'LOG'
 [pi-cron] task=audit outcome=nothing-to-rotate rc=na duration_ms=0 rows_deleted=0
 LOG
 cmp -s "$scratch/rotation.log" "$scratch/expected.log" || fail "unexpected refusal or line order"
+watch_log="$scratch/watch.log"
+dk exec "$web" /opt/privacyidea/bin/python -c '
+import os, pathlib, sys, time
+name = b"/opt/privacyidea/audit_" + b"rotation.py"
+end = time.monotonic() + 75
+while time.monotonic() < end:
+    for path in pathlib.Path("/proc").glob("[0-9]*/cmdline"):
+        if int(path.parent.name) == os.getpid():
+            continue
+        try:
+            if name in path.read_bytes():
+                print("CHILD_SEEN", flush=True)
+                sys.exit(1)
+        except OSError:
+            pass
+    time.sleep(0.02)
+print("NO_CHILD", flush=True)
+' > "$watch_log" 2>&1 &
+watcher_pid=$!
 before=$(dk exec "$web" /opt/privacyidea/bin/python -c \
     'import sqlite3; print(",".join(str(r[0]) for r in sqlite3.connect("file:/data/privacyidea/privacyidea.db?mode=ro", uri=True).execute("SELECT id FROM pidea_audit WHERE action LIKE ? ORDER BY id", ("%/auth%",))))')
+dk exec -e PRIVACYIDEA_CONFIGFILE=/etc/privacyidea/pi.cfg "$web" \
+    /opt/privacyidea/bin/pi-manage admin add "$unique_user" --password fixture >/dev/null \
+    || fail "creating the unique probe administrator failed"
 dk exec "$web" curl -sS -o /dev/null -X POST \
     -d "username=${unique_user}&password=fixture" http://localhost:8080/auth \
     || fail "ordinary authentication request failed"
@@ -206,12 +228,12 @@ before = {int(value) for value in sys.argv[1].split(",") if value}
 unique_user = sys.argv[2]
 db = sqlite3.connect("file:/data/privacyidea/privacyidea.db?mode=ro", uri=True)
 rows = db.execute(
-    "SELECT id, action, user FROM pidea_audit WHERE action LIKE ? ORDER BY id",
+    "SELECT id, action, administrator, success FROM pidea_audit WHERE action LIKE ? ORDER BY id",
     ("%/auth%",),
 ).fetchall()
 new = [row for row in rows if row[0] not in before]
 assert len(new) == 1, new
-assert new[0][1] == "POST /auth", new
+assert new[0][1] == "POST /auth" and new[0][2] == unique_user and new[0][3] == 1, new
 assert db.execute("SELECT count(*) FROM pidea_audit WHERE action='rotation-fixture'").fetchone() == (12,)
 PY
 sleep 62
@@ -224,6 +246,10 @@ PY
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
 cmp -s "$scratch/rotation.log" "$scratch/expected.log" || fail "a refused rotation ran at the next slot"
+WATCH_STATUS=0
+wait "$watcher_pid" || WATCH_STATUS=$?
+[[ $WATCH_STATUS == 0 ]] && grep -Fxq "NO_CHILD" "$watch_log" \
+    || fail "a rotation child launched during the refused slot"
 stop_web
 echo "PASS ($scenario): ordinary web write succeeded and 12 historical rows survived the slot"
 
@@ -354,6 +380,25 @@ with tempfile.TemporaryDirectory() as tmp:
     worker,lines = startup(dict(config, PI_AUDIT_SQL_URI=f"sqlite:///FILE:{db}?uri=true"), env)
     assert lines == ["[pi-cron] audit refused: unsafe destination or engine options","[pi-cron] "+r.DISABLED], lines
     assert not hasattr(worker,"audit_rotation")
+    # Raw TAB/CR/LF are stripped by URL parsers, so refuse them before splitting.
+    tabbed = path / "tab\tname.db"
+    plain = path / "tabname.db"
+    for target, value in ((tabbed, 1), (plain, 0)):
+        with sqlite3.connect(target) as conn:
+            conn.execute("create table identity(n integer)")
+            conn.execute("insert into identity values (?)", (value,))
+    for raw_uri in (f"sqlite:///file:{tabbed}?uri=true",
+                    "sqlite:///file:/tmp/line\rname.db?uri=true",
+                    "sqlite:///file:/tmp/line\nname.db?uri=true"):
+        try:
+            r.destinations(raw_uri, {})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("control-character URI accepted: " + repr(raw_uri))
+        worker,lines = startup(dict(config, PI_AUDIT_SQL_URI=raw_uri), env)
+        assert lines == ["[pi-cron] audit refused: unsafe destination or engine options","[pi-cron] "+r.DISABLED], (raw_uri, lines)
+        assert not hasattr(worker,"audit_rotation")
 
     # Explicit empty options are accepted; null and non-mappings stay refused.
     worker,lines = startup(dict(config, PI_AUDIT_SQL_OPTIONS={}), env)
@@ -370,6 +415,12 @@ with tempfile.TemporaryDirectory() as tmp:
         ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@:5432/audit"}, {}),
         ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306/audit"}, {"MYSQL_HOST": "elsewhere"}),
         ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306"}, {}),
+        ({"PI_AUDIT_SQL_URI": pg, "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"host": "", "dbname": ""}}}, {}),
+        ({"PI_AUDIT_SQL_URI": pg, "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"options": "-c search_path=other"}}}, {}),
+        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@/audit?host=127.0.0.1&host=127.0.0.2&port=5432"}, {}),
+        ({"PI_AUDIT_SQL_URI": "postgresql+psycopg2://fixture:marker@/audit?host=127.0.0.1,127.0.0.2&port=5432"}, {}),
+        ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306/audit", "PI_AUDIT_SQL_OPTIONS": {"connect_args": {"host": "", "db": ""}}}, {}),
+        ({"PI_AUDIT_SQL_URI": "mysql+pymysql://fixture:marker@127.0.0.1:3306/audit?host=a&host=b"}, {}),
     ]:
         worker,lines = startup(dict(config, **settings), dict(env, **extra))
         assert lines == ["[pi-cron] audit refused: unsafe destination or engine options","[pi-cron] "+r.DISABLED], (settings, extra, lines)
@@ -379,6 +430,9 @@ with tempfile.TemporaryDirectory() as tmp:
         second = r.payload(dict(config, PI_AUDIT_SQL_URI="postgresql+psycopg2://fixture:marker@/second?host=127.0.0.1&port=5432"), ["--age","1"])
         assert b"/audit?" in first and b"/second?" in second and first != second
         assert r.destinations(pg, {}) == (pg, pg)
+        from sqlalchemy.dialects.postgresql import psycopg2 as pg_driver
+        _, driver_params = pg_driver.dialect().create_connect_args(make_url(pg))
+        assert driver_params["host"] == "127.0.0.1" and driver_params["dbname"] == "audit", driver_params
         try:
             r.destinations("postgresql+psycopg2://fixture:marker@127.0.0.1:5432", {})
         except ValueError:
@@ -585,6 +639,7 @@ while True:
         raise AssertionError("rotation did not commit a partial batch")
     time.sleep(0.05)
 holders = []
+child_deadline = None
 for proc in Path("/proc").glob("[0-9]*"):
     try:
         if not any(os.readlink(fd) == lock for fd in (proc / "fd").iterdir()):
@@ -595,10 +650,12 @@ for proc in Path("/proc").glob("[0-9]*"):
         if child:
             assert env == b"", env
             assert all(marker not in env and all(marker not in arg for arg in argv) for marker in markers), (argv, env)
+            child_deadline = float(argv[2])
         holders.append((int(proc.name), child))
     except (PermissionError, FileNotFoundError, ProcessLookupError):
         continue
 assert sorted(role for _, role in holders) == [False, True], holders
+assert child_deadline is not None
 worker_pid = next(pid for pid, role in holders if not role)
 child_pid = next(pid for pid, role in holders if role)
 if scenario == "kill-child":
@@ -615,19 +672,19 @@ else:
     else:
         os.close(held)
         raise AssertionError("lock was free while the orphan child was alive")
-    started = time.monotonic()
     while os.path.exists(f"/proc/{child_pid}"):
-        if time.monotonic() - started > task_timeout + 3:
-            raise AssertionError("orphan outlived its independent deadline")
-        time.sleep(0.05)
-    elapsed = time.monotonic() - started
+        if time.monotonic() > child_deadline + 10:
+            raise AssertionError("orphan did not exit after its independent deadline")
+        time.sleep(0.02)
+    stopped = time.monotonic()
     free = os.open(lock, os.O_RDONLY)
     fcntl.flock(free, fcntl.LOCK_EX | fcntl.LOCK_NB)
     os.close(free)
     remaining_db = sqlite3.connect("/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db")
     remaining = remaining_db.execute("select count(*) from pidea_audit").fetchone()[0]
     assert remaining > 10, remaining
-    assert elapsed <= task_timeout + 3, elapsed
+    assert stopped >= child_deadline - 0.5, (stopped, child_deadline)
+    assert stopped <= child_deadline + 1.5, (stopped, child_deadline)
 PYWAITKILL
     else
         wait_partial "$seed"
@@ -649,7 +706,7 @@ PYWAITKILL
         else
             ! grep -q 'task=audit outcome=' "$scratch/web.log" || fail "forced stop reported completion"
             if [[ $scenario == gunicorn-grace ]]; then
-                (( stop_elapsed_ms >= 1500 && stop_elapsed_ms <= 20000 )) \
+                (( stop_elapsed_ms >= graceful * 1000 - 200 && stop_elapsed_ms <= graceful * 1000 + 3000 )) \
                     || fail "gunicorn graceful stop took ${stop_elapsed_ms}ms, outside the inner-grace bound"
                 dk run --rm -i --name "$prefix-lock" -v "$volume:/data/privacyidea" \
                     --entrypoint /opt/privacyidea/bin/python "$image" - <<'PYFREE'

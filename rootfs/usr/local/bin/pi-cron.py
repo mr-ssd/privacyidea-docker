@@ -220,16 +220,23 @@ def readonly_database_uri(uri):
     if database is None or database in ("", ":memory:"):
         return uri
     query = dict(url.query)
+    if any(not isinstance(value, str) for value in query.values()):
+        raise ValueError("ambiguous SQLite query parameters")
     try:
         uri_mode = bool(asbool(query.get("uri", "false")))
     except Exception as exc:
         raise ValueError("invalid SQLite URI flag") from exc
+    raw_mode = query.get("mode")
+    if raw_mode is not None and raw_mode.strip().lower() == "memory":
+        raise ValueError("in-memory SQLite URI cannot be inspected as a file")
     if uri_mode:
         if not database.startswith("file:"):
             raise ValueError("ambiguous SQLite URI")
         raw = database[5:]
         if not raw:
             raise ValueError("empty SQLite URI path")
+        if raw == ":memory:" or unquote(raw, errors="strict") == ":memory:":
+            raise ValueError("in-memory SQLite URI cannot be inspected as a file")
         if os.path.isabs(raw):
             new_database = database
         else:
