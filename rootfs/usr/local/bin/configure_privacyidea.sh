@@ -304,16 +304,33 @@ PY
     fi
 }
 
-# Resolve file-delivered secrets before any consumer reads the environment.
-resolve_secret_file PI_SECRET_KEY
-resolve_secret_file PI_PEPPER
-resolve_secret_file PI_DB_PASSWORD
-resolve_secret_file PI_ADMIN_PASSWORD
+# Render the effective configuration: resolve file-delivered secrets, refuse
+# when a required value has no default, and write pi.cfg from the template.
+# The scheduler role reuses exactly this part of the script (it never bootstraps).
+function render_privacyidea_config {
+    # Resolve file-delivered secrets before any consumer reads the environment.
+    resolve_secret_file PI_SECRET_KEY
+    resolve_secret_file PI_PEPPER
+    resolve_secret_file PI_DB_PASSWORD
+    resolve_secret_file PI_ADMIN_PASSWORD
 
-# Required values have no defaults; refuse before a template write or bootstrap.
-require_secret_value PI_SECRET_KEY
-require_secret_value PI_PEPPER
+    # Required values have no defaults; refuse before a template write or bootstrap.
+    require_secret_value PI_SECRET_KEY
+    require_secret_value PI_PEPPER
 
-# Run configuration and setup
-generate_pi_config
-prestart_privacyidea
+    generate_pi_config
+}
+
+function configure_privacyidea {
+    render_privacyidea_config
+    prestart_privacyidea
+}
+
+# The scheduler role sources this file with the internal render-only switch, so
+# it gets the same secret resolution and template render without the bootstrap
+# steps above. Every other caller keeps the web role's behaviour unchanged.
+if [ "${_PRIVACYIDEA_RENDER_ONLY:-}" = "true" ] && [ "${PI_CRON_MODE:-}" = "true" ]; then
+    render_privacyidea_config
+else
+    configure_privacyidea
+fi

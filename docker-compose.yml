@@ -46,6 +46,14 @@ services:
       - PI_PAGE_TITLE=pivacyIDEA
       - PI_SUPERUSER_REALM=administrator,api
       - PI_BASE_URL=${PI_BASE_URL:-http://localhost:8080}
+      - PI_CRON_AUDIT_ROTATE
+      - PI_CRON_AUDIT_HOUR
+      - PI_CRON_AUDIT_INTERVAL
+      - PI_CRON_AUDIT_AGE
+      - PI_CRON_AUDIT_HIGHWATERMARK
+      - PI_CRON_AUDIT_LOWWATERMARK
+      - PI_CRON_AUDIT_CHUNKSIZE
+    stop_grace_period: 3m
     secrets:
       - pi_db_password
       - pi_secret_key
@@ -69,6 +77,62 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+  # Scheduler role of the same image, opt-in behind the `cron` profile.
+  # volumes_from counts as a startup dependency only: Compose starts pi-cron
+  # after the `pi` container is running (rendered as
+  # depends_on.pi.condition: service_started) and NOT after the web bootstrap,
+  # so the first start is two steps: bring `pi` up, wait for its bootstrap to
+  # finish, then `docker compose --profile cron up -d pi-cron`. A scheduler
+  # started too early exits 1 with "refused: web bootstrap incomplete".
+  pi-cron:
+    profiles: ["cron"]
+    build: .
+    image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
+    # Stable node identity: pi.cfg derives PI_NODE from HOSTNAME and the node
+    # row from PI_NODE_UUID, so a distinct UUID keeps the web node's name from
+    # being replaced by this role. A periodic task configured for node
+    # "pi-cron" in the web UI runs here.
+    hostname: pi-cron
+    environment:
+      - PI_CRON_MODE=true
+      - PI_NODE_UUID=c2b7a0e4-6f1d-4a6e-9f0b-2f3c4d5e6a7b
+      - PI_DB_VENDOR=mariadb
+      - PI_DB_NAME=privacyidea
+      - PI_DB_HOST=pi-db
+      - PI_DB_USER=privacyidea
+      - PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password
+      - PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key
+      - PI_PEPPER_FILE=/run/secrets/pi_pepper
+      - PI_ADMIN_USER=admin
+      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
+      - PI_PAGE_TITLE=pivacyIDEA
+      - PI_SUPERUSER_REALM=administrator,api
+      - PI_BASE_URL=${PI_BASE_URL:-http://localhost:8080}
+    secrets:
+      - pi_db_password
+      - pi_secret_key
+      - pi_pepper
+      - pi_admin_password
+    volumes_from:
+      - pi
+    stop_grace_period: 2m
+    depends_on:
+      pi-db:
+        condition: service_healthy
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    # The shared image HEALTHCHECK probes HTTP on the web listener; the
+    # scheduler serves no HTTP, so it is explicitly disabled. A standalone
+    # deployment of the role must pass --no-healthcheck for the same reason.
+    healthcheck:
+      disable: true
   caddy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     profiles: ["tls"]

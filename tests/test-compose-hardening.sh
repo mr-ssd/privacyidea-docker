@@ -55,7 +55,7 @@ required_files="docker-compose.yml example/docker-compose-posgresql.yml"
 # Classified CI fixtures: the integration stack and the backup/restore
 # round-trip stack. Every other compose-named file must be an operator file.
 fixture_files="docker-compose-test.yml docker-compose-backup-test.yml"
-expected_services="docker-compose.yml:pi,pi-db,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"
+expected_services="docker-compose.yml:pi,pi-cron,pi-db,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"
 probe_command="CMD /usr/local/bin/privacyidea_healthcheck.sh"
 probe_command_array='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
 probe_services="docker-compose.yml:pi example/docker-compose-posgresql.yml:privacyidea"

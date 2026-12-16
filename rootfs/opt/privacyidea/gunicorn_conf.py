@@ -1,6 +1,11 @@
 import json
 import multiprocessing
 import os
+import sys
+
+_config_dir = os.path.dirname(os.path.abspath(__file__))
+if _config_dir not in sys.path:
+    sys.path.insert(0, _config_dir)
 
 workers_per_core_str = os.getenv("GUNICORN_WORKERS_PER_CORE", "1")
 max_workers_str = os.getenv("GUNICORN_MAX_WORKERS")
@@ -65,3 +70,25 @@ keepalive = int(keepalive_str)
 #     "port": port,
 # }
 # print(json.dumps(log_data))
+
+
+def post_worker_init(worker):
+    try:
+        from audit_rotation import start
+        start(worker)
+    except BaseException:
+        print("[pi-cron] audit refused: scheduler start failed", flush=True)
+        print("[pi-cron] start timezone=UTC audit=disabled", flush=True)
+
+
+def worker_exit(server, worker):
+    if worker.pid != os.getpid():
+        return
+    owner = getattr(worker, "audit_rotation", None)
+    if owner:
+        try:
+            owner.stop.set()
+            owner.thread.join()
+            os.close(owner.fd)
+        except Exception:
+            pass

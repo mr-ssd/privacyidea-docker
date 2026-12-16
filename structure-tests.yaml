@@ -43,6 +43,10 @@ fileExistenceTests:
     path: "/usr/local/bin/enckey-canary.py"
     shouldExist: true
     permissions: "-rwxr-xr-x"
+  - name: "Scheduler script"
+    path: "/usr/local/bin/pi-cron.py"
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
   - name: "Readiness probe script"
     path: "/usr/local/bin/privacyidea_healthcheck.sh"
     shouldExist: true
@@ -67,7 +71,24 @@ fileExistenceTests:
     path: "/var/log/privacyidea"
     shouldExist: true
 
+  - name: Web audit rotation module
+    path: /opt/privacyidea/audit_rotation.py
+    shouldExist: true
+    permissions: "-rw-r--r--"
+
 commandTests:
+  - name: Gunicorn web rotation hooks
+    command: /bin/bash
+    args:
+      - "-lc"
+      - |
+        cd /tmp
+        /opt/privacyidea/bin/python - <<'PY'
+        import runpy
+        ns = runpy.run_path("/opt/privacyidea/gunicorn_conf.py")
+        import audit_rotation
+        assert callable(ns["post_worker_init"]) and callable(ns["worker_exit"])
+        PY
   - name: "Entrypoint script has valid bash syntax"
     command: "bash"
     args: ["-n", "/usr/local/bin/privacyidea_entrypoint.sh"]
@@ -112,6 +133,67 @@ commandTests:
         assert len(execs) == 2, f"expected two gunicorn exec lines, found {len(execs)}"
         assert verify < min(execs), "verify must run before both gunicorn exec lines"
         print("enckey canary runs before gunicorn")
+        PY
+    exitCode: 0
+  - name: "Scheduler script compiles"
+    command: "/opt/privacyidea/bin/python"
+    args: ["-m", "py_compile", "/usr/local/bin/pi-cron.py", "/opt/privacyidea/audit_rotation.py", "/opt/privacyidea/gunicorn_conf.py"]
+    exitCode: 0
+  - name: "Entrypoint selects the scheduler role before mount selection and hooks"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        set -eu
+        python3 - <<'PY'
+        from pathlib import Path
+
+        lines = Path("/usr/local/bin/privacyidea_entrypoint.sh").read_text().splitlines()
+
+        def first(what, predicate):
+            for index, line in enumerate(lines):
+                if predicate(line):
+                    return index
+            raise SystemExit(f"missing {what}")
+
+        condition = first("role condition", lambda line: "PI_CRON_MODE" in line and '= "true"' in line)
+        scheduler_exec = first("scheduler exec", lambda line: line.lstrip().startswith(
+            "exec /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py"))
+        mount = first("mount-directory selection", lambda line: "/etc/privacyidea/mount" in line)
+        pre_configure = first("pre-configure hook", lambda line:
+                              "execute_scripts /usr/local/privacyidea/scripts/pre-configure" in line)
+        pre_startup = first("pre-startup hook", lambda line:
+                             "execute_scripts /usr/local/privacyidea/scripts/pre-startup" in line)
+        gunicorn = [index for index, line in enumerate(lines)
+                    if line.lstrip().startswith("exec /opt/privacyidea/bin/gunicorn")]
+
+        assert condition < mount, "the role branch must precede mount-directory selection"
+        assert condition < pre_configure and condition < pre_startup, \
+            "the role branch must precede both hook executions"
+        assert scheduler_exec < mount, "the scheduler handoff must stay in the cron branch"
+        assert len(gunicorn) == 2, f"expected two gunicorn exec lines, found {len(gunicorn)}"
+        assert condition < min(gunicorn), "the web role keeps both gunicorn exec lines"
+        print("scheduler role is selected before mount selection and hooks")
+        PY
+    exitCode: 0
+  - name: "Entrypoint keeps the web role when PI_CRON_MODE is unset"
+    command: "bash"
+    args:
+      - "-lc"
+      - |
+        set -eu
+        python3 - <<'PY'
+        from pathlib import Path
+
+        lines = Path("/usr/local/bin/privacyidea_entrypoint.sh").read_text().splitlines()
+        condition = next(line for line in lines if "PI_CRON_MODE" in line and '= "true"' in line)
+        # An unset variable expands to the empty string, which never equals
+        # "true"; a truthiness check or a default of "true" would select cron.
+        assert "${PI_CRON_MODE:-}" in condition, "the role condition must default an unset value to empty"
+        assert '= "true"' in condition, "the role condition must compare against the exact string"
+        assert "-n " not in condition and '-z ' not in condition, \
+            "the role condition must not treat any non-empty value as cron"
+        print("web role is selected when PI_CRON_MODE is unset")
         PY
     exitCode: 0
   - name: "Gunicorn binary is executable"

@@ -11,11 +11,18 @@ context: |
   Python base (Dockerfile) and runs as the unprivileged `nobody` user with the
   `tini` entrypoint and `/data/privacyidea` as its data volume; the image
   declares port 8080. Runtime configuration is driven by `PI_*` environment
-  variables rendered by the bootstrap scripts under `rootfs/`. After the
-  configuration script returns and before the gunicorn `exec`, the entrypoint
+  variables rendered by the bootstrap scripts under `rootfs/`. The same image
+  provides a second role: when `PI_CRON_MODE` is exactly `true` the entrypoint
+  skips the hooks, mount copy, bootstrap and canary and runs the maintenance
+  scheduler `rootfs/usr/local/bin/pi-cron.py` instead of gunicorn. The
+  scheduler reuses the web role's configuration render (secret resolution,
+  database-URI assembly and template render) without bootstrapping, and it
+  reads the same `pi.cfg` and secret files. After the configuration script
+  returns and before the gunicorn `exec` on the web path, the entrypoint
   records an encryption-key canary in the privacyIDEA configuration table and
   verifies it, refusing to start when the configured key does not match the
-  database.
+  database. A Gunicorn worker then owns web audit rotation through a local
+  file lock and reads its destination from the loaded configuration.
 
   Local commands, run from the repository root (source: Makefile):
     make build    # docker build -t $(IMAGE):$(IMAGE_TAG) .
@@ -25,7 +32,7 @@ context: |
     make secrets  # create missing or empty files under the ignored secrets/
     make backup   # write a verified backup archive under backups/ (ARGS="--encrypt" to encrypt)
     make restore  # restore from an archive: make restore FILE=backups/<archive>
-    make cleanup  # stop the compose pi and pi-db containers, keeping volumes and secrets
+    make cleanup  # stop the compose pi, pi-cron and pi-db containers, keeping volumes and secrets
     make cleanup-secrets  # delete the seven secrets/ files
 
   Pull-request CI, all on GitHub-hosted ubuntu-24.04 or ubuntu-24.04-arm
@@ -44,6 +51,12 @@ context: |
     - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
     - bash tests/test-enckey-canary.sh (canary exit-status contract; starts
       containers from the already-built privacyidea:test image)
+    - bash tests/test-pi-cron.sh (scheduler runtime contract: startup,
+      single-instance refusal and takeover, timeout, both stop outcomes,
+      readiness refusals and the eight-task scheduler's
+      render/secret refusals; starts containers from the already-built
+      privacyidea:test image)
+    - bash tests/test-web-audit-rotation.sh (web-owned audit rotation)
     - bash tests/test-backup-restore.sh (SQLite backup and restore round trip
       on the already-built image, plus an unconditional amd64 backup-only
       MariaDB run)
@@ -55,11 +68,15 @@ context: |
   /data/privacyidea, the default PI_* values and the `nobody` user; file and
   command tests assert the bootstrap scripts, the enckey canary script (path,
   permissions, compilation, usage exit status and its ordering before both
-  gunicorn exec lines), the virtualenv binaries, a writable data directory,
-  stdout logging and the audit module override. The canary check and the
-  backup/restore round trip read IMAGE (default privacyidea:test) and do not
-  build the image, so `make build IMAGE=privacyidea IMAGE_TAG=test` must run
-  first; the backup/restore scripts also need `jq` on the host (it parses
+  gunicorn exec lines), the scheduler script (path, permissions, compilation),
+  the web module audit_rotation.py (path and compilation), the Gunicorn
+  post_worker_init and worker_exit hooks, the entrypoint's `PI_CRON_MODE` role selection before mount selection and the
+  hooks (with the web role still keeping both gunicorn exec lines and the
+  default empty value), the virtualenv binaries, a writable data directory,
+  stdout logging and the audit module override. The canary, scheduler, web audit rotation and
+  backup/restore checks read IMAGE (default privacyidea:test) and do not build
+  the image, so `make build IMAGE=privacyidea IMAGE_TAG=test` must run first;
+  the backup/restore scripts also need `jq` on the host (it parses
   `docker compose config --format json`).
 
   Deployment: the container persists state in /data/privacyidea (SQLite by
@@ -108,6 +125,10 @@ checks:
     run: bash tests/test-compose-hardening.sh
   - name: healthcheck-probe
     run: bash tests/test-healthcheck-probe.sh
+  - name: pi-cron
+    run: bash tests/test-pi-cron.sh
+  - name: web-audit-rotation
+    run: bash tests/test-web-audit-rotation.sh
   - name: enckey-canary
     run: bash tests/test-enckey-canary.sh
   - name: backup-restore
