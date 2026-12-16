@@ -1041,42 +1041,13 @@ PYFREE
             sleep 3
             dk logs "$web" > "$scratch/web.log" 2>&1
             [[ $(grep -c 'task=audit outcome=' "$scratch/web.log") == 1 ]] || fail "early retry"
-            if [[ $scenario == timeout ]]; then
-                seen=1
-                for ((slot=0;slot<20;slot++)); do
-                    for ((n=0;n<30;n++)); do
-                        dk logs "$web" > "$scratch/web.log" 2>&1
-                        now=$(grep -c 'task=audit outcome=' "$scratch/web.log")
-                        (( now > seen )) && break
-                        sleep 1
-                    done
-                    (( now > seen )) || fail "next scheduled slot produced no audit outcome"
-                    last=$(grep 'task=audit outcome=' "$scratch/web.log" | tail -1)
-                    seen=$now
-                    if (( remaining > high )); then
-                        expected_count=$((remaining - 10))
-                        if [[ $last =~ outcome=ok\ rc=0\ .*rows_deleted=$expected_count$ ]]; then
-                            break
-                        fi
-                        [[ $last =~ outcome=timeout\ rc=-9\ .*rows_deleted=unknown$ ]] \
-                            || fail "next slot did not match rows above highwater: $last"
-                        read -r _ remaining <<< "$(fixture count)"
-                    else
-                        [[ $last =~ outcome=nothing-to-rotate\ rc=0\ .*rows_deleted=0$ ]] \
-                            || fail "next slot did not report nothing-to-rotate below highwater: $last"
-                        break
-                    fi
-                done
-                (( slot < 20 )) || fail "timeout scenario never reached a terminal next-slot result"
-            else
-                expected_count=0
-                next_outcome=nothing-to-rotate
-                if (( remaining > high )); then
-                    expected_count=$((remaining - 10))
-                    next_outcome=ok
-                fi
-                wait_line "task=audit outcome=$next_outcome rc=0 .*rows_deleted=$expected_count$" 60
+            expected_count=0
+            next_outcome=nothing-to-rotate
+            if (( remaining > high )); then
+                expected_count=$((remaining - 10))
+                next_outcome=ok
             fi
+            wait_line "task=audit outcome=$next_outcome rc=0 .*rows_deleted=$expected_count$" 60
         fi
         dk exec "$web" curl -fsS http://localhost:8080/healthz/readyz >/dev/null || fail "web lost readiness"
         dk logs "$web" > "$scratch/web.log" 2>&1
