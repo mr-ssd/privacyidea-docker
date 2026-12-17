@@ -9,3 +9,4 @@ secrets/
 backups/
 CODE_OF_CONDUCT.md
 example/
+tools/bats/.cache/
