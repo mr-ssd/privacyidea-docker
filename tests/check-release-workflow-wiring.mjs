@@ -23,6 +23,11 @@ function onlyStep(job, predicate, label) {
   return matches[0]
 }
 
+function directNeeds(job) {
+  const needs = job?.needs
+  return Array.isArray(needs) ? needs : [needs]
+}
+
 function readWorkflow(yaml, path) {
   const source = readFileSync(new URL('../' + path, import.meta.url), 'utf8')
   const doc = yaml.parseDocument(source, { strict: true, uniqueKeys: true, stringKeys: true })
@@ -43,6 +48,16 @@ function checkRelease(workflow) {
   equal(inputs.pi_version.default, undefined, 'dispatch pi_version has no default')
 
   const jobs = workflow.jobs
+  for (const [consumer, producers] of Object.entries({
+    reserve: ['validate'],
+    build: ['validate'],
+    publish: ['validate', 'reserve', 'build'],
+  })) {
+    for (const producer of producers) {
+      assert.ok(directNeeds(jobs?.[consumer]).includes(producer),
+        consumer + '.needs: missing direct dependency ' + producer)
+    }
+  }
   const validate = onlyStep(jobs?.validate, step => step?.id === 'validate', 'validate')
   equal(validate.run, '.github/scripts/resolve-release-input.sh', 'validate resolver invocation')
   for (const [name, value] of Object.entries({
@@ -110,20 +125,23 @@ function checkRelease(workflow) {
   equal(condition, "needs.validate.outputs.route == 'numeric'", 'GitHub release must be numeric-only')
 }
 
+const feederSource = '. .github/scripts/release-refs.sh'
+const feederFilters = {
+  versions: 'is_numeric_tag "$tag" && printf \'%s\\n\' "$tag"',
+  reconcile: 'is_numeric_tag "$tag" || continue',
+}
+
 function checkFeeder(workflow) {
-  for (const [id, filter] of [
-    ['versions', 'is_numeric_tag "$tag" && printf \'%s\\n\' "$tag"'],
-    ['reconcile', 'is_numeric_tag "$tag" || continue'],
-  ]) {
+  for (const [id, filter] of Object.entries(feederFilters)) {
     const step = onlyStep(workflow?.jobs?.['sync-tags'], step => step?.id === id, id)
     const lines = step.run?.split('\n').map(line => line.trim()) ?? []
-    const source = lines.indexOf('. .github/scripts/release-refs.sh')
+    const source = lines.indexOf(feederSource)
     assert.ok(source >= 0, id + ': missing release-refs source')
     assert.ok(lines.indexOf(filter) > source, id + ': missing numeric-tag filter after sourcing helper')
   }
 }
 
-function checkMutations(yaml, baseline) {
+function checkMutations(yaml, baseline, feederBaseline) {
   const fixture = mkdtempSync(join(tmpdir(), 'release-wiring-'))
   try {
     mkdirSync(join(fixture, 'tests'))
@@ -131,7 +149,8 @@ function checkMutations(yaml, baseline) {
     mkdirSync(join(fixture, 'tools/openspec'), { recursive: true })
     const script = join(fixture, 'tests/check-release-workflow-wiring.mjs')
     copyFileSync(new URL(import.meta.url), script)
-    copyFileSync(new URL('../' + feederPath, import.meta.url), join(fixture, feederPath))
+    const feeder = join(fixture, feederPath)
+    writeFileSync(feeder, yaml.stringify(feederBaseline))
     const release = join(fixture, releasePath)
 
     function run(label, expectedError) {
@@ -170,11 +189,39 @@ function checkMutations(yaml, baseline) {
       run('moved ' + stepId + ' binding', stepId + '.env.' + binding)
     }
 
+    for (const [consumer, producer] of [
+      ['reserve', 'validate'],
+      ['build', 'validate'],
+      ['publish', 'validate'],
+      ['publish', 'reserve'],
+      ['publish', 'build'],
+    ]) {
+      const changed = structuredClone(baseline)
+      const job = changed.jobs[consumer]
+      job.needs = directNeeds(job).filter(dependency => dependency !== producer)
+      writeFileSync(release, yaml.stringify(changed))
+      run('removed ' + consumer + ' dependency', consumer + '.needs: missing direct dependency ' + producer)
+    }
+
     const changed = structuredClone(baseline)
     const releaseStep = changed.jobs.publish.steps.find(step => step.uses?.startsWith('softprops/action-gh-release@'))
     delete releaseStep.if
     writeFileSync(release, yaml.stringify(changed))
     run('removed numeric-only condition', 'GitHub release must be numeric-only')
+
+    writeFileSync(release, yaml.stringify(baseline))
+    for (const id of ['versions', 'reconcile']) {
+      for (const [line, diagnostic] of [
+        [feederSource, 'missing release-refs source'],
+        [feederFilters[id], 'missing numeric-tag filter'],
+      ]) {
+        const fixtureWorkflow = structuredClone(feederBaseline)
+        const step = fixtureWorkflow.jobs['sync-tags'].steps.find(step => step.id === id)
+        step.run = step.run.split('\n').filter(shellLine => shellLine.trim() !== line).join('\n')
+        writeFileSync(feeder, yaml.stringify(fixtureWorkflow))
+        run('removed feeder line from ' + id, id + ': ' + diagnostic)
+      }
+    }
   } finally {
     rmSync(fixture, { recursive: true, force: true })
   }
@@ -190,8 +237,9 @@ try {
   }
   const release = readWorkflow(yaml, releasePath)
   checkRelease(release)
-  checkFeeder(readWorkflow(yaml, feederPath))
-  if (process.argv[2] !== '--check-only') checkMutations(yaml, release)
+  const feeder = readWorkflow(yaml, feederPath)
+  checkFeeder(feeder)
+  if (process.argv[2] !== '--check-only') checkMutations(yaml, release, feeder)
   console.log('Release workflow wiring passed' + (process.argv[2] === '--check-only' ? '' : ', including refusal fixtures'))
 } catch (error) {
   console.error('Release workflow wiring failed: ' + error.message)

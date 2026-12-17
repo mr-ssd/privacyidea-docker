@@ -42,10 +42,10 @@ Expected paths include release test scripts and `.github/scripts/{release-refs,r
 12. `tests/check-release-workflow-wiring.mjs` — covered by `release-pipeline` / **Workflow wiring is checked** and **Workflow wiring fails closed**; structural assertions fail closed on invalid or missing inputs.
 13. `tests/test-compose-hardening.sh` — covered by `release-pipeline` / **Compose hardening gates the pull request** and **Compose hardening variants run**; render and built-image variants have separate identities.
 14. `tests/test-compose-hardening-cases.sh` — covered by `release-pipeline` / **Compose hardening variants run**; its cases receive an independent declared gate.
-15. `README.md` — covered by `spec-workflow` / **Changed declaration readers stay aligned** and **A changed check has documented prerequisites**; its check list and local provisioning instructions are updated.
-16. `CLAUDE.md` — covered by `spec-workflow` / **Changed declaration readers stay aligned**; its compose check identity and CI job description are updated.
+15. `README.md` — covered by `spec-workflow` / **Declaration readers stay aligned** and **A changed check has documented prerequisites**; its check list and local provisioning instructions are updated.
+16. `CLAUDE.md` — covered by `spec-workflow` / **Declaration readers stay aligned**; its compose check identity and CI job description are updated.
 17. `AGENTS.md` — covered by `spec-workflow` / **Lint severity is documented**; ShellCheck guidance is corrected to the enforced error threshold.
-18. `docs/project-profile.md` — covered by `spec-workflow` / **Changed declaration readers stay aligned** and **Lint severity is documented**; its gate table, CI summary and known-drift list are reconciled.
+18. `docs/project-profile.md` — covered by `spec-workflow` / **Declaration readers stay aligned** and **Lint severity is documented**; its gate table, CI summary and known-drift list are reconciled.
 
 ### Explicitly excluded paths (3)
 

@@ -636,7 +636,7 @@ tools/openspec/node_modules/.bin/openspec validate --archived
 
 The 16 declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change. Run them from the repository root. Use Node 22.24.0 and run `npm ci --engine-strict --prefix tools/openspec` before the release workflow wiring check on a clean checkout. The OpenSpec validation job installs the same locked tree before running the guard.
 
-Release promotion needs Bash, Git and jq. The Release promotion and Release refs jobs run their suites offline. The Compose hardening render and cases jobs need Compose 2.24+, Git and jq and run without an image. The architecture jobs run the image variant and DB URI encoding after building `privacyidea:test`. The image variant needs the render prerequisites. The DB URI suite needs Docker and mirrors the encoding contract inside the image.
+Release promotion needs Bash, Git and jq. The Release promotion and Release refs jobs run their suites offline. The Compose hardening render and cases jobs run without an image and need Compose 2.24+, Git, jq and Python 3. The architecture jobs run the image variant and DB URI encoding after building `privacyidea:test`. The image variant needs the render prerequisites. The DB URI suite needs Docker and mirrors the encoding contract inside the image.
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict

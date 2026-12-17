@@ -34,7 +34,7 @@ docker compose --file docker-compose-test.yml down -v
 bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.24+)
 bash tests/test-release-promotion.sh                                          # Release promotion job (Bash, Git and jq; offline)
 bash tests/test-release-refs.sh                                               # Release refs job (Bash and standard utilities; offline)
-bash tests/test-compose-hardening.sh --no-image                                # Compose hardening render job (Compose 2.24+, Git and jq)
+bash tests/test-compose-hardening.sh --no-image                                # Compose hardening render job (Compose 2.24+, Git, jq and Python 3)
 bash tests/test-compose-hardening-cases.sh                                     # Compose hardening cases job (same prerequisites)
 bash tests/test-compose-hardening.sh                                           # Compose hardening image in each architecture job (same prerequisites plus built image)
 bash tests/test-db-uri-encoding.sh                                             # Database URI encoding in each architecture job (Docker and built image)

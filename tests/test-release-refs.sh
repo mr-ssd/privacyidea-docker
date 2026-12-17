@@ -18,6 +18,13 @@ assert_parsed() {
      "$PARSED_SEQUENCE" == "$sequence" ]] || fail "$parser parsed $input incorrectly"
 }
 
+assert_rejected() {
+  local parser=$1 input=$2
+  if "$parser" "$input"; then
+    fail "$parser accepted $input"
+  fi
+}
+
 for parser in parse_rebuild_ref parse_dated_identity; do
   prefix=''
   if [[ "$parser" == parse_rebuild_ref ]]; then
@@ -26,11 +33,13 @@ for parser in parse_rebuild_ref parse_dated_identity; do
   assert_parsed "$parser" "${prefix}3.14.1-20261112-001" 3.14.1 20261112 001
   assert_parsed "$parser" "${prefix}3.14-20261112" 3.14 20261112 ''
   for suffix in '' '-202611' '-20261112-01' '-20261112-000' '-20261112-1000' '-20261112-rc1'; do
-    if "$parser" "${prefix}3.14${suffix}"; then
-      fail "$parser accepted ${prefix}3.14${suffix}"
-    fi
+    assert_rejected "$parser" "${prefix}3.14${suffix}"
   done
 done
+
+assert_rejected parse_rebuild_ref 3.14-20261112
+assert_rejected parse_rebuild_ref xv3.14-20261112
+assert_rejected parse_dated_identity v3.14-20261112
 
 is_numeric_tag v3.14 && is_numeric_tag v3.14.1 || fail 'numeric tag rejected'
 for tag in 3.14 v3.14.1rc1 v3.14-20261112 v3.14-20261112-001; do

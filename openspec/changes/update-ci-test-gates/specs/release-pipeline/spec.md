@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Pull requests run secret-free CI gates
-Every pull request SHALL run secret-free lint, release-input, OpenSpec, compose-hardening, readiness, and amd64/arm64 build and test gates. Hadolint SHALL fail at error and upload SARIF; ShellCheck SHALL fail at error; actionlint SHALL run. Architecture jobs SHALL run structure, integration and installed-version tests and compare image healthcheck metadata with rendered compose probes. New or renamed check identities SHALL be limited to the named suites.
+Every pull request SHALL run secret-free Hadolint and ShellCheck at error level, Hadolint SARIF upload, actionlint, release input, release promotion, release refs, structural workflow wiring, OpenSpec validation, Compose hardening render and fail-closed cases, readiness probes, and amd64/arm64 image builds. Both architecture jobs SHALL run structure, integration, installed-version, database URI encoding and image healthcheck comparison gates.
 
 #### Scenario: Pull request gates run
 - **WHEN** a pull request is opened or updated
@@ -29,10 +29,10 @@ Every pull request SHALL run secret-free lint, release-input, OpenSpec, compose-
 
 #### Scenario: Workflow wiring is checked
 - **WHEN** the wiring guard reads release workflow YAML
-- **THEN** it verifies dispatch defaults and options, validation input bindings, route/identity/requirements-ref propagation, each reserve and promote step's own environment, and the numeric-only release condition without executing workflow content
+- **THEN** it verifies dispatch defaults and options, validation input bindings, route/identity/requirements-ref propagation and the direct job dependencies that provide those outputs, each reserve and promote step's own environment, and the numeric-only release condition without executing workflow content
 
 #### Scenario: Workflow wiring fails closed
-- **WHEN** YAML is unreadable, invalid or ambiguous, the parser is missing, a required binding moves, or a required condition is removed
+- **WHEN** YAML is unreadable, invalid or ambiguous, the parser is missing, a required binding moves, or a required job dependency, feeder source, feeder filter or release condition is removed
 - **THEN** the wiring check exits nonzero
 
 #### Scenario: Release-ref suite covers callers
