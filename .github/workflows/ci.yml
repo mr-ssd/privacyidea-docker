@@ -83,6 +83,32 @@ jobs:
       - name: Test release input resolution
         run: bash tests/test-release-input.sh
 
+  release-promotion:
+    name: Release promotion
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test release promotion offline
+        run: bash tests/test-release-promotion.sh
+
+  release-refs-tests:
+    name: Release refs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test release refs offline
+        run: bash tests/test-release-refs.sh
+
   # Render-only check: it needs no image, build or secret, so it stays out of
   # the image matrix. Rendering requires Compose 2.24 or newer, because the
   # proxy declares the optional `env_file` long form and 2.19/2.23 reject it with
@@ -110,8 +136,8 @@ jobs:
   # `services.caddy.env_file.0 must be a string`; `config --format json` and the
   # `--profile '*'` wildcard are older still (2.19). The ubuntu-24.04 runner
   # image ships Compose 2.38.2 (checked 2026-12-14).
-  compose-hardening:
-    name: Compose hardening contract
+  compose-hardening-render:
+    name: Compose hardening render
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -125,7 +151,19 @@ jobs:
       - name: Check compose hardening policy
         run: bash tests/test-compose-hardening.sh --no-image
 
-      - name: Compose hardening fail-closed cases
+  compose-hardening-cases:
+    name: Compose hardening cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check compose hardening fail-closed cases
         run: bash tests/test-compose-hardening-cases.sh
 
   # The shipped probe is exercised against local loopback listeners; it needs no
@@ -148,7 +186,7 @@ jobs:
   openspec:
     name: OpenSpec validation
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -171,6 +209,9 @@ jobs:
       # engine-strict turns that floor into a real gate.
       - name: Install pinned OpenSpec CLI
         run: npm ci --engine-strict --prefix tools/openspec
+
+      - name: Check release workflow wiring
+        run: node tests/check-release-workflow-wiring.mjs
 
       - name: Audit the pinned toolchain
         run: npm audit --omit=dev --prefix tools/openspec
@@ -234,6 +275,9 @@ jobs:
           PI_VERSION: ${{ steps.version.outputs.version }}
         run: docker build --build-arg "PI_VERSION=${PI_VERSION}" -t privacyidea:test .
 
+      - name: Database URI encoding
+        run: bash tests/test-db-uri-encoding.sh
+
       - name: Install container-structure-test
         env:
           CST_VERSION: 1.22.1
@@ -259,7 +303,7 @@ jobs:
 
       # The image's HEALTHCHECK metadata is compared with the rendered compose
       # probe on each architecture, after normalising inspect nanoseconds.
-      - name: Compose hardening check
+      - name: Compose hardening image
         env:
           IMAGE: privacyidea:test
         run: bash tests/test-compose-hardening.sh
