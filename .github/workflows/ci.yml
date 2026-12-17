@@ -44,13 +44,32 @@ jobs:
       # Gate on errors only. Existing runtime scripts carry warnings
       # (SC2166, SC2155, SC1090, SC2221/2222); tightening this to warning
       # needs those fixed in a separate change.
+      - name: Install ShellCheck
+        env:
+          SHELLCHECK_VERSION: v0.12.0
+          SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d "${RUNNER_TEMP}/shellcheck-stage.XXXXXX")"
+          archive="${staging}/shellcheck.tar.xz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          printf '%s  %s\n' "${SHELLCHECK_SHA256}" "$archive" | sha256sum -c -
+          dest="${RUNNER_TEMP}/shellcheck-v012"
+          mkdir -p "$dest"
+          tar -xJf "$archive" -C "$dest" --strip-components=1 \
+            "shellcheck-${SHELLCHECK_VERSION}/shellcheck"
+          chmod 0755 "${dest}/shellcheck"
+          rm -rf "$staging"
+
       - name: ShellCheck
-        uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
-        with:
-          scandir: .
-          additional_files: prebuildfs/usr/sbin/install_packages
-          severity: error
-          check_together: 'yes'
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(git ls-files '*.sh' '*.bash' '*.bats' 'prebuildfs/usr/sbin/install_packages')
+          printf 'shellcheck files:\n'
+          printf '  %s\n' "${files[@]}"
+          test "${#files[@]}" -gt 0
+          "${RUNNER_TEMP}/shellcheck-v012/shellcheck" -S error "${files[@]}"
 
       - name: Install actionlint
         env:
@@ -210,6 +229,9 @@ jobs:
       - name: Install pinned OpenSpec CLI
         run: npm ci --engine-strict --prefix tools/openspec
 
+      - name: Check test wiring
+        run: node tools/openspec/check-wiring.mjs
+
       - name: Check release workflow wiring
         run: node tests/check-release-workflow-wiring.mjs
 
@@ -218,8 +240,8 @@ jobs:
 
       - name: Validate change set
         run: |
-          tools/openspec/node_modules/.bin/openspec validate --all --strict --json
-          tools/openspec/node_modules/.bin/openspec validate --archived
+          bash tools/openspec/run.sh validate --all --strict
+          bash tools/openspec/run.sh validate --archived
 
       # The wrapper is what the declared checks run, so its fresh-install
       # branch needs coverage: copy the tracked toolchain to a tree with no
@@ -299,24 +321,17 @@ jobs:
           container-structure-test version
 
       - name: Container structure test
-        run: container-structure-test test --image privacyidea:test --config structure-tests.yaml
+        run: make test-structure
 
       # The image's HEALTHCHECK metadata is compared with the rendered compose
       # probe on each architecture, after normalising inspect nanoseconds.
       - name: Compose hardening image
-        env:
-          IMAGE: privacyidea:test
         run: bash tests/test-compose-hardening.sh
 
       - name: Integration test
-        run: |
-          set -euo pipefail
-          docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
-          docker compose --file docker-compose-test.yml down -v
+        run: make test-integration
 
       - name: Enckey canary test
-        env:
-          IMAGE: privacyidea:test
         run: bash tests/test-enckey-canary.sh
 
       # The SQLite round trip starts, stops and restarts the image, so it
@@ -325,8 +340,6 @@ jobs:
       # starts the application alone (`--no-deps`); the MariaDB step is the
       # backup-only external-database scenario.
       - name: Backup and restore round trip (SQLite)
-        env:
-          IMAGE: privacyidea:test
         run: bash tests/test-backup-restore.sh
 
       # The repository's own stack is MariaDB, so the external-database backup
@@ -334,14 +347,9 @@ jobs:
       # is not part of this change and the arm64 job runs the SQLite step only.
       - name: Backup and restore round trip (MariaDB, backup only)
         if: matrix.arch == 'amd64'
-        env:
-          IMAGE: privacyidea:test
-          BACKUP_RESTORE_VENDOR: mariadb
-        run: bash tests/test-backup-restore.sh
+        run: env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
 
       - name: Web audit rotation test
-        env:
-          IMAGE: privacyidea:test
         run: bash tests/test-web-audit-rotation.sh
 
       - name: Assert installed privacyIDEA version
