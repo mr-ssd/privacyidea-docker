@@ -44,7 +44,7 @@ _compose_cleanup() {
 }
 
 # Classified compose fixtures and required operator files. Repository facts
-# checked by tests/test-compose-hardening.sh before migration.
+# checked by the compose hardening suites.
 _compose_required_files="docker-compose.yml example/docker-compose-posgresql.yml"
 _compose_fixture_files="docker-compose-test.yml docker-compose-backup-test.yml"
 _compose_expected_services="docker-compose.yml:pi,pi-cron,pi-db,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"

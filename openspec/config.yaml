@@ -46,8 +46,8 @@ context: |
     - node tests/check-release-workflow-wiring.mjs (OpenSpec job after the
       Node 22.24.0 setup and locked npm install)
     - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.24 or newer, because the proxy declares the optional env_file long form)
-    - bash tests/test-compose-hardening.sh --no-image and bash tests/test-compose-hardening-cases.sh
-      (separate image-free jobs), plus bash tests/test-compose-hardening.sh
+    - bash tools/bats/run.sh tests/render/compose-hardening.bats and bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
+      (separate image-free jobs), plus bash tools/bats/run.sh tests/runtime/compose-hardening.bats
       against the image built by each architecture job
     - bash tools/bats/run.sh tests/unit/healthcheck-probe.bats (the shipped readiness probe against
       local listeners)
@@ -139,11 +139,11 @@ checks:
     run: bash tests/test-compose-secrets.sh
     notes: Requires Bash, Docker Compose 2.24 or newer, Git and standard shell utilities. No built image or secret files needed.
   - name: compose-hardening-render
-    run: bash tests/test-compose-hardening.sh --no-image
-    notes: Requires Docker Compose 2.24+, Git, jq and Python 3. No built image or secret files needed.
+    run: bash tools/bats/run.sh tests/render/compose-hardening.bats
+    notes: Requires Bash, Docker Compose 2.24+, Git, jq and Python 3. No built image or secret files needed.
   - name: compose-hardening-cases
-    run: bash tests/test-compose-hardening-cases.sh
-    notes: Requires Docker Compose 2.24+, Git, jq and Python 3. No built image or secret files needed.
+    run: bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
+    notes: Requires Bash, Docker Compose 2.24+, Git, jq and Python 3. No built image or secret files needed.
   - name: structure
     run: make test-structure
     notes: Requires container-structure-test and a local privacyidea:test image built with make build IMAGE=privacyidea IMAGE_TAG=test. Run from the repository root.
@@ -151,8 +151,8 @@ checks:
     run: bash tests/test-db-uri-encoding.sh
     notes: Requires Docker and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
   - name: compose-hardening-image
-    run: bash tests/test-compose-hardening.sh
-    notes: Requires Docker Compose 2.24+, Git, jq, Python 3 and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
+    run: bash tools/bats/run.sh tests/runtime/compose-hardening.bats
+    notes: Requires Bash, Docker Compose 2.24+, Git, jq, Python 3 and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
   - name: enckey-canary
     run: bash tests/test-enckey-canary.sh
     notes: Requires Docker and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.

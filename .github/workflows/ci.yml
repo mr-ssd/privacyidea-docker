@@ -168,7 +168,7 @@ jobs:
           persist-credentials: false
 
       - name: Check compose hardening policy
-        run: bash tests/test-compose-hardening.sh --no-image
+        run: bash tools/bats/run.sh tests/render/compose-hardening.bats
 
   compose-hardening-cases:
     name: Compose hardening cases
@@ -183,7 +183,7 @@ jobs:
           persist-credentials: false
 
       - name: Check compose hardening fail-closed cases
-        run: bash tests/test-compose-hardening-cases.sh
+        run: bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
 
   # The shipped probe is exercised against local loopback listeners; it needs no
   # image, build or secret.
@@ -326,7 +326,13 @@ jobs:
       # The image's HEALTHCHECK metadata is compared with the rendered compose
       # probe on each architecture, after normalising inspect nanoseconds.
       - name: Compose hardening image
-        run: bash tests/test-compose-hardening.sh
+        run: bash tools/bats/run.sh tests/runtime/compose-hardening.bats
+
+      # The SUT helper container uses a digest-pinned external image. The
+      # integration target uses --pull never, so fetch that fixture up front;
+      # it never builds or pulls the privacyIDEA SUT image itself.
+      - name: Pull integration SUT helper image
+        run: docker pull alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
       - name: Integration test
         run: make test-integration

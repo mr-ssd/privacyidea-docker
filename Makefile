@@ -264,8 +264,8 @@ test-unit: test-wiring ## Run the no-Docker unit/host tier
 
 test-render: ## Run the Compose render-only tier
 	@set -euo pipefail
-	IMAGE="$(TEST_IMAGE)" bash tests/test-compose-hardening.sh --no-image
-	IMAGE="$(TEST_IMAGE)" bash tests/test-compose-hardening-cases.sh
+	bash tools/bats/run.sh tests/render/compose-hardening.bats
+	bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
 
 test-structure: ## Run container-structure-test against the test image
 	@set -euo pipefail
@@ -290,7 +290,7 @@ test-runtime: $(TEST_RUNTIME_MARIADB) ## Run the built-image runtime tier
 	  exit 2
 	fi
 	IMAGE="$(TEST_IMAGE)" bash tests/test-db-uri-encoding.sh
-	IMAGE="$(TEST_IMAGE)" bash tests/test-compose-hardening.sh
+	IMAGE="$(TEST_IMAGE)" bash tools/bats/run.sh tests/runtime/compose-hardening.bats
 	IMAGE="$(TEST_IMAGE)" bash tests/test-enckey-canary.sh
 	IMAGE="$(TEST_IMAGE)" bash tests/test-web-audit-rotation.sh
 	IMAGE="$(TEST_IMAGE)" bash tests/test-backup-restore.sh

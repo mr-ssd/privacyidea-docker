@@ -34,11 +34,11 @@
 
 ## 4. Compose hardening suites
 
-- [ ] 4.1 Add `tests/render/compose-hardening.bats` for the render-only suite; map all 25 success sites and 29 diagnostic branches to named scenarios, preserve exact values and scrubbed-environment behavior, and verify with the real render probe in 6.6.
-- [ ] 4.2 Remove `tests/test-compose-hardening.sh` only after render and image parity tasks 4.1 and 4.5; verify no legacy command remains in CI, checks or Make recipes.
-- [ ] 4.3 Add `tests/render/compose-hardening-cases.bats`; map all 37 baseline `expect_result`/`expect_env_result` call sites and refusal order to named scenarios, then verify the render check report includes the complete census.
-- [ ] 4.4 Remove `tests/test-compose-hardening-cases.sh` after 4.3 parity; verify no legacy invocation remains and the tracked-file guard accepts the replacement.
-- [ ] 4.5 Add `tests/runtime/compose-hardening.bats` for the built-image half; preserve render predicates and metadata comparisons, verify refusal for absent image/Compose prerequisites with 6.7, and compare against the baseline image as specified in 6.8.
+- [x] 4.1 Add `tests/render/compose-hardening.bats` for the render-only suite; map all 25 success sites and 29 diagnostic branches to named scenarios, preserve exact values and scrubbed-environment behavior, and verify with the real render probe in 6.6.
+- [x] 4.2 Remove `tests/test-compose-hardening.sh` only after render and image parity tasks 4.1 and 4.5; verify no legacy command remains in CI, checks or Make recipes.
+- [x] 4.3 Add `tests/render/compose-hardening-cases.bats`; map all 37 baseline `expect_result`/`expect_env_result` call sites and refusal order to named scenarios, then verify the render check report includes the complete census.
+- [x] 4.4 Remove `tests/test-compose-hardening-cases.sh` after 4.3 parity; verify no legacy invocation remains and the tracked-file guard accepts the replacement.
+- [x] 4.5 Add `tests/runtime/compose-hardening.bats` for the built-image half; preserve render predicates and metadata comparisons, verify refusal for absent image/Compose prerequisites with 6.7, and compare against the baseline image as specified in 6.8.
 
 ## 5. Contributor documentation
 
