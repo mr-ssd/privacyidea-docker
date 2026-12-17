@@ -247,8 +247,9 @@ Apply. The test-wiring exception list makes interim checks satisfiable. Retain
 SMIT-127's structural wiring coverage and independent checks. Switch each suite,
 declaration, Make caller and CI entry together, removing the old entry point.
 Update the command map, agent and contributor guides and historical profile.
-The change has 39 tracked tasks, within the Large budget. Keep secrets, runtime
-migration and database expansion independently reviewable.
+The change has 40 tracked tasks, including task 1.10, within the Large
+budget. Keep secrets, runtime migration and database expansion independently
+reviewable.
 
 Before merge, rollback is a draft-branch revert of the harness commits. After
 merge, rollback is one revert PR against `main` reverting the harness merge
