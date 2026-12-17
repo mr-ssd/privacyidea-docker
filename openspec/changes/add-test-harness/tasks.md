@@ -42,10 +42,10 @@
 
 ## 5. Contributor documentation
 
-- [ ] 5.1 Update `AGENTS.md` with the harness convention, helpers, tier and test-wiring prerequisites, exact test image defaults/overrides, reporting and current inventory; verify every command matches `openspec/config.yaml` and the checksum-pinned ShellCheck policy.
-- [ ] 5.2 Update `README.md` with `make test`/`make test-structure`, image reference rules, tier prerequisites, no-pull integration behavior and how new tests add scenario evidence; verify commands against declarations.
-- [ ] 5.3 Update `CLAUDE.md` with the contributor test convention, tier/reporting guidance, and consistent test image defaults; verify it agrees with `AGENTS.md`, `README.md` and the specs.
-- [ ] 5.4 Mark `docs/project-profile.md` as a historical profile pinned to `f3c01c2` (2026-11-26), not current test inventory; verify it no longer presents its old inventory as live guidance.
+- [x] 5.1 Update `AGENTS.md` with the harness convention, helpers, tier and test-wiring prerequisites, exact test image defaults/overrides, reporting and current inventory; verify every command matches `openspec/config.yaml` and the checksum-pinned ShellCheck policy.
+- [x] 5.2 Update `README.md` with `make test`/`make test-structure`, image reference rules, tier prerequisites, no-pull integration behavior and how new tests add scenario evidence; verify commands against declarations.
+- [x] 5.3 Update `CLAUDE.md` with the contributor test convention, tier/reporting guidance, and consistent test image defaults; verify it agrees with `AGENTS.md`, `README.md` and the specs.
+- [x] 5.4 Mark `docs/project-profile.md` as a historical profile pinned to `f3c01c2` (2026-11-26), not current test inventory; verify it no longer presents its old inventory as live guidance.
 
 ## 6. Runtime observations and integration evidence
 

@@ -26,7 +26,13 @@ context: |
 
   Local commands, run from the repository root (source: Makefile):
     make build    # docker build -t $(IMAGE):$(IMAGE_TAG) .
-    make test     # container-structure-test against the already built image
+    make test     # full serial suite: test-unit, test-render, test-structure, test-runtime, test-integration
+    make test-unit       # no-Docker unit/host tier, including test-wiring
+    make test-render     # Compose render tier
+    make test-structure  # container-structure-test against the test image
+    make test-runtime    # built-image runtime tier
+    make test-integration # Compose integration against a local SUT image (--pull never)
+    make test-backup-restore-mariadb  # amd64-only MariaDB backup-only check
     make run      # build and create secrets, then docker compose up --no-build pi
     make push     # docker push $(IMAGE):$(IMAGE_TAG)
     make secrets  # create missing or empty files under the ignored secrets/
@@ -34,17 +40,23 @@ context: |
     make restore  # restore from an archive: make restore FILE=backups/<archive>
     make cleanup  # stop the compose pi, pi-cron and pi-db containers, keeping volumes and secrets
     make cleanup-secrets  # delete the seven secrets/ files
+    Test targets default IMAGE=privacyidea and IMAGE_TAG=test and honour an
+    explicit override; non-test targets keep the repository-owner image and
+    IMAGE_TAG=dev.
 
   Pull-request CI, all on GitHub-hosted ubuntu-24.04 or ubuntu-24.04-arm
   runners (source: .github/workflows/ci.yml):
     - hadolint on Dockerfile with failure-threshold error, plus SARIF upload
-    - ShellCheck with severity error over the tracked scripts
+    - ShellCheck v0.12.0 installed from its checked archive (SHA-256
+      28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754)
+      and invoked directly at severity error over tracked .sh, .bash, .bats
+      and prebuildfs/usr/sbin/install_packages files
     - actionlint on the workflows
     - bash tools/bats/run.sh tests/unit/release-input.bats (release input accept/reject cases)
     - bash tools/bats/run.sh tests/unit/release-promotion.bats and bash tests/test-release-refs.sh
       (separate offline jobs)
-    - node tests/check-release-workflow-wiring.mjs (OpenSpec job after the
-      Node 22.24.0 setup and locked npm install)
+    - node tools/openspec/check-wiring.mjs and node tests/check-release-workflow-wiring.mjs
+      (OpenSpec job after the Node 22.24.0 setup and locked npm install)
     - bash tests/test-compose-secrets.sh (compose secret contract; Compose 2.24 or newer, because the proxy declares the optional env_file long form)
     - bash tools/bats/run.sh tests/render/compose-hardening.bats and bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
       (separate image-free jobs), plus bash tools/bats/run.sh tests/runtime/compose-hardening.bats
@@ -53,15 +65,17 @@ context: |
       local listeners)
     - docker build on amd64 and arm64
     - bash tests/test-db-uri-encoding.sh (built-image database URI contract mirror)
-    - container-structure-test test --image privacyidea:test --config structure-tests.yaml
-    - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
+    - make test-structure (container-structure-test against privacyidea:test)
+    - make test-integration (Compose integration against privacyidea:test with
+      --pull never; CI pulls the digest-pinned alpine SUT helper image first)
     - bash tests/test-enckey-canary.sh (canary exit-status contract; starts
       containers from the already-built privacyidea:test image)
     - bash tests/test-web-audit-rotation.sh (web-owned audit rotation)
     - bash tests/test-backup-restore.sh (SQLite backup and restore round trip
-      on the already-built image, plus an unconditional amd64 backup-only
-      MariaDB run)
+      on the already-built image) and env BACKUP_RESTORE_VENDOR=mariadb bash
+      tests/test-backup-restore.sh (unconditional amd64 backup-only MariaDB run)
     - an installed privacyIDEA version assertion
+    - pi-cron is declared only locally and is not a pull-request CI step.
 
   Image metadata, users, files, permissions and selected runtime configuration
   are asserted by structure-tests.yaml (source: structure-tests.yaml): the
