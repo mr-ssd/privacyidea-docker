@@ -665,6 +665,12 @@ The wrapper keeps the install only while it matches the committed `package.json`
 
 Upgrading the CLI is its own change: bump the version in `tools/openspec/package.json`, regenerate `tools/openspec/package-lock.json` with `npm install --prefix tools/openspec`, commit both files together, and re-check the engine floor against the Node pin.
 
+### Reverting a merged change
+
+Before a change's pull request merges, reverting it is a draft-branch operation: reset or force-push the branch to drop the unwanted commits (or open a fresh branch from `main`), with nothing to restore on `main` itself.
+
+After a change has merged, revert it with one ordinary revert pull request against `main` reverting the merge commit (`git revert -m 1 <merge-sha>`), never a force-push or a hand edit of the working tree. Size the revert like the original change and never Direct, since undoing an approved change is itself a change to what the specs say; re-run `bash tools/openspec/run.sh validate --all --strict` on the reverted tree before merging the revert. A revert only needs to restore the files the original change actually touched — check with `git diff <merge-base>..<merge-sha> --stat` — so an unrelated change that merged in between (for example another change's CI or wiring repair) is left alone as long as the two changes did not touch the same paths. Git-ignored cache paths such as `tools/bats/.cache/` are never tracked, so a revert neither needs to clean them nor is affected by their presence.
+
 ## Persistence
 
 The image chowns `/data/privacyidea` and `/etc/privacyidea` to `nobody` at build time. Bind mounts and reused named volumes do not inherit this ownership. If a mount is owned by another UID, `nobody` cannot write: SQLite startup fails with `PI_DATA_DIR ... is not writable`, and external-DB key/config writes fail. Use a fresh named volume, which copies ownership on first use, or pre-chown a bind mount to the `nobody` UID.
