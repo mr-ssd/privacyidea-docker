@@ -82,6 +82,10 @@ Every tracked test entry point SHALL be reachable from a declared check or effec
 - **WHEN** a required suite is behind a disabled or unknown job/step condition, a required matrix leg is absent, or its tracked target is a symbolic link
 - **THEN** the guard fails and identifies the disabled gate, missing leg or linked path
 
+#### Scenario: A suite path contains control characters
+- **WHEN** discovery encounters a suite or helper path containing CR, LF, tab or another control character
+- **THEN** discovery refuses before Bats runs and prints a quoted diagnostic naming that path
+
 #### Scenario: Temporary legacy gaps are registered
 - **WHEN** the guard encounters a known legacy gap before its separately tracked gate repair lands
 - **THEN** it accepts only the explicit exception and removal condition, and after that repair lands the exception is removed and the gap must pass normal wiring checks

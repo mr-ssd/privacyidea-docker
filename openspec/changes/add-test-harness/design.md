@@ -260,19 +260,19 @@ No deployed state, image rebuild or data restore is needed.
 
 ## Open questions and pre-gate observations
 
-No runner choice remains for this slice. The Developer's probes at `5db2fff`
-are recorded in tasks 6.1–6.7; they ran scratch implementations outside the
-tracked tree and do not establish the final implementation. Before approval,
-probe cache path replacement during snapshot, symlink/dangling/nonregular
-refusal and competing same-digest publishers on amd64 and arm64; probe
-ShellCheck archive mismatch refusal before extraction; probe multiline and
-command-like diagnostics, property escaping, multi-failure summary/annotation
-caps; and probe the guard's disabled-condition, symlink and matrix-leg cases.
-Verify `--pull never`, no-pull refusal, architecture-specific target behavior
-on both architectures, missing CST and missing daemon refusals. Each shortest
-probe is recorded with its owning task in `tasks.md`. Check the built-image
-comparison against the baseline image and capture actual annotation behavior
-during Apply. These remain obligations until observed on the implementation.
+The Developer's probes at `5db2fff` and delta probes at `cb80d66` are recorded
+in tasks 6.1–6.7; all were scratch implementations outside the tracked tree
+and do not establish final implementation behaviour. The delta probes observed
+cache swap/race and link refusal, 13-row reporting and annotation caps, direct
+ShellCheck digest refusal, unit wiring without Docker, named Make prerequisite
+refusals, target architecture mapping, and Compose 2.24.0 no-pull behavior.
+Bats 1.12.0 also demonstrated that CR/LF/tab suite paths miscount declarations;
+task 1.10 requires discovery-time refusal with a quoted path diagnostic. The
+arm64 Compose client ran under QEMU against a native amd64 daemon, so native
+arm64-daemon behavior remains unobserved and is a native CI verification item
+in task 6.7. The probes do not establish final implementation behavior. Check
+the built-image comparison against the baseline image and capture actual
+annotation behavior during Apply (task 6.8).
 
 ## External contract evidence
 
