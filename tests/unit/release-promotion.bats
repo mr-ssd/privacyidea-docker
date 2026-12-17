@@ -110,3 +110,14 @@ use_numeric() {
   promote
   assert_file_contains "$JOURNAL" 'upstream numeric ledger highest at promotion: 3.14'
 }
+
+@test "numeric promotion after a rebuild keeps both intents in one store" {
+  reserve_rebuild
+  promote
+  use_numeric
+  promote
+  run jq -e '.status == "promoted"' "$INTENT_STORE_DIR/intents/3.14/3.14-20261112-003.json"
+  assert_success
+  run jq -e '.status == "promoted"' "$INTENT_STORE_DIR/intents/3.14.1/3.14.1-20261112.json"
+  assert_success
+}

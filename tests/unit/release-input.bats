@@ -40,7 +40,7 @@ release_case() {
   local output_file="$BATS_TEST_TMPDIR/github-output"
   : > "$output_file"
 
-  run env -i \
+  run --separate-stderr env -i \
     PATH="$PATH" \
     HOME="$HOME" \
     GITHUB_OUTPUT="$output_file" \
@@ -60,7 +60,9 @@ release_case() {
   local line
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
-    assert_output --partial "$line"
+    if [[ "$stderr" != *"$line"* ]]; then
+      fail "stderr is missing: ${line}"
+    fi
   done <<< "$expected_error"
 
   while IFS= read -r line; do

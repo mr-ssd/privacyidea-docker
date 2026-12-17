@@ -666,7 +666,7 @@ Tests run through the pinned bats harness in `tools/bats/` (`manifest`, `run.sh`
 | Tier | Make target | Suites | Prerequisites |
 | --- | --- | --- | --- |
 | unit/host | `make test-unit` | `tests/unit/release-input.bats`, `release-promotion.bats`, `healthcheck-probe.bats`, `tests/test-release-refs.sh`, `tests/check-release-workflow-wiring.mjs` plus `test-wiring` | Bash, Git, jq, curl, Python 3, Node 22.24.0 with `npm ci --engine-strict --prefix tools/openspec`; no Docker daemon |
-| render | `make test-render` | `tests/render/compose-hardening.bats`, `compose-hardening-cases.bats` | Docker Compose 2.24+, Git, jq, Python 3; no image |
+| render | `make test-render` | `tests/test-compose-secrets.sh`, `tests/render/compose-hardening.bats`, `compose-hardening-cases.bats` | Bash, Docker Compose 2.24+, Git, jq, Python 3; no image |
 | structure | `make test-structure` | `structure-tests.yaml` via `container-structure-test` | `container-structure-test` and a built test image |
 | runtime | `make test-runtime` | `tests/runtime/compose-hardening.bats` plus the canary, web-audit-rotation, backup/restore, DB-URI and pi-cron scripts | Docker daemon, Compose 2.24+, jq, Python 3 and a built test image; MariaDB backup-only runs only on amd64 |
 | integration | `make test-integration` | `docker-compose-test.yml` (`run-tests.sh` + provisioned API script) | Docker daemon, Compose 2.24+, local SUT image and the digest-pinned `alpine` helper image; uses `--pull never`, so it never builds or pulls the SUT image |

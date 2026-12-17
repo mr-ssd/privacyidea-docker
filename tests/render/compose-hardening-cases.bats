@@ -11,6 +11,14 @@ ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
 HELPER="$ROOT/tests/helpers/compose.bash"
 PI_MAPPING='127.0.0.1:8080->8080/tcp'
 
+setup_file() {
+  require_tool bash
+  require_tool git
+  require_tool jq
+  require_tool python3
+  require_compose
+}
+
 setup() {
   require_tool bash
   require_tool git

@@ -239,9 +239,10 @@ jobs:
         run: npm audit --omit=dev --prefix tools/openspec
 
       - name: Validate change set
-        run: |
-          bash tools/openspec/run.sh validate --all --strict
-          bash tools/openspec/run.sh validate --archived
+        run: bash tools/openspec/run.sh validate --all --strict
+
+      - name: Validate archived changes
+        run: bash tools/openspec/run.sh validate --archived
 
       # The wrapper is what the declared checks run, so its fresh-install
       # branch needs coverage: copy the tracked toolchain to a tree with no

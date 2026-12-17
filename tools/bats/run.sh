@@ -113,11 +113,20 @@ import errno
 import hashlib
 import os
 import secrets
+import signal
 import stat
 import subprocess
 import sys
 
 cache_dir, project, tag, expected_digest, url, snapshot = sys.argv[1:7]
+
+
+def _interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGINT, _interrupted)
+signal.signal(signal.SIGTERM, _interrupted)
 final_name = f"{project}-{tag}.tar.gz"
 
 
@@ -249,6 +258,10 @@ try:
                 os.close(temp_fd)
             except OSError:
                 pass
+        try:
+            os.unlink(temp_name, dir_fd=dirfd)
+        except FileNotFoundError:
+            pass
 finally:
     os.close(dirfd)
 PY
@@ -315,7 +328,15 @@ quote_control_chars() {
 }
 
 has_control_chars() {
-  LC_ALL=C grep -qP '[\x00-\x1f\x7f]' <<<"$1"
+  local s="$1" i ch code
+  for ((i = 0; i < ${#s}; i++)); do
+    ch="${s:i:1}"
+    printf -v code '%d' "'$ch"
+    if ((code < 32 || code == 127)); then
+      return 0
+    fi
+  done
+  return 1
 }
 
 check_path_for_control_chars() {
@@ -368,4 +389,16 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   exit "$runner_status"
 fi
 
-exec "$BATS_BIN" "$@"
+local_args=()
+has_formatter=0
+for arg in "$@"; do
+  case "$arg" in
+    --formatter|-F|--formatter=*) has_formatter=1 ;;
+  esac
+done
+if [[ "$has_formatter" -eq 0 ]]; then
+  local_args+=(--formatter tap)
+fi
+runner_status=0
+"$BATS_BIN" ${local_args[@]+"${local_args[@]}"} "$@" || runner_status=$?
+exit "$runner_status"

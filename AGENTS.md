@@ -21,7 +21,7 @@ make restore         # scripts/restore.sh FILE=<archive>: install a verified arc
 make cleanup         # docker compose stop pi pi-cron pi-db, keeping volumes and secret files
 make test            # full serial suite: test-unit, test-render, test-structure, test-runtime, test-integration
 make test-unit       # no-Docker unit/host tier, including test-wiring
-make test-render     # Compose render tier
+make test-render     # Compose render tier (compose-secrets plus compose hardening suites)
 make test-structure  # container-structure-test against the test image
 make test-runtime    # built-image runtime tier
 make test-integration  # Compose integration against a local SUT image (--pull never)
@@ -103,7 +103,7 @@ secrets/                   generated, git-ignored dev secret files (0700 directo
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions (including the readiness probe and the `curl` it uses), bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     helpers/load.bash: ordered bats helper loading, require_tool/require_compose/require_image and owned listener lifecycle; helpers/compose.bash: shared compose-hardening predicates (check_inventory, check_render, check_health); unit/: bats suites release-input.bats (32 scenarios), release-promotion.bats (7), healthcheck-probe.bats (16); render/: compose-hardening.bats (34) and compose-hardening-cases.bats (46); runtime/compose-hardening.bats (6); legacy scripts still in the tree: test-release-refs.sh, test-compose-secrets.sh, test-db-uri-encoding.sh, test-pi-cron.sh, test-web-audit-rotation.sh, test-enckey-canary.sh, test-backup-restore.sh, integration-provisioned-api.sh; check-release-workflow-wiring.mjs: YAML wiring and refusal fixtures; tools/bats/: pinned bats-core/helper manifest, verified wrapper and report.py; tools/openspec/check-wiring.mjs: declared-check/CI wiring guard
+tests/                     helpers/load.bash: ordered bats helper loading, require_tool/require_compose/require_image and owned listener lifecycle; helpers/compose.bash: shared compose-hardening predicates (check_inventory, check_render, check_health); unit/: bats suites release-input.bats (32 scenarios), release-promotion.bats (8), healthcheck-probe.bats (16); render/: compose-hardening.bats (35) and compose-hardening-cases.bats (46); runtime/compose-hardening.bats (6); legacy scripts still in the tree: test-release-refs.sh, test-compose-secrets.sh, test-db-uri-encoding.sh, test-pi-cron.sh, test-web-audit-rotation.sh, test-enckey-canary.sh, test-backup-restore.sh, integration-provisioned-api.sh; check-release-workflow-wiring.mjs: YAML wiring and refusal fixtures; tools/bats/: pinned bats-core/helper manifest, verified wrapper and report.py; tools/openspec/check-wiring.mjs: declared-check/CI wiring guard
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41

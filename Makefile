@@ -16,6 +16,8 @@ SHELL := /bin/bash
 	test-wiring test-unit test-render test-structure test-runtime test-integration \
 	test-backup-restore-mariadb
 
+.NOTPARALLEL:
+
 ARCH := $(shell uname -m)
 TEST_TARGETS := test test-unit test-render test-structure test-runtime test-integration test-backup-restore-mariadb
 $(TEST_TARGETS): IMAGE = $(if $(CMDLINE_IMAGE),$(CMDLINE_IMAGE),privacyidea)
@@ -26,9 +28,9 @@ $(TEST_TARGETS): TEST_IMAGE := $(IMAGE):$(IMAGE_TAG)
 # the aggregate runtime target there, and an explicit request on another
 # architecture fails naming that prerequisite.
 ifeq ($(filter $(ARCH),x86_64 amd64),)
-TEST_RUNTIME_MARIADB :=
+TEST_RUNTIME_MARIADB_CMD = @:
 else
-TEST_RUNTIME_MARIADB := test-backup-restore-mariadb
+TEST_RUNTIME_MARIADB_CMD = IMAGE="$(TEST_IMAGE)" env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
 endif
 
 SECRET_IDS := pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password
@@ -244,14 +246,40 @@ cleanup: ## Stop the dev stack, keeping containers, volumes and secret files
 
 test-wiring: ## Run the declared checks/CI wiring guard
 	@set -euo pipefail
+	if ! command -v node >/dev/null 2>&1; then
+	  echo "[FAIL] test-wiring requires Node 22.24.0 or newer (node not found on PATH)" >&2
+	  exit 2
+	fi
+	node_version="$$(node --version)"
+	if ! [[ "$$node_version" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$$ ]]; then
+	  echo "[FAIL] test-wiring requires Node 22.24.0 or newer (could not parse $$node_version)" >&2
+	  exit 2
+	fi
+	if (( BASH_REMATCH[1] < 22 || (BASH_REMATCH[1] == 22 && BASH_REMATCH[2] < 24) )); then
+	  echo "[FAIL] test-wiring requires Node 22.24.0 or newer (observed $$node_version)" >&2
+	  exit 2
+	fi
 	if [ ! -d tools/openspec/node_modules ]; then
-	  echo "[FAIL] test-wiring requires Node 22.24.0 and tools/openspec/node_modules; run: npm ci --engine-strict --prefix tools/openspec" >&2
+	  echo "[FAIL] test-wiring requires tools/openspec/node_modules; run: npm ci --engine-strict --prefix tools/openspec" >&2
 	  exit 2
 	fi
 	node tools/openspec/check-wiring.mjs
 
 test-unit: test-wiring ## Run the no-Docker unit/host tier
 	@set -euo pipefail
+	if ! command -v node >/dev/null 2>&1; then
+	  echo "[FAIL] test-unit requires Node 22.24.0 or newer (node not found on PATH)" >&2
+	  exit 2
+	fi
+	node_version="$$(node --version)"
+	if ! [[ "$$node_version" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$$ ]]; then
+	  echo "[FAIL] test-unit requires Node 22.24.0 or newer (could not parse $$node_version)" >&2
+	  exit 2
+	fi
+	if (( BASH_REMATCH[1] < 22 || (BASH_REMATCH[1] == 22 && BASH_REMATCH[2] < 24) )); then
+	  echo "[FAIL] test-unit requires Node 22.24.0 or newer (observed $$node_version)" >&2
+	  exit 2
+	fi
 	if [ ! -d tools/openspec/node_modules ]; then
 	  echo "[FAIL] test-unit requires tools/openspec/node_modules; run: npm ci --engine-strict --prefix tools/openspec" >&2
 	  exit 2
@@ -264,6 +292,7 @@ test-unit: test-wiring ## Run the no-Docker unit/host tier
 
 test-render: ## Run the Compose render-only tier
 	@set -euo pipefail
+	bash tests/test-compose-secrets.sh
 	bash tools/bats/run.sh tests/render/compose-hardening.bats
 	bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
 
@@ -275,7 +304,7 @@ test-structure: ## Run container-structure-test against the test image
 	fi
 	container-structure-test test --image $(TEST_IMAGE) --config structure-tests.yaml
 
-test-runtime: $(TEST_RUNTIME_MARIADB) ## Run the built-image runtime tier
+test-runtime: ## Run the built-image runtime tier
 	@set -euo pipefail
 	if ! command -v docker >/dev/null 2>&1; then
 	  echo "[FAIL] test-runtime requires docker" >&2
@@ -295,6 +324,7 @@ test-runtime: $(TEST_RUNTIME_MARIADB) ## Run the built-image runtime tier
 	IMAGE="$(TEST_IMAGE)" bash tests/test-web-audit-rotation.sh
 	IMAGE="$(TEST_IMAGE)" bash tests/test-backup-restore.sh
 	IMAGE="$(TEST_IMAGE)" bash tests/test-pi-cron.sh
+	$(TEST_RUNTIME_MARIADB_CMD)
 
 test-backup-restore-mariadb: ## Run the amd64-only MariaDB backup-only check
 	@set -euo pipefail
@@ -305,6 +335,18 @@ test-backup-restore-mariadb: ## Run the amd64-only MariaDB backup-only check
 	    exit 2
 	    ;;
 	esac
+	if ! command -v docker >/dev/null 2>&1; then
+	  echo "[FAIL] backup-restore-mariadb requires docker" >&2
+	  exit 2
+	fi
+	if ! docker info >/dev/null 2>&1; then
+	  echo "[FAIL] backup-restore-mariadb requires a reachable Docker daemon" >&2
+	  exit 2
+	fi
+	if ! docker image inspect "$(TEST_IMAGE)" >/dev/null 2>&1; then
+	  echo "[FAIL] backup-restore-mariadb requires local image '$(TEST_IMAGE)'; build it first: make build IMAGE=$(IMAGE) IMAGE_TAG=$(IMAGE_TAG)" >&2
+	  exit 2
+	fi
 	IMAGE="$(TEST_IMAGE)" env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
 
 test-integration: ## Run the Compose integration tier against a local SUT image
