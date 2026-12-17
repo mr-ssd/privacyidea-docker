@@ -156,4 +156,48 @@ export BATS_LIB_PATH="$WORKDIR"
 BATS_BIN="${EXTRACTED[bats-core]}/bin/bats"
 [[ -x "$BATS_BIN" ]] || die "pinned bats-core binary missing or not executable: $BATS_BIN"
 
+# --- 5. Refuse control characters in any suite/helper path before discovery -
+#
+# Bats miscounts declarations when a suite or helper path contains a control
+# character (observed: a CR/LF/tab path reports "Executed 0 instead of
+# expected N tests"). Refuse such paths ourselves, before bats ever sees
+# them, with the offending path quoted so the control bytes cannot corrupt
+# this diagnostic either.
+
+quote_control_chars() {
+  local s="$1" out="" i ch code
+  for ((i = 0; i < ${#s}; i++)); do
+    ch="${s:i:1}"
+    printf -v code '%d' "'$ch"
+    if ((code < 32 || code == 127)); then
+      out+="$(printf '\\x%02x' "$code")"
+    else
+      out+="$ch"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+has_control_chars() {
+  LC_ALL=C grep -qP '[\x00-\x1f\x7f]' <<<"$1"
+}
+
+check_path_for_control_chars() {
+  local path="$1"
+  if has_control_chars "$path"; then
+    die "refusing suite/helper path containing a control character: \"$(quote_control_chars "$path")\""
+  fi
+}
+
+for arg in "$@"; do
+  [[ "$arg" == -* ]] && continue
+  [[ -e "$arg" ]] || continue
+  check_path_for_control_chars "$arg"
+  if [[ -d "$arg" ]]; then
+    while IFS= read -r -d '' found; do
+      check_path_for_control_chars "$found"
+    done < <(find "$arg" -print0)
+  fi
+done
+
 exec "$BATS_BIN" "$@"
