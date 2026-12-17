@@ -29,10 +29,10 @@ Every pull request SHALL run secret-free Hadolint and ShellCheck at error level,
 
 #### Scenario: Workflow wiring is checked
 - **WHEN** the wiring guard reads release workflow YAML
-- **THEN** it verifies dispatch defaults and options, validation input bindings, route/identity/requirements-ref propagation and every direct job dependency supplying outputs or results consumed by a checked condition or binding (`reserve`→`validate`, `build`→`validate` and `reserve`, `test`→`validate` and `build`, `publish`→`validate`, `reserve`, `build` and `test`, and `publish-edge`→`validate`, `build` and `test`), each reserve and promote step's own environment, and the numeric-only release condition without executing workflow content
+- **THEN** it verifies dispatch defaults and options, validation input bindings, route/identity/requirements-ref propagation and every direct job dependency supplying outputs or results read by the consuming job (`reserve`→`validate`, `build`→`validate` and `reserve`, `test`→`validate` and `build`, `publish`→`validate`, `reserve`, `build` and `test`, and `publish-edge`→`validate`, `build` and `test`), each reserve and promote step's own environment, and the numeric-only release condition without executing workflow content
 
 #### Scenario: Workflow wiring fails closed
-- **WHEN** YAML is unreadable, invalid or ambiguous, the parser is missing, a required binding moves, or any direct job dependency supplying a checked condition or binding, feeder source, feeder filter or release condition is removed
+- **WHEN** YAML is unreadable, invalid or ambiguous, the parser is missing, a required binding moves, or any direct job dependency supplying an output or result read by the consuming job, feeder source, feeder filter or release condition is removed
 - **THEN** the wiring check exits nonzero and, for a removed direct dependency, identifies the missing consumer and producer
 
 #### Scenario: Release-ref suite covers callers
