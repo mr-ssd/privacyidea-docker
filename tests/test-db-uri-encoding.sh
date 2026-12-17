@@ -1,5 +1,7 @@
 #!/bin/bash
-# Regression test for PI_DB_PASSWORD encoding in configure_privacyidea.sh.
+# Built-image contract mirror for PI_DB_PASSWORD encoding.
+# The test duplicates the encoding and URI construction, so production changes
+# in configure_privacyidea.sh can drift from this mirror.
 #
 # Contract: PI_DB_PASSWORD is the plain password and must not be pre-encoded by the
 # user. configure_privacyidea.sh percent-encodes it exactly once with

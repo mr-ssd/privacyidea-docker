@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Fail-closed regression cases for `tests/test-compose-hardening.sh`, run by the
-# `Compose hardening contract` CI job after the check itself.
+# Fail-closed regression cases for `tests/test-compose-hardening.sh`, declared as
+# `compose-hardening-cases` and run by the `Compose hardening cases` CI job.
 #
 # Each case copies the two operator compose files and the check into a throwaway
 # git repository, mutates one thing, and requires the check to exit non-zero with

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Regression check for the compose hardening contract, declared in
-# openspec/config.yaml as `checks: compose-hardening` and run by pull-request CI.
+# openspec/config.yaml as `compose-hardening-render` and `compose-hardening-image`.
 #
 # It inventories every tracked YAML file whose basename contains `compose`, and
 # requires the two operator-facing stacks. Each is rendered with a scrubbed
