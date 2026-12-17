@@ -68,6 +68,8 @@ if _log:
                 if any(str(part).endswith("/audit_rotation.py") for part in parts):
                     with open(_log, "a", encoding="utf-8") as handle:
                         handle.write("launch\n")
+                    if _log.endswith("-loaded-override"):
+                        print("[audit-test] rotation launch", flush=True)
             except Exception:
                 pass
             super().__init__(args, *positional, **keyword)
@@ -149,7 +151,7 @@ def attempt(settings, args, expectation):
     data = r.payload(settings, args)
     fd = r.lock()
     try:
-        owner = r.Rotation(SimpleNamespace(alive=True), data, 1, 0, fd)
+        owner = r.Rotation(SimpleNamespace(alive=True), data, 60, 0, fd)
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
             owner.run()
@@ -219,9 +221,24 @@ for module,reader,raw,flag,allowed,error in [
 print("PASS (thresholds, age, non-creating inspection, unavailable and blocked databases, real writer construction)")
 PYTEST
 
+first_audit_outcome_ok() {
+    # The recorder and outcome share the worker's output stream. Stop at the
+    # first outcome so a later slot cannot rescue or invalidate the first.
+    awk -v deleted="$1" '
+        /^\[audit-test\] rotation launch$/ { launches++ }
+        /^\[pi-cron\] task=audit outcome=/ {
+            passed = (launches == 1 &&
+                      /^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=[0-9]+$/ &&
+                      $NF == "rows_deleted=" deleted)
+            exit
+        }
+        END { exit !passed }
+    ' "$2"
+}
+
 for scenario in loaded-override environment-only; do
     fixture seed
-    args=(-e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=5 -e PI_CRON_AUDIT_LOWWATERMARK=2)
+    args=(-e PI_CRON_AUDIT_INTERVAL=5s -e PI_CRON_AUDIT_HIGHWATERMARK=5 -e PI_CRON_AUDIT_LOWWATERMARK=2)
     if [[ $scenario == loaded-override ]]; then
         args+=(-v "$scratch/override:/opt/templates/pi-config.template:ro")
         expected="12 2"
@@ -231,21 +248,25 @@ for scenario in loaded-override environment-only; do
         expected="2 8"
         deleted=10
     fi
+    outcome_pattern="^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=$deleted$"
+    if [[ $scenario == loaded-override ]]; then
+        outcome_pattern='^\[pi-cron\] task=audit outcome='
+    fi
     start_web "${args[@]}"
     for ((i=0;i<100;i++)); do
         if dk logs "$web" > "$scratch/web.log" 2>&1 &&
-            grep -Eq "^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=$deleted$" "$scratch/web.log"; then
+            grep -Eq "$outcome_pattern" "$scratch/web.log"; then
             break
         fi
         sleep 1
     done
-    (( i < 100 )) || fail "missing audit result with rows_deleted=$deleted"
+    (( i < 100 )) || fail "missing expected audit outcome"
+    if [[ $scenario == loaded-override ]]; then
+        first_audit_outcome_ok "$deleted" "$scratch/web.log" ||
+            fail "expected one launch and a successful first outcome with rows_deleted=$deleted"
+    fi
     actual=$(fixture count)
     [[ $actual == "$expected" ]] || fail "expected main/destination counts $expected, got $actual"
-    if [[ $scenario == loaded-override ]]; then
-        launches=$(launch_count "$scenario")
-        [[ $launches -eq 1 ]] || fail "synchronous launch recorder recorded ${launches} attempts in the enabled control"
-    fi
     echo "PASS ($scenario): main/destination $actual, deleted $deleted"
     stop_web
 done
@@ -256,7 +277,7 @@ sql=privacyidea.lib.auditmodules.sqlaudit
 unique_user="rotation-probe-${prefix}"
 start_web -e PI_AUDIT_MODULE=privacyidea.lib.auditmodules.containeraudit \
     -e PI_AUDIT_CONTAINER_READ="$sql" -e PI_AUDIT_CONTAINER_WRITE="$sql," \
-    -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+    -e PI_CRON_AUDIT_INTERVAL=5s -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
 no_rotation_child
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
@@ -288,7 +309,7 @@ assert len(new) == 1, new
 assert new[0][1] == "POST /auth" and new[0][2] == unique_user and new[0][3] == 1, new
 assert db.execute("SELECT count(*) FROM pidea_audit WHERE action='rotation-fixture'").fetchone() == (12,)
 PY
-sleep 62
+sleep 8
 no_rotation_child
 dk exec -i "$web" /opt/privacyidea/bin/python - <<'PY'
 import sqlite3
@@ -349,7 +370,7 @@ echo "PASS ($scenario): 8 workers emitted 8 refusal pairs, no lock/timer/child, 
 
 scenario=mariadb-raw-env-refusal
 web_volume="$volume_mariadb"
-start_web "${mariadb_args[@]}" -e GUNICORN_WEB_CONCURRENCY=1 -e PI_AUDIT_SQL_URI="sqlite:////data/privacyidea/raw-env.db" -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+start_web "${mariadb_args[@]}" -e GUNICORN_WEB_CONCURRENCY=1 -e PI_AUDIT_SQL_URI="sqlite:////data/privacyidea/raw-env.db" -e PI_CRON_AUDIT_INTERVAL=5s -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
 cat > "$scratch/expected.log" <<'LOG'
@@ -374,8 +395,8 @@ cp "$scratch/template.base" "$scratch/override-mariadb-external"
 printf 'PI_AUDIT_SQL_URI = "mariadb+pymysql://privacyidea:%s@%s:3306/auditdb"\n' "$db_password" "$db_name" >> "$scratch/override-mariadb-external"
 chmod 644 "$scratch/override-mariadb-external"
 start_web -e GUNICORN_WEB_CONCURRENCY=1 -v "$scratch/override-mariadb-external:/opt/templates/pi-config.template:ro" \
-    -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
-sleep 65
+    -e PI_CRON_AUDIT_INTERVAL=5s -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+sleep 8
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
 cat > "$scratch/expected-external-mariadb.log" <<'LOG'
@@ -415,7 +436,7 @@ start_web -e GUNICORN_WEB_CONCURRENCY=1 -e PI_DB_VENDOR=mariadb -e PI_DB_NAME=pr
     -e PI_DB_HOST="$db_name" -e PI_DB_USER=privacyidea -e PI_DB_PASSWORD="$db_password" \
     -e PI_ADMIN_USER=admin -e PI_ADMIN_PASSWORD="$admin_password" \
     -v "$scratch/override-sqlite:/opt/templates/pi-config.template:ro" \
-    -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
+    -e PI_CRON_AUDIT_INTERVAL=5s -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
 for ((i=0;i<100;i++)); do
     dk logs "$web" > "$scratch/web.log" 2>&1
     if grep -Eq '^\[pi-cron\] task=audit outcome=ok rc=0 duration_ms=[0-9]+ rows_deleted=7$' "$scratch/web.log"; then break; fi
@@ -423,7 +444,7 @@ for ((i=0;i<100;i++)); do
 done
 (( i < 100 )) || fail "file-backed SQLite override with MariaDB main did not report rows_deleted=7"
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
-[[ $(grep -Fxc '[pi-cron] start timezone=UTC audit=enabled/every:1m' "$scratch/rotation.log") == 1 ]] || fail "MariaDB main SQLite override did not emit one enabled start line"
+[[ $(grep -Fxc '[pi-cron] start timezone=UTC audit=enabled/every:5s' "$scratch/rotation.log") == 1 ]] || fail "MariaDB main SQLite override did not emit one enabled start line"
 [[ $(dk exec -i "$web" /opt/privacyidea/bin/python -c "import sqlite3;print(sqlite3.connect('/data/privacyidea/destination.db').execute('select count(*) from pidea_audit').fetchone()[0])") == 5 ]] || fail "SQLite destination did not fall 12 -> 5"
 [[ $(mariadb_scalar "SELECT COUNT(*) FROM probe_pri3.pidea_audit") == 0 ]] || fail "MariaDB main audit table changed"
 [[ $(dk exec "$web" sh -c 'test -e /data/privacyidea/.pi_audit_rotation.lock && echo yes || echo no') == yes ]] || fail "accepted SQLite override did not take the rotation lock"
@@ -435,7 +456,7 @@ echo "PASS ($scenario): MariaDB main + SQLite override rotated 12 -> 5, main unt
 
 scenario=sqlite-default-control
 fixture seed
-start_web -e GUNICORN_WEB_CONCURRENCY=1 -e PI_CRON_AUDIT_INTERVAL=1m \
+start_web -e GUNICORN_WEB_CONCURRENCY=1 -e PI_CRON_AUDIT_INTERVAL=5s \
     -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
 for ((i=0;i<100;i++)); do
     dk logs "$web" > "$scratch/web.log" 2>&1
@@ -446,7 +467,7 @@ done
 [[ $(fixture count) == '5 8' ]] || fail "SQLite default control did not take main 12 -> 5"
 dk logs "$web" > "$scratch/web.log" 2>&1
 grep '^\[pi-cron\]' "$scratch/web.log" > "$scratch/rotation.log"
-[[ $(grep -Fxc '[pi-cron] start timezone=UTC audit=enabled/every:1m' "$scratch/rotation.log") == 1 ]] || fail "SQLite default control did not emit one enabled start line"
+[[ $(grep -Fxc '[pi-cron] start timezone=UTC audit=enabled/every:5s' "$scratch/rotation.log") == 1 ]] || fail "SQLite default control did not emit one enabled start line"
 [[ $(dk exec "$web" curl -sS -o /dev/null -w '%{http_code}' http://localhost:8080/healthz/readyz) == 200 ]] || fail "SQLite default control lost HTTP readiness"
 stop_web
 echo "PASS ($scenario): SQLite default control rotated 12 -> 5"
@@ -457,7 +478,7 @@ for case in missing relative memory closed-port invalid-rotate invalid-watermark
     clear_rotation_lock
     cp "$scratch/template.base" "$scratch/override-$case"
     expected_refusal='[pi-cron] audit refused: unsafe destination or engine options'
-    args=(-e GUNICORN_WEB_CONCURRENCY=1 -e PI_CRON_AUDIT_INTERVAL=1m)
+    args=(-e GUNICORN_WEB_CONCURRENCY=1 -e PI_CRON_AUDIT_INTERVAL=5s)
     case "$case" in
         missing)
             printf 'PI_AUDIT_SQL_URI = "sqlite:////data/privacyidea/missing.db"\n' >> "$scratch/override-$case"
@@ -595,14 +616,29 @@ with tempfile.TemporaryDirectory() as tmp:
         assert not hasattr(worker,"audit_rotation")
         assert lines == ["[pi-cron] "+r.DISABLED,
                          "[pi-cron] task=audit outcome=nothing-to-rotate rc=na duration_ms=0 rows_deleted=0"]
-    for settings, text, warning in [
-        ({"PI_CRON_AUDIT_HOUR":"0"},"daily@00:00Z",None),
-        ({"PI_CRON_AUDIT_HOUR":"99"},"daily@02:00Z","invalid PI_CRON_AUDIT_HOUR; using 2"),
-        ({"PI_CRON_AUDIT_INTERVAL":"","PI_CRON_AUDIT_HOUR":"7"},"daily@02:00Z","invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z"),
-        ({"PI_CRON_AUDIT_INTERVAL":"6h","PI_CRON_AUDIT_HOUR":"7"},"every:360m","PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR"),
+    for settings, text, warnings in [
+        ({"PI_CRON_AUDIT_HOUR":"0"},"daily@00:00Z",[]),
+        ({"PI_CRON_AUDIT_HOUR":"99"},"daily@02:00Z",["invalid PI_CRON_AUDIT_HOUR; using 2"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"","PI_CRON_AUDIT_HOUR":"7"},"daily@02:00Z",["invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"5s"},"every:5s",["PI_CRON_AUDIT_INTERVAL under 60s; production deployments should use at least 1m"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"5"},"every:5m",[]),
+        ({"PI_CRON_AUDIT_INTERVAL":"5m"},"every:5m",[]),
+        ({"PI_CRON_AUDIT_INTERVAL":"90s"},"every:90s",[]),
+        ({"PI_CRON_AUDIT_INTERVAL":"60s"},"every:1m",[]),
+        ({"PI_CRON_AUDIT_INTERVAL":"6h"},"every:360m",[]),
+        ({"PI_CRON_AUDIT_INTERVAL":"5s","PI_CRON_AUDIT_HOUR":"7"},"every:5s",["PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR","PI_CRON_AUDIT_INTERVAL under 60s; production deployments should use at least 1m"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"5","PI_CRON_AUDIT_HOUR":"7"},"every:5m",["PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"5m","PI_CRON_AUDIT_HOUR":"7"},"every:5m",["PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"90s","PI_CRON_AUDIT_HOUR":"7"},"every:90s",["PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"60s","PI_CRON_AUDIT_HOUR":"7"},"every:1m",["PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"6h","PI_CRON_AUDIT_HOUR":"7"},"every:360m",["PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"0s","PI_CRON_AUDIT_HOUR":"7"},"daily@02:00Z",["invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"1.5s","PI_CRON_AUDIT_HOUR":"7"},"daily@02:00Z",["invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"not-a-duration","PI_CRON_AUDIT_HOUR":"7"},"daily@02:00Z",["invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z"]),
+        ({"PI_CRON_AUDIT_INTERVAL":"316224001s","PI_CRON_AUDIT_HOUR":"7"},"daily@02:00Z",["invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z"]),
     ]:
         worker,lines = startup(config,dict(env,**settings))
-        expected = ["[pi-cron] warning: "+warning] if warning else []
+        expected = ["[pi-cron] warning: "+warning for warning in warnings]
         assert lines == expected + ["[pi-cron] start timezone=UTC audit=enabled/"+text]
         hooks.worker_exit(None,worker)
     lock = path / ".pi_audit_rotation.lock"
@@ -631,7 +667,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert lines == ["[pi-cron] start timezone=UTC audit=enabled/daily@02:00Z"]
     foreign = SimpleNamespace(pid=0, audit_rotation=owner.audit_rotation)
     hooks.worker_exit(None,foreign)
-    loser,lines = startup(config,env)
+    loser,lines = startup(config,dict(env,PI_CRON_AUDIT_INTERVAL="5s"))
     assert lines == ["[pi-cron] audit refused: another worker holds rotation","[pi-cron] "+r.DISABLED]
     hooks.worker_exit(None,owner)
     with lock.open() as stream:
@@ -729,7 +765,7 @@ with tempfile.TemporaryDirectory() as tmp:
     fd = os.open(os.devnull, os.O_RDONLY)
     try:
         with patch.object(r.subprocess, "Popen", FakePopen), contextlib.redirect_stdout(io.StringIO()):
-            r.Rotation(SimpleNamespace(alive=True), data, 1, 0, fd).run()
+            r.Rotation(SimpleNamespace(alive=True), data, 60, 0, fd).run()
     finally:
         os.close(fd)
     assert captured["env"] == {} and captured["pass_fds"] == (fd,), captured
@@ -756,13 +792,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 self.flag = True
             return self.flag
     class Probe(r.Rotation):
-        def __init__(self, hour, wall, steps, minutes=0):
+        def __init__(self, hour, wall, steps, seconds=0):
             self.worker = SimpleNamespace(alive=True)
-            self.minutes = minutes
+            self.interval = seconds
             self.hour = hour
             self.wall = wall
             self.mono_value = 0.0
             self.runs = []
+            self.run_times = []
             self.stop = FakeStop(self, steps)
         def now_utc(self):
             return self.wall
@@ -770,6 +807,7 @@ with tempfile.TemporaryDirectory() as tmp:
             return self.mono_value
         def run(self):
             self.runs.append(self.wall)
+            self.run_times.append(self.mono_value)
     start_wall = datetime.datetime(2026,1,1,1,0,tzinfo=datetime.timezone.utc)
     forward = Probe(2, start_wall, [(3600,0,False),(0,0,True)])
     forward.timer()
@@ -780,9 +818,21 @@ with tempfile.TemporaryDirectory() as tmp:
     coalesced = Probe(2, start_wall, [(3*86400+2*3600,0,False),(0,0,True)])
     coalesced.timer()
     assert len(coalesced.runs) == 1 and coalesced.runs[0].day == 4, coalesced.runs
-    interval_probe = Probe(0, start_wall, [(3600,0,False),(0,60,False),(0,0,True)], minutes=1)
+    interval_probe = Probe(0, start_wall, [(3600,0,False),(0,60,False),(0,0,True)], seconds=60)
     interval_probe.timer()
-    assert len(interval_probe.runs) == 1, interval_probe.runs
+    assert interval_probe.run_times == [60], interval_probe.run_times
+    seconds_probe = Probe(0, start_wall, [
+        (86400, 4, False), (0, 1, False),
+        (-172800, 4, False), (0, 1, False),
+        (0, 0, True),
+    ], seconds=5)
+    seconds_probe.timer()
+    assert seconds_probe.run_times == [5, 10], seconds_probe.run_times
+    with patch.dict(os.environ, {"PI_CRON_AUDIT_INTERVAL": "90s"}, clear=True):
+        seconds, hour = r.schedule()
+    no_hour_probe = Probe(hour, start_wall, [(3600,89,False),(0,1,False),(0,0,True)], seconds=seconds)
+    no_hour_probe.timer()
+    assert no_hour_probe.run_times == [90], no_hour_probe.run_times
 print("PASS (configuration, SQLite identity and lock validation)")
 PY
 
@@ -790,11 +840,11 @@ PY
 # A count strictly between the seed and low watermark proves a committed batch.
 wait_partial() {
     local limit=${1:-4000}
-    for ((i=0;i<120;i++)); do
+    for ((i=0;i<400;i++)); do
         count=$(dk exec "$web" /opt/privacyidea/bin/python -c \
           'import sqlite3; print(sqlite3.connect("file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro", uri=True).execute("select count(*) from pidea_audit").fetchone()[0])')
         if ((count > 10 && count < limit)); then return; fi
-        sleep 0.2
+        sleep 0.1
     done
     fail "rotation did not commit a partial batch"
 }
@@ -811,17 +861,27 @@ wait_line() {
 
 scenario=worker-ownership
 fixture seed
-start_web -e GUNICORN_WEB_CONCURRENCY=2 -e PI_CRON_AUDIT_INTERVAL=1m \
+start_web -e GUNICORN_WEB_CONCURRENCY=2 -e PI_CRON_AUDIT_INTERVAL=5s \
     -e PI_AUDIT_MODULE=privacyidea.lib.auditmodules.containeraudit \
     -e PI_AUDIT_CONTAINER_READ="$sql" -e PI_AUDIT_CONTAINER_WRITE="$sql" \
     -e PI_CRON_AUDIT_HIGHWATERMARK=10 -e PI_CRON_AUDIT_LOWWATERMARK=5
 wait_line 'audit refused: another worker holds rotation' 20
 dk run -d --name "$prefix-peer" -v "$volume:/data/privacyidea" \
     -e PI_SECRET_KEY=web-audit-test -e PI_PEPPER=web-audit-test -e GUNICORN_WEB_CONCURRENCY=1 \
-    -e PI_CRON_AUDIT_INTERVAL=1m "$image" >/dev/null
+    -e PI_CRON_AUDIT_INTERVAL=5s "$image" >/dev/null
 wait_line 'task=audit outcome=ok rc=0 .*rows_deleted=7$' 100
 [[ $(fixture count) == '5 8' ]] || fail "expected seven main database deletions"
-dk logs "$prefix-peer" > "$scratch/peer.log" 2>&1
+peer_ready=0
+for ((n=0;n<30;n++)); do
+    dk logs "$prefix-peer" > "$scratch/peer.log" 2>&1
+    if dk exec "$prefix-peer" curl -fsS http://localhost:8080/healthz/readyz >/dev/null 2>&1 &&
+        grep -q 'audit refused: another worker holds rotation' "$scratch/peer.log"; then
+        peer_ready=1
+        break
+    fi
+    sleep 1
+done
+(( peer_ready == 1 )) || fail "peer did not become ready and refuse rotation"
 grep -q 'audit refused: another worker holds rotation' "$scratch/peer.log" || fail "peer did not refuse"
 ! grep -q 'task=audit outcome=' "$scratch/peer.log" || fail "peer ran a rotation"
 dk exec "$prefix-peer" curl -fsS http://localhost:8080/healthz/readyz >/dev/null || fail "peer unavailable"
@@ -832,16 +892,19 @@ import signal
 holders = []
 for proc in Path("/proc").glob("[0-9]*"):
     try:
-        if any(os.readlink(fd) == "/data/privacyidea/.pi_audit_rotation.lock" for fd in (proc/"fd").iterdir()):
-            holders.append(int(proc.name))
-    except (PermissionError, FileNotFoundError):
+        if not any(os.readlink(fd) == "/data/privacyidea/.pi_audit_rotation.lock" for fd in (proc/"fd").iterdir()):
+            continue
+        if b"/opt/privacyidea/audit_rotation.py" in (proc/"cmdline").read_bytes():
+            continue
+        holders.append(int(proc.name))
+    except (PermissionError, FileNotFoundError, ProcessLookupError):
         continue
-assert len(holders) == 1
+assert len(holders) == 1, holders
 os.kill(holders[0],signal.SIGTERM)
 PYOWNER
 for ((i=0;i<30;i++)); do
     dk logs "$web" > "$scratch/web.log" 2>&1
-    if [[ $(grep -c 'audit=enabled/every:1m' "$scratch/web.log") == 2 ]]; then break; fi
+    if [[ $(grep -c 'audit=enabled/every:5s' "$scratch/web.log") == 2 ]]; then break; fi
     sleep 1
 done
 ((i < 30)) || fail "replacement did not acquire the lock after clean worker exit"
@@ -849,25 +912,99 @@ dk rm -f "$prefix-peer" >/dev/null
 stop_web
 echo "PASS ($scenario): one owner across workers and replicas, clean takeover"
 
+# Load a test-only post-commit pause in the audit child. A .pth file also
+# reaches the real child when launched with its intentionally empty environment.
+site_packages=$(dk run --rm --entrypoint /opt/privacyidea/bin/python "$image" \
+    -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+cat > "$scratch/lifecycle.pth" <<'PTH'
+/audit-fixture
+import sys; sys.argv and sys.argv[0] == "/opt/privacyidea/audit_rotation.py" and __import__("audit_lifecycle_gate")
+PTH
+cat > "$scratch/audit_lifecycle_gate.py" <<'PYGATE'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import time
+
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+
+fixture = Path("/audit-fixture")
+target = int((fixture / "pause-at").read_text())
+destination = "file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro"
+
+
+@event.listens_for(Session, "after_commit")
+def pause_after_batch(_session):
+    with closing(sqlite3.connect(destination, uri=True)) as db:
+        count = db.execute("SELECT count(*) FROM pidea_audit").fetchone()[0]
+    if count != target:
+        return
+
+    Path(f"/data/privacyidea/.rotation-paused-{target}").touch()
+    deadline = time.monotonic() + 30
+    while not (fixture / "resume").exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("audit lifecycle fixture was not released")
+        time.sleep(0.02)
+PYGATE
+chmod 644 "$scratch/lifecycle.pth"
+
+wait_paused_batch() {
+    dk exec -i "$web" /opt/privacyidea/bin/python - "$1" "$2" <<'PYPAUSE'
+from pathlib import Path
+import sqlite3
+import sys
+import time
+
+target, limit = map(int, sys.argv[1:])
+ready = Path(f"/data/privacyidea/.rotation-paused-{target}")
+deadline = time.monotonic() + 25
+while not ready.exists():
+    if time.monotonic() >= deadline:
+        raise AssertionError("rotation did not pause after a committed batch")
+    time.sleep(0.02)
+
+with sqlite3.connect("file:/data/privacyidea/destination-SYNTHETIC-URI-MARKER.db?mode=ro", uri=True) as db:
+    count = db.execute("SELECT count(*) FROM pidea_audit").fetchone()[0]
+assert count == target and 10 < count < limit, (count, target, limit)
+PYPAUSE
+}
+
 for scenario in drain docker-grace gunicorn-grace kill-child timeout kill-owner; do
     seed=4000
     high=3990
     task_timeout=120
     graceful=90
+    stop_grace=120
+    stop_outer=135
     case "$scenario" in
-        gunicorn-grace) graceful=2; seed=6000 ;;
-        kill-child) high=3000 ;;
-        timeout) seed=8000; high=7900; task_timeout=3 ;;
-        kill-owner) seed=20000; task_timeout=5 ;;
+        drain) seed=400; high=390; task_timeout=30; graceful=5; stop_grace=10; stop_outer=20 ;;
+        docker-grace) seed=1200; high=1190; graceful=5; stop_grace=1; stop_outer=20 ;;
+        gunicorn-grace) seed=1500; high=1490; graceful=2; stop_grace=10; stop_outer=20 ;;
+        kill-child) seed=600; high=100; task_timeout=30 ;;
+        timeout) seed=1200; high=1100; task_timeout=3 ;;
+        kill-owner) seed=3000; high=100; task_timeout=5 ;;
     esac
+    gate_args=()
+    if [[ $scenario == drain || $scenario == gunicorn-grace ]]; then
+        gate="$scratch/$scenario"
+        mkdir -m 755 "$gate"
+        # For drain, leave only ten rows to delete once shutdown is underway.
+        # For forced shutdown, hold immediately after the first committed row.
+        pause_at=20
+        [[ $scenario == drain ]] || pause_at=$(( seed - 1 ))
+        printf '%s\n' "$pause_at" > "$gate/pause-at"
+        cp "$scratch/audit_lifecycle_gate.py" "$gate/"
+        chmod 644 "$gate/pause-at" "$gate/audit_lifecycle_gate.py"
+        gate_args=(-v "$gate:/audit-fixture:ro" -v "$scratch/lifecycle.pth:$site_packages/audit-lifecycle.pth:ro")
+    fi
     fixture seed "$seed"
-    start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" \
+    start_web -v "$scratch/override:/opt/templates/pi-config.template:ro" "${gate_args[@]}" \
         -e GUNICORN_GRACEFUL_TIMEOUT="$graceful" -e PI_CRON_TASK_TIMEOUT="$task_timeout" \
-        -e PI_CRON_AUDIT_INTERVAL=1m -e PI_CRON_AUDIT_HIGHWATERMARK="$high" \
+        -e PI_CRON_AUDIT_INTERVAL=10s -e PI_CRON_AUDIT_HIGHWATERMARK="$high" \
         -e PI_CRON_AUDIT_LOWWATERMARK=10 -e PI_CRON_AUDIT_CHUNKSIZE=1
-    wait_line 'audit=enabled/every:1m' 15
-    # The first occurrence is due a full minute after the owner starts.
-    sleep 45
+    wait_line 'audit=enabled/every:10s' 15
     if [[ $scenario == kill-child || $scenario == kill-owner ]]; then
         # Detect the first committed batch and signal the target process in one
         # container exec, so a fast rotation cannot finish in between. The
@@ -957,13 +1094,31 @@ else:
     assert stopped <= child_deadline + 1.5, (stopped, child_deadline)
 PYWAITKILL
     else
-        wait_partial "$seed"
+        partial_limit=$seed
+        [[ $scenario != drain ]] || partial_limit=$(( seed / 2 + 1 ))
+        if (( ${#gate_args[@]} )); then
+            wait_paused_batch "$pause_at" "$partial_limit" || fail "rotation did not pause with a partial batch"
+        else
+            wait_partial "$partial_limit"
+        fi
     fi
     if [[ $scenario == drain || $scenario == *-grace ]]; then
-        grace=120
-        [[ $scenario != docker-grace ]] || grace=1
         stop_started_ms=$(date +%s%3N)
-        timeout 135 docker stop -t "$grace" "$web" >/dev/null
+        if [[ $scenario == drain ]]; then
+            timeout "$stop_outer" docker stop -t "$stop_grace" "$web" >/dev/null &
+            stop_pid=$!
+            # Release only once the worker acknowledges an unfinished task.
+            # Always collect docker stop before reporting a failed handshake.
+            announced=0
+            if (wait_line 'stopping: task=audit unfinished' 4); then
+                touch "$gate/resume"
+                announced=1
+            fi
+            wait "$stop_pid"
+            (( announced )) || fail "drain did not reach the shutdown wait"
+        else
+            timeout "$stop_outer" docker stop -t "$stop_grace" "$web" >/dev/null
+        fi
         stop_elapsed_ms=$(( $(date +%s%3N) - stop_started_ms ))
         code=$(dk inspect -f '{{.State.ExitCode}}' "$web")
         expected=0
@@ -971,7 +1126,7 @@ PYWAITKILL
         [[ $code == "$expected" ]] || fail "expected container exit $expected, observed $code"
         wait_line 'stopping: task=audit unfinished' 3
         if [[ $scenario == drain ]]; then
-            wait_line 'task=audit outcome=ok rc=0 .*rows_deleted=3990$' 3
+            wait_line 'task=audit outcome=ok rc=0 .*rows_deleted=390$' 3
             [[ $(fixture count) == '12 10' ]] || fail "drained rotation left unexpected counts"
         else
             ! grep -q 'task=audit outcome=' "$scratch/web.log" || fail "forced stop reported completion"
@@ -1000,7 +1155,7 @@ PYFREE
             kill-owner)
                 wait_line 'audit refused: another worker holds rotation' 15
                 wait_line 'start timezone=UTC audit=disabled' 5
-                sleep $(( 60 - $(date +%s) % 60 + 3 ))
+                sleep 12
                 dk logs "$web" > "$scratch/web.log" 2>&1
                 ! grep -q 'task=audit outcome=' "$scratch/web.log" \
                     || fail "the refused replacement promoted after the lock was freed"
@@ -1008,16 +1163,16 @@ PYFREE
         esac
         if [[ $scenario == kill-child || $scenario == timeout ]]; then
             read -r _ remaining <<< "$(fixture count)"
+            sleep 3
+            dk logs "$web" > "$scratch/web.log" 2>&1
+            [[ $(grep -c 'task=audit outcome=' "$scratch/web.log") == 1 ]] || fail "early retry"
             expected_count=0
             next_outcome=nothing-to-rotate
             if (( remaining > high )); then
                 expected_count=$((remaining - 10))
                 next_outcome=ok
             fi
-            sleep 3
-            dk logs "$web" > "$scratch/web.log" 2>&1
-            [[ $(grep -c 'task=audit outcome=' "$scratch/web.log") == 1 ]] || fail "early retry"
-            wait_line "task=audit outcome=$next_outcome rc=0 .*rows_deleted=$expected_count$" 180
+            wait_line "task=audit outcome=$next_outcome rc=0 .*rows_deleted=$expected_count$" 60
         fi
         dk exec "$web" curl -fsS http://localhost:8080/healthz/readyz >/dev/null || fail "web lost readiness"
         dk logs "$web" > "$scratch/web.log" 2>&1

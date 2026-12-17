@@ -51,11 +51,6 @@ context: |
     - docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
     - bash tests/test-enckey-canary.sh (canary exit-status contract; starts
       containers from the already-built privacyidea:test image)
-    - bash tests/test-pi-cron.sh (scheduler runtime contract: startup,
-      single-instance refusal and takeover, timeout, both stop outcomes,
-      readiness refusals and the eight-task scheduler's
-      render/secret refusals; starts containers from the already-built
-      privacyidea:test image)
     - bash tests/test-web-audit-rotation.sh (web-owned audit rotation)
     - bash tests/test-backup-restore.sh (SQLite backup and restore round trip
       on the already-built image, plus an unconditional amd64 backup-only

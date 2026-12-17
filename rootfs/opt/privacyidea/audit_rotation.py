@@ -67,17 +67,17 @@ def accepts_writer(config):
 def schedule():
     env = os.environ
     if "PI_CRON_AUDIT_INTERVAL" in env:
-        match = re.fullmatch(r"([0-9]+)([mhd]?)", env["PI_CRON_AUDIT_INTERVAL"].strip().lower())
+        match = re.fullmatch(r"([0-9]+)([smhd]?)", env["PI_CRON_AUDIT_INTERVAL"].strip().lower())
         try:
-            minutes = decimal(match[1]) * {"": 1, "m": 1, "h": 60, "d": 1440}[match[2]] if match else 0
-            if not 0 < minutes <= 10 * 366 * 1440:
+            seconds = decimal(match[1]) * {"": 60, "s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]] if match else 0
+            if not 0 < seconds <= 10 * 366 * 86400:
                 raise ValueError
         except ValueError:
             log("warning: invalid PI_CRON_AUDIT_INTERVAL; using 02:00Z")
             return 0, 2
         if "PI_CRON_AUDIT_HOUR" in env:
             log("warning: PI_CRON_AUDIT_INTERVAL takes precedence over PI_CRON_AUDIT_HOUR")
-        return minutes, 0
+        return seconds, 0
     raw = env.get("PI_CRON_AUDIT_HOUR", "2").strip()
     if not re.fullmatch(r"[0-9]{1,2}", raw) or int(raw) > 23:
         log("warning: invalid PI_CRON_AUDIT_HOUR; using 2")
@@ -173,11 +173,11 @@ def next_daily_slot(now, hour):
 
 
 class Rotation:
-    def __init__(self, worker, data, minutes, hour, fd):
+    def __init__(self, worker, data, interval, hour, fd):
         self.worker = worker
         self.data = data
         self.fd = fd
-        self.minutes = minutes
+        self.interval = interval
         self.hour = hour
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.timer, daemon=True)
@@ -197,7 +197,7 @@ class Rotation:
         return time.monotonic()
 
     def timer(self):
-        interval = self.minutes * 60
+        interval = self.interval
         if interval:
             due = self.mono() + interval
             while self.worker.alive and not self.stop.is_set():
@@ -279,7 +279,7 @@ def start(worker):
         log("audit refused: unsafe destination or engine options")
         log(DISABLED)
         return
-    minutes, hour = schedule()
+    interval, hour = schedule()
     try:
         fd = lock()
     except (OSError, ValueError) as exc:
@@ -287,13 +287,18 @@ def start(worker):
         log(DISABLED)
         return
     try:
-        owner = Rotation(worker, data, minutes, hour, fd)
+        owner = Rotation(worker, data, interval, hour, fd)
         owner.thread.start()
         worker.audit_rotation = owner
     except BaseException:
         os.close(fd)
         raise
-    frequency = f"every:{minutes}m" if minutes else f"daily@{hour:02d}:00Z"
+    if interval:
+        if interval < 60:
+            log("warning: PI_CRON_AUDIT_INTERVAL under 60s; production deployments should use at least 1m")
+        frequency = f"every:{interval // 60}m" if interval % 60 == 0 else f"every:{interval}s"
+    else:
+        frequency = f"daily@{hour:02d}:00Z"
     log("start timezone=UTC audit=enabled/" + frequency)
 
 
