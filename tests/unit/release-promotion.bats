@@ -105,10 +105,6 @@ use_numeric() {
   assert_success
 }
 
-@test "temporary annotation probe failure" {
-  false
-}
-
 @test "numeric promote records the release ledger high-water mark" {
   use_numeric
   promote
