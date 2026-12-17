@@ -1,11 +1,11 @@
 ## MODIFIED Requirements
 
 ### Requirement: Pull requests run secret-free CI gates
-Every pull request SHALL run secret-free CI gates for release inputs, promotion, database URI encoding, release refs, OpenSpec validation, compose hardening, readiness, and image builds and tests. Each independently runnable test suite or variant SHALL be declared and reported as its own check with prerequisites.
+Every pull request SHALL run secret-free lint, release-input, OpenSpec, compose-hardening, readiness, and amd64/arm64 build and test gates. Hadolint SHALL fail at error and upload SARIF; ShellCheck SHALL fail at error; actionlint SHALL run. Architecture jobs SHALL run structure, integration and installed-version tests and compare image healthcheck metadata with rendered compose probes. New or renamed check identities SHALL be limited to the named suites.
 
 #### Scenario: Pull request gates run
 - **WHEN** a pull request is opened or updated
-- **THEN** every gate runs, including OpenSpec validation, compose hardening and readiness probe jobs, on its declared architecture, and a failed check is reported on the pull request
+- **THEN** every gate runs, including OpenSpec validation, compose hardening and readiness probe jobs, on the architecture each declares, and a failed check is reported on the pull request
 
 #### Scenario: Lint job holds only the permission it needs
 - **WHEN** the lint job uploads the hadolint SARIF result
@@ -17,24 +17,28 @@ Every pull request SHALL run secret-free CI gates for release inputs, promotion,
 
 #### Scenario: Compose hardening gates the pull request
 - **WHEN** a pull request is opened or updated
-- **THEN** render-only and image-based compose hardening checks run with their prerequisites, the readiness probe runs against local listeners without an image, and each architecture's test job checks image healthcheck metadata against rendered compose probes
+- **THEN** the render-only job runs compose hardening without building an image or opening a secret file, the readiness probe runs against local listeners without an image, and each architecture's test job runs compose hardening against its built image and compares image healthcheck metadata with the rendered compose probe
 
 #### Scenario: Release promotion fails
 - **WHEN** the release-promotion suite fails in pull-request CI
 - **THEN** the failure is reported by a dedicated Release promotion check
 
 #### Scenario: Compose hardening variants run
-- **WHEN** render-only and built-image hardening suites execute
-- **THEN** each has its own declared check with the required Compose version and image prerequisite stated
+- **WHEN** render-only, fail-closed case, and built-image hardening suites execute
+- **THEN** their declarations identify `compose-hardening-render`, `compose-hardening-cases`, and `compose-hardening-image` with the Compose 2.24+ and built-image prerequisites that apply
 
 #### Scenario: Workflow wiring is checked
-- **WHEN** the pull-request workflow wiring contract is evaluated
-- **THEN** it structurally validates workflow YAML and fails when required workflow/script relationships are absent or changed
+- **WHEN** the wiring guard reads release workflow YAML
+- **THEN** it verifies dispatch defaults and options, validation input bindings, route/identity/requirements-ref propagation, each reserve and promote step's own environment, and the numeric-only release condition without executing workflow content
 
-#### Scenario: Referenced release-ref suite is run
-- **WHEN** release-ref parsing and its workflow callers are checked
-- **THEN** tests cover all parsing rules and each of the three callers without network access
+#### Scenario: Workflow wiring fails closed
+- **WHEN** YAML is unreadable, invalid or ambiguous, the parser is missing, a required binding moves, or a required condition is removed
+- **THEN** the wiring check exits nonzero
+
+#### Scenario: Release-ref suite covers callers
+- **WHEN** release-ref parsing and its consumers are checked
+- **THEN** offline tests cover the resolver, promoter and feeder workflow helper usage and the feeder's numeric-tag filtering
 
 #### Scenario: Database URI encoding suite is run
-- **WHEN** the database URI encoding contract is checked
-- **THEN** CI runs the labelled contract mirror against the built test image
+- **WHEN** the database URI encoding contract is checked after the test image is built
+- **THEN** CI runs the explicitly labelled contract mirror against `privacyidea:test`
