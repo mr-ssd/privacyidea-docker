@@ -10,7 +10,7 @@
 - [ ] 1.6 Update `tools/openspec/package-lock.json` consistently; verify a clean lockfile install and rerun `node tools/openspec/check-wiring.mjs`.
 - [ ] 1.7 Exclude `tools/bats/.cache/` in `.gitignore`; verify a populated cache is ignored by `git check-ignore` and cannot enter tracked-file inventory.
 - [ ] 1.8 Exclude `tools/bats/.cache/` in `.dockerignore`; verify a populated cache is absent from the Docker build context.
-- [ ] 1.9 Remove the explicit legacy `test-wiring` exceptions for the unwired DB URI test and missing release-refs test citation after SMIT-127 (`update-ci-test-gates`) merges; verify the guard passes without exceptions and PR #12 remains gated on SMIT-127 merge, while Apply itself did not depend on it.
+- [ ] 1.9 Remove the explicit legacy `test-wiring` exceptions for the unwired DB URI test and missing release-refs test citation after SMIT-127 (`update-ci-test-gates`) merges; verify the guard passes without exceptions. This task can be ticked only after SMIT-127 merges, making that merge a prerequisite for the Apply exit gate and Verify handoff; Apply may begin in parallel.
 - [ ] 1.10 Refuse any suite/helper path containing control characters during discovery (or before Bats invocation), with a quoted diagnostic naming the offending path; verify with a CR/LF/tab path fixture so Bats cannot miscount declarations.
 
 ## 2. Shared helpers and declared entry points

@@ -206,8 +206,9 @@ the temporary legacy exception list explicit: `tests/test-db-uri-encoding.sh`
 is currently unwired, and the release-refs workflow/script citation refers to
 the absent `tests/test-release-refs.sh`. Remove these exceptions once SMIT-127
 (`update-ci-test-gates`) lands. SMIT-127 is raised and MUST merge before PR #12
-merges; this is not a prerequisite for harness Apply because the guard accepts
-only these two recorded gaps until removal.
+merges and before the Apply exit gate/Verify handoff. Harness Apply may begin
+in parallel; the guard accepts only these two recorded gaps until SMIT-127
+lands, and task 1.9 removes them before Apply can exit.
 
 Require literal direct invocations, forbid suite basenames in other suites'
 executable statements including source, load, bash, run and copied paths, and
@@ -241,10 +242,11 @@ preflights. Counts alone cannot prove refusal semantics.
 
 ## Migration and rollback
 
-SMIT-127 (`update-ci-test-gates`) is raised and MUST merge before PR #12 merges;
-this is a merge-sequencing prerequisite only, not a prerequisite for starting
-Apply. The test-wiring exception list makes interim checks satisfiable. Retain
-SMIT-127's structural wiring coverage and independent checks. Switch each suite,
+SMIT-127 (`update-ci-test-gates`) MUST merge before PR #12 merges and before
+the Apply exit gate/Verify handoff. Harness Apply may start in parallel. The
+test-wiring exception list makes interim checks satisfiable until SMIT-127
+lands; task 1.9 removes those exceptions after the merge. Retain SMIT-127's
+structural wiring coverage and independent checks. Switch each suite,
 declaration, Make caller and CI entry together, removing the old entry point.
 Update the command map, agent and contributor guides and historical profile.
 The change has 40 tracked tasks, including task 1.10, within the Large
