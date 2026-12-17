@@ -2,7 +2,7 @@
 
 ## 1. Guard and contract coverage
 
-- [ ] 1.1 Update `tests/check-release-workflow-wiring.mjs` to assert the seven direct producer edges and add one offline removal fixture per edge; verify with the declared `release-workflow-wiring` check, `node tests/check-release-workflow-wiring.mjs`, that all seven mutations exit nonzero and name the missing dependency. Feasibility evidence already observed: “`node tests/check-release-workflow-wiring.mjs` exited 0” on the current baseline, and the declaration says “Fixtures run offline.”
+- [x] 1.1 Update `tests/check-release-workflow-wiring.mjs` to assert the seven direct producer edges and add one offline removal fixture per edge; verify with the declared `release-workflow-wiring` check, `node tests/check-release-workflow-wiring.mjs`, that all seven mutations exit nonzero and name the missing dependency. Feasibility evidence already observed: “`node tests/check-release-workflow-wiring.mjs` exited 0” on the current baseline, and the declaration says “Fixtures run offline.”
 
 ## 2. Declared evidence
 
