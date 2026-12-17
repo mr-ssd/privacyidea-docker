@@ -7,7 +7,7 @@ Defines how the repository's shell, Compose and container contract tests run und
 ## ADDED Requirements
 
 ### Requirement: Repository tests run through one pinned harness
-The repository SHALL run its shell, Compose and container contract suites through one pinned shell test harness and pinned helper libraries, provisioned from committed pins without manual pre-installation, and SHALL report each scenario result individually as TAP or JUnit rather than only a whole-file status. A failing scenario SHALL fail its suite and be named in the output.
+The repository SHALL use one pinned shell harness and helper set, installed from committed pins without manual setup. It SHALL report named per-scenario TAP/JUnit results; pull-request summaries SHALL include every scenario. Failures SHALL fail the suite without exposing captured output, credentials or fixture contents.
 
 #### Scenario: Pinned harness provisions from the repository
 - **WHEN** a declared check runs in a fresh clone with no prior harness installation
@@ -22,7 +22,7 @@ The repository SHALL run its shell, Compose and container contract suites throug
 - **THEN** the suite exits non-zero, the failing scenario and failed assertion are named, and the other scenarios' results are reported separately
 
 ### Requirement: Tests are grouped into declared tiers with explicit prerequisites
-Tests SHALL be organised into declared tiers: a no-Docker unit and host tier, a Compose-render tier, a built-image runtime tier and an integration tier. The unit-tier target SHALL run without a Docker daemon, the full-suite target SHALL include container-structure-test and the harness suites, the structure-test target SHALL keep its existing assertions, and each tier's prerequisites SHALL be documented.
+Tests SHALL have documented unit/host, render, built-image runtime and integration tiers. Unit SHALL include the wiring guard and run without Docker; the full suite SHALL include container-structure-test and harness suites; the structure target SHALL keep its assertions. Test Make targets SHALL pass one repository:tag consistently and SHALL NOT build or pull the SUT. Standalone scripts SHALL retain their documented image default.
 
 #### Scenario: The unit tier runs without a daemon
 - **WHEN** the unit-tier target runs on a host without a usable Docker daemon
@@ -40,6 +40,14 @@ Tests SHALL be organised into declared tiers: a no-Docker unit and host tier, a 
 - **WHEN** a tier whose prerequisite (Compose floor, built image or host tool) is missing is run
 - **THEN** it fails closed naming the missing prerequisite and does not pass or skip silently
 
+#### Scenario: Integration runs only against a local SUT image
+- **WHEN** the integration tier runs without its required SUT image in the local daemon
+- **THEN** it refuses before starting the stack and does not build or pull that image
+
+#### Scenario: An architecture-specific suite is unavailable
+- **WHEN** an architecture-specific test variant is requested on an unsupported architecture
+- **THEN** the request fails naming the required architecture, while aggregate targets include the variant only on supported architectures
+
 ### Requirement: Shared helper library unifies assertions and fixtures
 Migrated and new test scenarios SHALL use the repository's shared test helper library for assertions, fixtures, cleanup and preconditions instead of suite-local private copies, and a failed scenario SHALL preserve its diagnostic specificity while naming the scenario and leaving no container, volume or temporary directory behind.
 
@@ -56,7 +64,7 @@ Migrated and new test scenarios SHALL use the repository's shared test helper li
 - **THEN** its assertions and fixtures come from the shared helper library and it does not add a private reimplementation of that assertion vocabulary
 
 ### Requirement: Every tracked test entry point is wired to a declared check
-Every tracked test entry point SHALL be reachable from at least one declared repository check or pull-request CI job, and no test entry point SHALL invoke another test entry point; the existing Compose integration driver and its provisioned-API script are the recorded single exception until their runtime migration. Declared checks and CI jobs SHALL invoke the same harness entry point for a suite, and a guard SHALL fail when a tracked test entry point is not wired.
+Every tracked test entry point SHALL be reachable from a declared check or effectively enabled pull-request CI job and SHALL NOT invoke another, except the recorded Compose integration driver/API pair. Checks and CI SHALL call the same harness entry point. The guard SHALL reject linked targets, disabled or unknown job/step conditions and missing matrix legs; temporary legacy exceptions SHALL be explicit and removable.
 
 #### Scenario: A test entry point is left unwired
 - **WHEN** a tracked test entry point is added, renamed or moved without a declared check or pull-request CI wiring
@@ -69,6 +77,14 @@ Every tracked test entry point SHALL be reachable from at least one declared rep
 #### Scenario: Declared check and CI job share one entry point
 - **WHEN** a migrated suite runs from a declared check and from pull-request CI
 - **THEN** both invoke the same harness entry point and report the same scenario set
+
+#### Scenario: A required gate is disabled or points through a link
+- **WHEN** a required suite is behind a disabled or unknown job/step condition, a required matrix leg is absent, or its tracked target is a symbolic link
+- **THEN** the guard fails and identifies the disabled gate, missing leg or linked path
+
+#### Scenario: Temporary legacy gaps are registered
+- **WHEN** the guard encounters a known legacy gap before its separately tracked gate repair lands
+- **THEN** it accepts only the explicit exception and removal condition, and after that repair lands the exception is removed and the gap must pass normal wiring checks
 
 ### Requirement: Future tests follow the harness and tier convention
 New behaviour SHALL add its scenario evidence as harness scenarios at the tier that owns the behaviour — no-Docker host, Compose render, built-image runtime or integration — using the shared helpers and reporting per scenario. Contributor and agent guides SHALL state how to choose a tier, use the helpers, run the tier and read per-scenario results; a new test SHALL use this harness rather than starting another private mini-harness.

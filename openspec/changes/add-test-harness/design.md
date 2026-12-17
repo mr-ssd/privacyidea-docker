@@ -35,21 +35,32 @@ Submodules require extra checkout state and a runner image would require
 Docker for host tests.
 
 The install is the four verified archives in git-ignored `tools/bats/.cache/`.
-Exclude that path from the build context too. On absence only, download once
-with curl into a private temporary file, verify with sha256sum before extraction
-and publish the verified archive by rename. Recheck each existing archive
-on every use. Refuse a symlink, wrong digest, failed fetch or failed unpack
-with project and tag, exit nonzero and leave existing cache entries untouched.
-No retry, automatic replacement, global Bats or alternate mirror. A maintainer
-can remove a damaged archive explicitly. Use tag-specific filenames for upgrades.
+Exclude that path from the build context too. Refuse a cache directory that is
+a symlink (including a dangling link) or is not a directory; refuse archive
+entries that are symlinks (including dangling links) or are not regular files.
+Open the cache directory without following links, open each existing archive
+without following links, copy its bytes from that open descriptor into private
+staging, and hash and unpack only that snapshot. This prevents a path swap
+between inspection, hashing and extraction from changing the consumed bytes.
+On absence only, download to a private temporary file on the cache filesystem,
+verify with sha256sum before extraction, and publish atomically without
+replacement. If another writer wins, safely snapshot and verify its entry:
+accept an identical verified archive as success; otherwise refuse without
+deleting or replacing the other writer's entry. Concurrent duplicate downloads
+are allowed and idempotent. Use private temporary files, verify before publish,
+no lock, no recovery loop and no shared writable Actions cache. Refuse a wrong
+digest, failed fetch or failed unpack with project and tag, exit nonzero and
+leave existing cache entries untouched. No automatic replacement, global
+Bats or alternate mirror. A maintainer can remove a damaged archive explicitly.
+Use tag-specific filenames for upgrades.
 
 Extract into a fresh private temporary directory per invocation and invoke
 only its `bin/bats` with absolute helper paths. This reuses the offline install
 without trusting an editable expanded tree or maintaining a second file manifest.
 Clean temporary files on exit and handled interrupts. CI uses this same wrapper
 after checkout in every applicable job, with no shared writable Actions cache.
-Require Bash, Git, curl, GNU tar/gzip, sha256sum, standard Linux utilities and
-Python 3 for reporting. First use needs network access to GitHub.
+Require Bash, Git, curl, GNU tar/gzip/xz, sha256sum, standard Linux utilities
+and Python 3 for reporting. First use needs network access to GitHub.
 
 ### 2. Share fixtures and contract logic
 
@@ -95,54 +106,79 @@ and permissions. Tier labels group jobs without adding an aggregate CI rerun.
 
 | Make target | Check name and file or command | PR placement and additional prerequisites |
 | --- | --- | --- |
-| test-unit | release-input-tests → unit/release-input.bats | Release input job, host shell tools and wiring parser from the gates change |
+| test-unit | `test-wiring` → `node tools/openspec/check-wiring.mjs` | Unit/host tier; Node 22.24.0 and installed `tools/openspec/node_modules` |
+| test-unit | release-input-tests → unit/release-input.bats | Release input job, host shell tools |
 | test-unit | release-promotion → unit/release-promotion.bats | Independent promotion job, Git, jq and local fakes |
 | test-unit | healthcheck-probe → unit/healthcheck-probe.bats | Probe job, curl, Python and loopback listeners |
 | test-render | compose-hardening-render → render/compose-hardening.bats | Hardening job, Compose 2.24+, jq and Python, no image |
 | test-render | compose-hardening-cases → render/compose-hardening-cases.bats | Separate step in that job, same tools and writable scratch Git repo, simulated image responses |
-| test-structure | structure → make test-structure IMAGE=privacyidea IMAGE_TAG=test | Existing matrix CST step using the same image and unchanged structure-tests.yaml |
+| test-structure | structure → make test-structure | Existing matrix CST step using `TEST_IMAGE`, container-structure-test and unchanged structure-tests.yaml |
 | test-runtime | compose-hardening-image → runtime/compose-hardening.bats | Both matrix jobs after build, render prerequisites plus daemon and local image. Run render predicates and metadata comparisons |
 | test-integration | compose-integration → make test-integration | Both matrix jobs, daemon, Compose 2.24+, built image and SUT image access |
 
 Keep the two OpenSpec validations first. Run the wiring guard next, then
-suite checks in tier order. Preserve the independent release-refs and production
-DB URI commands from `update-ci-test-gates` in unit and runtime respectively,
-retaining its check names where they overlap. Keep Compose secrets in render
+suite checks in tier order. The `test-wiring` check is in the unit/host tier;
+its explicit prerequisite is Node 22.24.0 and installed
+`tools/openspec/node_modules`. Preserve the independent release-refs and
+production DB URI commands from SMIT-127 in unit and runtime respectively,
+retaining their check names where they overlap. Keep Compose secrets in render
 with its literal CI command. Include canary, web audit rotation, backup/restore
 and pi-cron in local runtime. Keep pi-cron declared **only locally** as after
 SMIT-124. Preserve SQLite on both architectures and a distinct amd64-only
 `backup-restore-mariadb` check using
-`env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh`.
-Keep the matrix version assertion and existing architecture conditions.
-A direct request for an unsupported variant fails with its prerequisite.
+`env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh`; include
+it in runtime and aggregate targets only on amd64. An explicit unsupported
+arm64 request fails naming the amd64 prerequisite. Keep the matrix version
+assertion and existing architecture conditions.
+
+Set `TEST_IMAGE := $(IMAGE):$(IMAGE_TAG)`. Test targets default `IMAGE=privacyidea`
+and `IMAGE_TAG=test`, while command-line overrides remain supported. Pass the
+single full reference as `IMAGE` to scripts and `PI_IMAGE` to the integration
+stack. Standalone scripts continue to default to `privacyidea:test`; never
+append a second tag. Test-target defaults do not alter non-test targets.
 
 `make test` runs the five phony targets serially in table order, propagating
-failure. Unit never probes Docker. Keep the old CST recipe under test-structure.
-For the aggregate use `privacyidea:test` by default, built beforehand with
-`make build IMAGE=privacyidea IMAGE_TAG=test`. Derive the full reference once
-from Make's repository and tag and pass it to scripts as IMAGE and to the
-integration stack as PI_IMAGE. Never append a second tag. Standalone script
-checks default to privacyidea:test. Do not implicitly build or pull the SUT.
-Use the existing integration command, SUT exit code and 120-second timeout
-with a unique Compose project and project-scoped down -v on exit or interrupt.
-Preserve a failing SUT status and fail on cleanup error. Keep the mounted
-run-tests.sh → integration-provisioned-api.sh exception exactly as today.
+failure. Unit includes the wiring guard after the pinned OpenSpec tool install
+and never probes Docker. Keep the old CST recipe under test-structure, but fail
+with a named prerequisite if `container-structure-test` is absent. The
+integration target checks the Compose floor and daemon at Make level and fails
+with the missing prerequisite before running the stack. Before integration
+starts, inspect the local SUT image and refuse if it is absent;
+invoke the existing Compose command with `--no-build --pull never`, the SUT
+exit code and 120-second timeout, a unique Compose project and project-scoped
+`down -v` on exit or interrupt. Preserve a failing SUT status and fail on
+cleanup error. Keep the mounted `run-tests.sh` →
+`integration-provisioned-api.sh` exception exactly as today.
+
+Docker's [`docker compose up` reference](https://docs.docker.com/reference/cli/docker/compose/up/)
+documents `--pull` policies including `never` (consulted 2026-12-17). Task
+6.7 verifies this option at the declared Compose 2.24 floor and verifies that
+an absent local SUT image causes refusal without a pull.
 
 ### 4. Show failures without write permissions
 
 Run Bats once per file with `--formatter tap --report-formatter junit --output`
-pointing at a fresh private directory. Preserve its exit status while processing
-`report.xml` even on failure. Use a small Python standard-library XML reader
-in `tools/bats/report.py`. Require a complete nonempty set of unique testcase
-names matching the file's literal test declarations. Reject malformed, missing,
-skipped, inconsistent or failed results. Print TAP locally. In Actions write
-each case and status to GITHUB_STEP_SUMMARY and emit a workflow error annotation
-per failure with tracked file, scenario and failed assertion. Use short static
-assertion labels and safe expected/observed values, never fixture contents,
-credentials or arbitrary captured output. Escape workflow command data and
-Markdown, suppress command interpretation of raw TAP in CI, and fail on
-reporting errors. No checks-write token, artifact reader or second test run.
-A failed assertion does not terminate later Bats scenarios.
+pointing at a fresh private directory. Bats `--formatter tap` is the sole TAP
+producer; `report.py` does not synthesize TAP. Accepted declarations are unique,
+single-line literal `@test "..." {` headers; use their source line in reports
+and annotations. Preserve the runner exit status while processing `report.xml`
+even on failure. Use a small Python standard-library XML reader in
+`tools/bats/report.py`. Require a complete nonempty set of unique testcase names
+matching those declarations. Accept `<failure>` testcases and preserve the
+nonzero runner status; reject malformed, incomplete, duplicate, skipped or
+errored reports and any mismatch between runner status and JUnit failures.
+In CI isolate both raw stdout and stderr in private files. Render only
+allowlisted assertion fields (static assertion label and bounded expected /
+observed values), never captured output, fixture contents or credentials.
+Quote control characters in paths (for example, render newline as `\\n` and
+other control bytes as `\\xNN`). Write every scenario and status to
+`GITHUB_STEP_SUMMARY`; this is the complete per-scenario guarantee. Annotations
+are best-effort within GitHub's limits. Include tracked file, literal `@test`
+line as `line=<literal @test line>` and scenario; encode file, line and title properties separately from
+message data, escape workflow delimiters/percent/CR/LF, and safely truncate
+fields to platform limits. Keep all failures in the summary when annotations
+reach their cap. Locally print Bats TAP. No checks-write token, artifact reader
+or second test run. Reporting errors fail the suite.
 
 ### 5. Check reachability and lint the actual files
 
@@ -153,26 +189,42 @@ YAML parser as a direct pinned dependency in both tool manifests. Parse
 malformed declarations or unresolved test commands. Compare exact argv and
 tracked paths, never YAML comments, job names or substrings.
 
-Inventory NUL-delimited Git paths including all .bats files, scripts under
-tests/, test- and integration-prefixed scripts elsewhere and run-tests.sh.
-Allow only source-only .bash helpers under tests/helpers/ with no test blocks
-or executable bit. Reject other new suite formats. Require each migrated file
-in exactly one check and matching PR step at its tier, every legacy suite in
-a declared check, and verify both integration mounts, SUT command and driver
-call explicitly. Reject deleted targets and print missing paths. Keep the
-local-only cron exception explicit. Require literal direct invocations,
-forbid suite basenames in other suites' executable statements including
-source, load, bash, run and copied paths, and reject indirect test dispatch.
-Report caller and target. Include helpers in the call scan. This convention
-checks static references, not arbitrary computed shell behavior. Review
-dynamic commands for compliance. Exercise orphan, rename, commented-out step,
-nested call and integration exception fixtures.
+Inventory NUL-delimited Git paths including all `.bats` files, scripts under
+`tests/`, test- and integration-prefixed scripts elsewhere and `run-tests.sh`.
+Require suite and helper paths to be regular tracked files: reject Git symlink
+mode and linked worktree targets, including targets outside the inventory.
+Allow only source-only `.bash` helpers under `tests/helpers/` with no test
+blocks or executable bit. Reject other new suite formats. Require each
+migrated file in exactly one check and an effectively enabled PR job and step
+at its tier. Parse job/step conditions and known matrix predicates; reject
+disabled or unknown gating conditions for required suites. Verify expected
+matrix legs explicitly. Preserve only the declared amd64 MariaDB and
+local-only cron exceptions. Verify both integration mounts, SUT command and
+driver call explicitly. Reject deleted targets, print missing paths and quote
+control characters in all path diagnostics. Keep
+the temporary legacy exception list explicit: `tests/test-db-uri-encoding.sh`
+is currently unwired, and the release-refs workflow/script citation refers to
+the absent `tests/test-release-refs.sh`. Remove these exceptions once SMIT-127
+(`update-ci-test-gates`) lands. SMIT-127 is raised and MUST merge before PR #12
+merges; this is not a prerequisite for harness Apply because the guard accepts
+only these two recorded gaps until removal.
 
-Keep severity error and actionlint 1.7.12. Pin the existing ShellCheck action's
-version input to `v0.12.0`. Its default discovery includes .bash and .sh but
-omits .bats. Set additional_files to `install_packages .bats` because it builds
-suffix matches with find -name, which expects basenames. Verify the logged
-paths include the existing extensionless script and every Bats file. Use
+Require literal direct invocations, forbid suite basenames in other suites'
+executable statements including source, load, bash, run and copied paths, and
+reject indirect test dispatch. Report caller and target. Include helpers in the
+call scan. This convention checks static references, not arbitrary computed
+shell behavior. Review dynamic commands for compliance. Exercise orphan,
+rename, commented-out step, nested call, disabled job/step, linked target,
+missing matrix leg and integration exception fixtures.
+
+Keep severity `error` and actionlint 1.7.12. Replace the ShellCheck action's
+download with a pinned v0.12.0 archive install in the amd64-only lint job. Fetch
+the reviewed Linux x86_64 `.tar.xz` archive into private staging, verify SHA-256
+`28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754` before
+unpacking, and invoke that exact binary directly with `-S error`. Preserve the
+reviewed discovery set: tracked `.sh`, `.bash` and `.bats` files plus the
+extensionless `prebuildfs/usr/sbin/install_packages`. Verify all paths are
+logged, and a mismatched archive refuses before extraction. Use
 `#!/usr/bin/env bats` and native single-line test headers. Keep harness logic
 out of workflow shell snippets. Exclude shfmt because adding a formatter and
 a new pin contributes no parity evidence to this migration.
@@ -189,28 +241,38 @@ preflights. Counts alone cannot prove refusal semantics.
 
 ## Migration and rollback
 
-Reconcile with the separately merged gates change before harness merge.
-Retain its structural wiring coverage and independent checks. Switch each
-suite, declarations, Make callers and CI together, removing the old entry
-point. Update the command map, agent and contributor guides and historical
-profile. Budget about 30–36 tasks including per-file evidence. Keep secrets,
-runtime migration and database expansion independently reviewable.
+SMIT-127 (`update-ci-test-gates`) is raised and MUST merge before PR #12 merges;
+this is a merge-sequencing prerequisite only, not a prerequisite for starting
+Apply. The test-wiring exception list makes interim checks satisfiable. Retain
+SMIT-127's structural wiring coverage and independent checks. Switch each suite,
+declaration, Make caller and CI entry together, removing the old entry point.
+Update the command map, agent and contributor guides and historical profile.
+The change has 39 tracked tasks, within the Large budget. Keep secrets, runtime
+migration and database expansion independently reviewable.
 
-Revert the harness commits as a unit against the post-gates baseline, restoring
-scripts, Make targets, tool manifests, CI, checks and docs together. Keep
-SMIT-124 and the independent gate repairs. Verify restored commands and PR
-job inventory, including absence of a cron step. Unused ignored archives may
-remain inert. No deployed state, image rebuild or data restore is needed.
+Before merge, rollback is a draft-branch revert of the harness commits. After
+merge, rollback is one revert PR against `main` reverting the harness merge
+commit, sized like the original change and restoring scripts, Make targets,
+tool manifests, CI, checks and docs together. Both paths retain SMIT-127's gate
+repairs and SMIT-124, verify restored commands and PR job inventory (including
+absence of a cron step), and leave ignored `tools/bats/.cache/` archives inert.
+No deployed state, image rebuild or data restore is needed.
 
 ## Open questions and pre-gate observations
 
-No runner choice remains for this slice. Before approval record probes for
-fresh/offline/corrupt provisioning, a failing then passing Bats pair with XML
-and escaped summary, cleanup after failure and interruption, lint discovery,
-unit with an unusable Docker socket, real render versus mocked inspect, and
-missing Compose/image refusal. Check the built-image comparison against the
-baseline image and capture the actual PR annotation during Apply. These are
-verification obligations, not observations claimed by this document.
+No runner choice remains for this slice. The Developer's probes at `5db2fff`
+are recorded in tasks 6.1–6.7; they ran scratch implementations outside the
+tracked tree and do not establish the final implementation. Before approval,
+probe cache path replacement during snapshot, symlink/dangling/nonregular
+refusal and competing same-digest publishers on amd64 and arm64; probe
+ShellCheck archive mismatch refusal before extraction; probe multiline and
+command-like diagnostics, property escaping, multi-failure summary/annotation
+caps; and probe the guard's disabled-condition, symlink and matrix-leg cases.
+Verify `--pull never`, no-pull refusal, architecture-specific target behavior
+on both architectures, missing CST and missing daemon refusals. Each shortest
+probe is recorded with its owning task in `tasks.md`. Check the built-image
+comparison against the baseline image and capture actual annotation behavior
+during Apply. These remain obligations until observed on the implementation.
 
 ## External contract evidence
 
@@ -222,10 +284,14 @@ repository check passed.
   documents simultaneous console and JUnit output. The [formatter](https://github.com/bats-core/bats-core/blob/v1.12.0/libexec/bats-core/bats-format-junit)
   writes testcase names and failure text. [GitHub workflow commands](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands)
   describe error annotations and step summaries.
-- [Action 2.0.0 at the CI SHA](https://github.com/ludeeus/action-shellcheck/blob/00cae500b08a931fb5698e11e79bfbd38e612a38/action.yaml)
-  defaults to stable, downloads x86_64 and expands additional suffixes.
-  The extracted Linux x86_64 stable and [v0.12.0](https://github.com/koalaman/shellcheck/releases/tag/v0.12.0)
-  executables both hashed to SHA-256
-  `2e1c33d3178d2638978618a20bdb9d0dc099899d2570d91a6f5cc37224aece46`.
-  Its [parser](https://github.com/koalaman/shellcheck/blob/v0.12.0/src/ShellCheck/Parser.hs)
-  includes Bats test syntax. The local 0.11.0 probe alone cannot establish CI coverage.
+- The [ShellCheck v0.12.0 release API](https://api.github.com/repos/koalaman/shellcheck/releases/tags/v0.12.0)
+  archive digest `28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754`
+  was confirmed by DevOps on 2026-12-17. The
+  [v0.12.0 parser](https://github.com/koalaman/shellcheck/blob/v0.12.0/src/ShellCheck/Parser.hs)
+  includes Bats test syntax. The Developer's 2026-12-17 scratch probe replayed
+  the pinned action discovery inputs and logged all `.bats` files and the
+  extensionless script; task 6.4 verifies mismatch refusal for the direct
+  install specified here.
+- Docker's [`docker compose up` reference](https://docs.docker.com/reference/cli/docker/compose/up/)
+  documents `--pull` policies including `never` (consulted 2026-12-17). Task
+  6.7 verifies it at this repository's Compose 2.24 minimum.
