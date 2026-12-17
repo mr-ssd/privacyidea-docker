@@ -50,8 +50,10 @@ function checkRelease(workflow) {
   const jobs = workflow.jobs
   for (const [consumer, producers] of Object.entries({
     reserve: ['validate'],
-    build: ['validate'],
-    publish: ['validate', 'reserve', 'build'],
+    build: ['validate', 'reserve'],
+    test: ['validate', 'build'],
+    publish: ['validate', 'reserve', 'build', 'test'],
+    'publish-edge': ['validate', 'build', 'test'],
   })) {
     for (const producer of producers) {
       assert.ok(directNeeds(jobs?.[consumer]).includes(producer),
@@ -192,9 +194,16 @@ function checkMutations(yaml, baseline, feederBaseline) {
     for (const [consumer, producer] of [
       ['reserve', 'validate'],
       ['build', 'validate'],
+      ['build', 'reserve'],
+      ['test', 'validate'],
+      ['test', 'build'],
       ['publish', 'validate'],
       ['publish', 'reserve'],
       ['publish', 'build'],
+      ['publish', 'test'],
+      ['publish-edge', 'validate'],
+      ['publish-edge', 'build'],
+      ['publish-edge', 'test'],
     ]) {
       const changed = structuredClone(baseline)
       const job = changed.jobs[consumer]
