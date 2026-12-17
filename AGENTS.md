@@ -32,8 +32,12 @@ container-structure-test test --image privacyidea:test --config structure-tests.
 docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
 docker compose --file docker-compose-test.yml down -v
 bash tests/test-compose-secrets.sh                                             # ci.yml compose-secrets job (Compose 2.24+)
-bash tests/test-compose-hardening.sh                                           # ci.yml compose-hardening job (--no-image) and per-arch step (needs a built image)
-bash tests/test-compose-hardening-cases.sh                                     # ci.yml compose-hardening job fail-closed cases
+bash tests/test-release-promotion.sh                                          # Release promotion job (Bash, Git and jq; offline)
+bash tests/test-release-refs.sh                                               # Release refs job (Bash and standard utilities; offline)
+bash tests/test-compose-hardening.sh --no-image                                # Compose hardening render job (Compose 2.24+, Git and jq)
+bash tests/test-compose-hardening-cases.sh                                     # Compose hardening cases job (same prerequisites)
+bash tests/test-compose-hardening.sh                                           # Compose hardening image in each architecture job (same prerequisites plus built image)
+bash tests/test-db-uri-encoding.sh                                             # Database URI encoding in each architecture job (Docker and built image)
 bash tests/test-healthcheck-probe.sh                                           # ci.yml healthcheck-probe job (local listeners, no image)
 bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
 bash tests/test-pi-cron.sh                                                     # declared checks: pi-cron (run at Apply/Verify; no longer a ci.yml step)
@@ -44,20 +48,26 @@ BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh                #
 
 `tests/test-pi-cron.sh` remains the declared `pi-cron` check run at Apply and Verify, but it is no longer a pull-request CI step; pull-request CI keeps the web-audit-rotation step above.
 
-The spec-driven change flow (`README.md` → "Change flow") adds one more gate. The committed wrapper provisions the pinned CLI from the lockfile on first use, so no manual pre-installation is needed, and the commands below are the declarations in `openspec/config.yaml` and the `OpenSpec validation` CI job:
+The declared checks live in `openspec/config.yaml`. The wrapper provisions the pinned CLI on first use. On a clean checkout, install the locked toolchain before running the release workflow wiring check. The OpenSpec validation job uses Node 22.24.0 for these steps.
 
 ```bash
 bash tools/openspec/run.sh validate --all --strict        # checks: openspec-validate
 bash tools/openspec/run.sh validate --archived            # checks: openspec-validate-archived
 bash tests/test-release-input.sh                          # checks: release-input-tests
+bash tests/test-release-promotion.sh                      # checks: release-promotion
+bash tests/test-release-refs.sh                           # checks: release-refs-tests
+npm ci --engine-strict --prefix tools/openspec             # Node 22.24.0, prerequisite for release-workflow-wiring
+node tests/check-release-workflow-wiring.mjs              # checks: release-workflow-wiring, OpenSpec validation job
+bash tests/test-db-uri-encoding.sh                        # checks: database-uri-encoding (built privacyidea:test)
 bash tests/test-compose-secrets.sh                        # checks: compose-secrets (Compose 2.24+; the replacing !override needs 2.25)
-bash tests/test-compose-hardening.sh                      # checks: compose-hardening (needs make build IMAGE=privacyidea IMAGE_TAG=test; --no-image without)
+bash tests/test-compose-hardening.sh --no-image           # checks: compose-hardening-render
+bash tests/test-compose-hardening-cases.sh                # checks: compose-hardening-cases
+bash tests/test-compose-hardening.sh                      # checks: compose-hardening-image (built privacyidea:test)
 bash tests/test-healthcheck-probe.sh                      # checks: healthcheck-probe (local listeners, no image)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary (needs make build IMAGE=privacyidea IMAGE_TAG=test first)
 bash tests/test-pi-cron.sh                                # checks: pi-cron (run at Apply/Verify; not a PR CI step; same image prerequisite)
 bash tests/test-web-audit-rotation.sh                     # checks: web-audit-rotation (same image prerequisite)
 bash tests/test-backup-restore.sh                         # checks: backup-restore (needs make build IMAGE=privacyidea IMAGE_TAG=test and jq; BACKUP_RESTORE_VENDOR=mariadb runs the backup-only external-database scenario)
-npm ci --prefix tools/openspec                            # explicit install; Node 22.24.0 in CI
 npm audit --omit=dev --prefix tools/openspec              # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --all --strict --json   # ci.yml openspec job
 tools/openspec/node_modules/.bin/openspec validate --archived             # ci.yml openspec job
@@ -65,7 +75,7 @@ tools/openspec/node_modules/.bin/openspec validate --archived             # ci.y
 
 The committed skills invoke `openspec` from `PATH`; put the pinned binary first with `export PATH="$PWD/tools/openspec/node_modules/.bin:$PATH"` so a skill never picks up a host-global copy.
 
-Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, validated manual dispatch): builds one multi-platform staging index, tests the exact digest natively on amd64 and arm64, then promotes it in a serialized publish job. Manual dispatch is `channel=release` on a `v*` tag (with matching `pi_version`) or `channel=edge` on `main`; routing and rejection messages live in `.github/scripts/resolve-release-input.sh` and are tested by `bash tests/test-release-input.sh`. Lint is hadolint with `failure-threshold: error`, shellcheck at `warning`, and actionlint. Version tags come only from release refs; `main` publishes `edge` and `sha-<12>`. Trivy is a blocking CRITICAL gate with `ignore-unfixed` and `.trivyignore` exceptions. `.github/workflows/check-pi-version.yml` runs daily, creates missing `v*` tags at or above the 3.14 floor, dispatches release.yml, verifies the queued run, and re-dispatches tags that have no GitHub release.
+Release pipeline in `.github/workflows/release.yml` (push to `main`, `v*` tags, validated manual dispatch): builds one multi-platform staging index, tests the exact digest natively on amd64 and arm64, then promotes it in a serialized publish job. Manual dispatch is `channel=release` on a `v*` tag (with matching `pi_version`) or `channel=edge` on `main`; routing and rejection messages live in `.github/scripts/resolve-release-input.sh` and are tested by `bash tests/test-release-input.sh`. Lint is hadolint with `failure-threshold: error`, ShellCheck at `error`, and actionlint. Version tags come only from release refs; `main` publishes `edge` and `sha-<12>`. Trivy is a blocking CRITICAL gate with `ignore-unfixed` and `.trivyignore` exceptions. `.github/workflows/check-pi-version.yml` runs daily, creates missing `v*` tags at or above the 3.14 floor, dispatches release.yml, verifies the queued run, and re-dispatches tags that have no GitHub release.
 
 ## Repository map
 
@@ -81,7 +91,7 @@ secrets/                   generated, git-ignored dev secret files (0700 directo
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions (including the readiness probe and the `curl` it uses), bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     test-pi-cron.sh: scheduler runtime contract; test-web-audit-rotation.sh: web-owned audit rotation runtime contract (writer/destination acceptance, lock ownership, drain/timeout and per-source TLS cases); test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (18 cases, no network); test-compose-secrets.sh: compose secret contract (Compose 2.24+; the replacing !override needs 2.25) and idempotent secret generation; test-compose-hardening.sh: compose hardening contract (compose-dir inventory, escalation/capability/logging/readiness policy, the exact `127.0.0.1:8080->8080/tcp` privacyIDEA mapping in both stacks, the default render omitting the profile-gated proxy and the named `tls` render limiting it to host 80/443, the proxy's optional caddy.env declaration, digest pin and profile list parsed from the `services.caddy` YAML node, a Compose 2.24 floor gate, image HEALTHCHECK compared with the rendered probe); test-compose-hardening-cases.sh: its fail-closed regression cases, including the guard's stub-`caddy` contract; test-backup-restore.sh: the SQLite backup/restore round trip, restored readiness and every refusal, plus the backup-only MariaDB scenario; test-healthcheck-probe.sh: the shipped probe's listener selection and request contract against local listeners; test-enckey-canary.sh: the canary exit-status contract against the built image (the image half of test-compose-hardening.sh, test-backup-restore.sh and test-enckey-canary.sh need make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
+tests/                     test-pi-cron.sh: scheduler runtime contract; test-web-audit-rotation.sh: web-owned audit rotation runtime contract (writer/destination acceptance, lock ownership, drain/timeout and per-source TLS cases); test-db-uri-encoding.sh: PI_DB_PASSWORD round-trips through one jq @uri encoding; test-release-input.sh: release dispatch channel/ref/version routing (32 cases, no network); test-release-promotion.sh: stubbed promotion; test-release-refs.sh: offline ref parsing and caller checks; check-release-workflow-wiring.mjs: YAML wiring and refusal fixtures; test-compose-secrets.sh: compose secret contract (Compose 2.24+; the replacing !override needs 2.25) and idempotent secret generation; test-compose-hardening.sh: compose hardening contract (compose-dir inventory, escalation/capability/logging/readiness policy, the exact `127.0.0.1:8080->8080/tcp` privacyIDEA mapping in both stacks, the default render omitting the profile-gated proxy and the named `tls` render limiting it to host 80/443, the proxy's optional caddy.env declaration, digest pin and profile list parsed from the `services.caddy` YAML node, a Compose 2.24 floor gate, image HEALTHCHECK compared with the rendered probe); test-compose-hardening-cases.sh: its fail-closed regression cases, including the guard's stub-`caddy` contract; test-backup-restore.sh: the SQLite backup/restore round trip, restored readiness and every refusal, plus the backup-only MariaDB scenario; test-healthcheck-probe.sh: the shipped probe's listener selection and request contract against local listeners; test-enckey-canary.sh: the canary exit-status contract against the built image (the image half of test-compose-hardening.sh, test-backup-restore.sh and test-enckey-canary.sh need make build IMAGE=privacyidea IMAGE_TAG=test; IMAGE selects the image)
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41
@@ -157,7 +167,7 @@ None currently. The former `PI_DB_PASSWORD` double-encoding note was a contract,
 ## Working rules for agents
 
 - Follow the change flow in `README.md` → "Change flow": Direct, Standard or Large, then Proposal Review → Apply → Verify → Archive, on one branch and one draft pull request. Behaviour changes go through the OpenSpec specs, and the `OpenSpec validation` job (`npm ci --engine-strict --prefix tools/openspec`, `npm audit --omit=dev`, then the two `openspec validate` commands above) must pass before a pull request is ready; only the Coordinator marks it ready, and only the maintainer merges.
-- The declared checks resolve their own toolchain: `bash tools/openspec/run.sh …` installs the pinned CLI from the committed lockfile into the git-ignored `tools/openspec/` paths when the tree is absent or stale, and reinstalls when either manifest changes. No `post_merge:` step is declared, so the close-out after a merge is merge confirmation.
+- For the OpenSpec validation checks, `bash tools/openspec/run.sh …` installs the pinned CLI from the committed lockfile into the git-ignored `tools/openspec/` paths when the tree is absent or stale, and reinstalls when either manifest changes. No `post_merge:` step is declared, so the close-out after a merge is merge confirmation.
 - Read the code, not the README, to determine behaviour; treat README/CLAUDE.md claims as needing verification (see drift above).
 - Configuration/data-plane changes go through environment variables and `pi-config.template` (or new `PI_*` keys read there) — not edits to generated runtime files.
 - The image declares a `HEALTHCHECK` that runs `/usr/local/bin/privacyidea_healthcheck.sh` (the `curl` installed at `Dockerfile:61` is its request client), `docker-compose.yml` and `example/docker-compose-posgresql.yml` mirror that probe on `pi`/`privacyidea`, and the probe follows the listener the entrypoint serves (TLS on `PI_SSLPORT`, otherwise `GUNICORN_PORT`, with `GUNICORN_BIND` overriding). Change all of them together with `structure-tests.yaml` and `tests/test-compose-hardening.sh`; never add a healthcheck that does not exist or leave one of the three out of step.

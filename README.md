@@ -634,23 +634,30 @@ tools/openspec/node_modules/.bin/openspec validate --all --strict --json
 tools/openspec/node_modules/.bin/openspec validate --archived
 ```
 
-The ten declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change, and they run needing no pre-installation except the image-dependent checks and `jq` (used by the backup/restore scripts):
+The 16 declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change. Run them from the repository root. Use Node 22.24.0 and run `npm ci --engine-strict --prefix tools/openspec` before the release workflow wiring check on a clean checkout. The OpenSpec validation job installs the same locked tree before running the guard.
+
+Release promotion needs Bash, Git and jq. The Release promotion and Release refs jobs run their suites offline. The Compose hardening render and cases jobs need Compose 2.24+, Git and jq and run without an image. The architecture jobs run the image variant and DB URI encoding after building `privacyidea:test`. The image variant needs the render prerequisites. The DB URI suite needs Docker and mirrors the encoding contract inside the image.
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
 bash tools/openspec/run.sh validate --archived
 bash tests/test-release-input.sh
+bash tests/test-release-promotion.sh
+bash tests/test-release-refs.sh
+node tests/check-release-workflow-wiring.mjs
+bash tests/test-db-uri-encoding.sh
 bash tests/test-compose-secrets.sh
-bash tests/test-compose-hardening.sh --no-image   # renders both stacks, needs no image
-bash tests/test-healthcheck-probe.sh
-make build IMAGE=privacyidea IMAGE_TAG=test   # prerequisite for the following image checks
+bash tests/test-compose-hardening.sh --no-image
+bash tests/test-compose-hardening-cases.sh
 bash tests/test-compose-hardening.sh
-bash tests/test-enckey-canary.sh
+bash tests/test-healthcheck-probe.sh
 bash tests/test-pi-cron.sh
 bash tests/test-web-audit-rotation.sh
+bash tests/test-enckey-canary.sh
 bash tests/test-backup-restore.sh
-BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh   # backup-only external-database scenario
 ```
+
+Before running any image-dependent check locally, run `make build IMAGE=privacyidea IMAGE_TAG=test`. The backup/restore suite also needs jq. Run `BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh` for the backup-only external-database scenario.
 
 `openspec validate --all --strict` exits non-zero on an invalid change or spec, and `openspec validate --archived` checks the archived change set.
 
