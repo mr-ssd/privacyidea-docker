@@ -70,13 +70,12 @@ start_listener() {
   # substitution (`pid="$(start_listener ...)"`) would otherwise never see
   # EOF on that pipe, because the backgrounded child inherits the write end
   # and keeps it open for its whole lifetime, hanging the substitution.
-  "$@" >"$BATS_TEST_TMPDIR/listener.$$.log" 2>&1 &
+  "$@" >"$BATS_TEST_TMPDIR/listener.$$.log" 2>&1 3>&- &
   local pid=$!
   echo "$pid" >>"$BATS_TEST_TMPDIR/listener.pids"
 
   local waited=0
   while ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
-    exec 3<&- 2>/dev/null || true
     waited=$((waited + 1))
     if (( waited >= 50 )); then
       stop_listener "$pid"
@@ -84,7 +83,6 @@ start_listener() {
     fi
     sleep 0.1
   done
-  exec 3<&- 2>/dev/null || true
   echo "$pid"
 }
 

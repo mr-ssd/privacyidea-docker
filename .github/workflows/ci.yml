@@ -81,7 +81,7 @@ jobs:
       # The rejection message is the only guard rail GitHub leaves us for the
       # workflow_dispatch ref dropdown, so it is tested like behaviour.
       - name: Test release input resolution
-        run: bash tests/test-release-input.sh
+        run: bash tools/bats/run.sh tests/unit/release-input.bats
 
   release-promotion:
     name: Release promotion
@@ -94,7 +94,7 @@ jobs:
           persist-credentials: false
 
       - name: Test release promotion offline
-        run: bash tests/test-release-promotion.sh
+        run: bash tools/bats/run.sh tests/unit/release-promotion.bats
 
   release-refs-tests:
     name: Release refs
@@ -181,7 +181,7 @@ jobs:
           persist-credentials: false
 
       - name: Check readiness probe behaviour
-        run: bash tests/test-healthcheck-probe.sh
+        run: bash tools/bats/run.sh tests/unit/healthcheck-probe.bats
 
   openspec:
     name: OpenSpec validation

@@ -25,12 +25,12 @@
 
 ## 3. Unit suites
 
-- [ ] 3.1 Add `tests/unit/release-input.bats`; map every one of the baseline's 32 `assert_case` cases and wiring assertions to named scenarios and explicit status/output assertions, then verify the release-input check reports each scenario.
-- [ ] 3.2 Remove `tests/test-release-input.sh` after 3.1 parity; verify the tracked-file guard finds no legacy entry point or dangling CI/check reference.
-- [ ] 3.3 Add `tests/unit/release-promotion.bats`; map all six baseline direct check points to named scenarios, including the ledger behavior, and verify the release-promotion check reports each.
-- [ ] 3.4 Remove `tests/test-release-promotion.sh` after 3.3 parity; verify no test or declared check still calls the legacy script.
-- [ ] 3.5 Add `tests/unit/healthcheck-probe.bats`; map all 12 baseline probe cases and both preflights, verify listener cleanup on pass/failure/interruption with 6.3, and verify every scenario appears in the declared check report.
-- [ ] 3.6 Remove `tests/test-healthcheck-probe.sh` after 3.5 parity; verify no test or declared check still calls the legacy script.
+- [x] 3.1 Add `tests/unit/release-input.bats`; map every one of the baseline's 32 `assert_case` cases and wiring assertions to named scenarios and explicit status/output assertions, then verify the release-input check reports each scenario.
+- [x] 3.2 Remove `tests/test-release-input.sh` after 3.1 parity; verify the tracked-file guard finds no legacy entry point or dangling CI/check reference.
+- [x] 3.3 Add `tests/unit/release-promotion.bats`; map all six baseline direct check points to named scenarios, including the ledger behavior, and verify the release-promotion check reports each.
+- [x] 3.4 Remove `tests/test-release-promotion.sh` after 3.3 parity; verify no test or declared check still calls the legacy script.
+- [x] 3.5 Add `tests/unit/healthcheck-probe.bats`; map all 12 baseline probe cases and both preflights, verify listener cleanup on pass/failure/interruption with 6.3, and verify every scenario appears in the declared check report.
+- [x] 3.6 Remove `tests/test-healthcheck-probe.sh` after 3.5 parity; verify no test or declared check still calls the legacy script.
 
 ## 4. Compose hardening suites
 

@@ -111,19 +111,25 @@ for (const entry of checks) {
   seenNames.add(entry.name);
 
   const tokens = entry.run.trim().split(/\s+/);
-  const scriptToken = tokens.find((t) => t.startsWith("tests/") || t.startsWith("tools/"));
-  if (!scriptToken) continue; // e.g. openspec-validate runs the CLI directly, no tests/ file
+  const pathTokens = tokens.filter((t) => t.startsWith("tests/") || t.startsWith("tools/"));
+  if (pathTokens.length === 0) continue; // e.g. openspec-validate runs the CLI directly, no tests/ file
 
-  const scriptPath = join(REPO_ROOT, scriptToken);
-  if (isSymlink(scriptPath)) {
-    problems.push(`checks: '${entry.name}' points at a symlink, refusing: ${rel(scriptPath)}`);
-    continue;
+  for (const scriptToken of pathTokens) {
+    const scriptPath = join(REPO_ROOT, scriptToken);
+    if (isSymlink(scriptPath)) {
+      problems.push(`checks: '${entry.name}' points at a symlink, refusing: ${rel(scriptPath)}`);
+      continue;
+    }
+    if (!existsSync(scriptPath)) {
+      problems.push(`checks: '${entry.name}' run command references a missing file: ${rel(scriptPath)}`);
+      continue;
+    }
+    // A tests/ path (including the suite argument of tools/bats/run.sh) is a
+    // tracked test entry point this check wires; a tools/ path is tooling.
+    if (scriptToken.startsWith("tests/")) {
+      wiredBy.set(scriptToken, entry.name);
+    }
   }
-  if (!existsSync(scriptPath)) {
-    problems.push(`checks: '${entry.name}' run command references a missing file: ${rel(scriptPath)}`);
-    continue;
-  }
-  wiredBy.set(scriptToken, entry.name);
 }
 
 // --- 2. Compose-mount wiring (the documented integration-mount exception) --
