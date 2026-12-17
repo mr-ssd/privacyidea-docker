@@ -26,13 +26,32 @@ Expected paths include release test scripts and `.github/scripts/{release-refs,r
 
 ## Affected paths
 
-- `openspec/specs/release-pipeline/spec.md` — capability owner for PR check behavior; readers include CI maintainers and contributors relying on the declared check list.
-- `openspec/specs/spec-workflow/spec.md` — owner for check declarations and prerequisite notes; readers include every SDD role and maintainers following `openspec/config.yaml`.
-- `.github/workflows/ci.yml` and `.github/workflows/release.yml` — workflow readers and GitHub PR check consumers.
-- `.github/workflows/check-pi-version.yml` and `.github/scripts/{release-refs,resolve-release-input,promote-release}.sh` — feeder, resolver and promoter callers of the shared release-ref rules.
-- `openspec/config.yaml` — Developer/QA/Coordinator and local contributors run its declared checks.
-- `README.md`, `CLAUDE.md`, `AGENTS.md`, and `docs/project-profile.md` — contributor and project-maintainer readers of check declarations, CI topology and lint guidance.
-- `tests/test-db-uri-encoding.sh`, `tests/test-release-input.sh`, `tests/test-release-promotion.sh`, new `tests/test-release-refs.sh`, and new `tests/check-release-workflow-wiring.mjs` — direct suite and guard callers.
+### Covered paths (18)
+
+1. `.github/workflows/ci.yml` — covered by `release-pipeline` / **Pull requests run secret-free CI gates**, **Compose hardening variants run**, and `spec-workflow` / **A changed check has documented prerequisites**; this workflow owns the new job placement and check invocations.
+2. `.github/workflows/release.yml` — covered by `release-pipeline` / **Workflow wiring is checked** and **Workflow wiring fails closed**; its dispatch, validation, reserve/promote and numeric-release bindings are guarded.
+3. `.github/workflows/check-pi-version.yml` — covered by `release-pipeline` / **Release-ref suite covers callers**; both helper source sites and both numeric-tag filters are asserted.
+4. `.github/scripts/release-refs.sh` — covered by `release-pipeline` / **Release-ref suite covers callers**; parser rules and parsed fields receive offline cases.
+5. `.github/scripts/resolve-release-input.sh` — covered by `release-pipeline` / **Release-ref suite covers callers** and **Workflow wiring is checked**; its helper use and workflow input path are covered.
+6. `.github/scripts/promote-release.sh` — covered by `release-pipeline` / **Release-ref suite covers callers** and **Workflow wiring is checked**; its helper use and reserve/promote environments are covered.
+7. `openspec/config.yaml` — covered by `spec-workflow` / **Project configuration declares context, rules and evidence** and **A changed check has documented prerequisites**; declarations and notes describe the new or renamed checks.
+8. `tests/test-db-uri-encoding.sh` — covered by `release-pipeline` / **Database URI encoding suite is run**; the named contract mirror runs against the built image.
+9. `tests/test-release-input.sh` — covered by `release-pipeline` / **Workflow wiring is checked** and **Workflow wiring fails closed**; its inline text/awk guard and promotion tail-call are removed.
+10. `tests/test-release-promotion.sh` — covered by `release-pipeline` / **Release promotion fails**; it runs as an independently attributed offline gate.
+11. `tests/test-release-refs.sh` — covered by `release-pipeline` / **Release-ref suite covers callers**; parser and caller behavior is checked offline.
+12. `tests/check-release-workflow-wiring.mjs` — covered by `release-pipeline` / **Workflow wiring is checked** and **Workflow wiring fails closed**; structural assertions fail closed on invalid or missing inputs.
+13. `tests/test-compose-hardening.sh` — covered by `release-pipeline` / **Compose hardening gates the pull request** and **Compose hardening variants run**; render and built-image variants have separate identities.
+14. `tests/test-compose-hardening-cases.sh` — covered by `release-pipeline` / **Compose hardening variants run**; its cases receive an independent declared gate.
+15. `README.md` — covered by `spec-workflow` / **Changed declaration readers stay aligned** and **A changed check has documented prerequisites**; its check list and local provisioning instructions are updated.
+16. `CLAUDE.md` — covered by `spec-workflow` / **Changed declaration readers stay aligned**; its compose check identity and CI job description are updated.
+17. `AGENTS.md` — covered by `spec-workflow` / **Lint severity is documented**; ShellCheck guidance is corrected to the enforced error threshold.
+18. `docs/project-profile.md` — covered by `spec-workflow` / **Changed declaration readers stay aligned** and **Lint severity is documented**; its gate table, CI summary and known-drift list are reconciled.
+
+### Explicitly excluded paths (3)
+
+- `openspec/changes/add-test-harness/` (PR #12) — owned by the separate SMIT-119 change; this proposal must land first and the harness branch can rebase against it.
+- `tools/openspec/` — excluded by the issue's ownership constraint; use the existing lockfile installation without changing the tooling package.
+- `tests/test-pi-cron.sh` — its declared check has no PR CI invocation and is explicitly outside SMIT-127 scope.
 
 ## Triage findings
 
