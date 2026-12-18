@@ -227,7 +227,7 @@ function prestart_privacyidea {
         # missing. New keys cannot decrypt existing tokens; restore the key
         # volume instead.
         if [ -n "$SQLALCHEMY_DATABASE_URI" ] && [[ "$SQLALCHEMY_DATABASE_URI" != sqlite:* ]] && [ ! -f "$PI_ENCFILE" ]; then
-            schema_present=$(/opt/privacyidea/bin/python - "$SQLALCHEMY_DATABASE_URI" <<'PY'
+            schema_present=$(python - "$SQLALCHEMY_DATABASE_URI" <<'PY'
 import sys
 from sqlalchemy import create_engine, inspect
 try:
@@ -296,7 +296,13 @@ PY
 
     if [ "${PI_AUTO_UPDATE}" = true ] && [ "$initialized" = 1 ]; then
         echo "Auto updating privacyIDEA..."
-        if ! privacyidea-schema-upgrade -d /opt/privacyidea/lib/privacyidea/migrations; then
+        local migration_dir
+        if ! migration_dir="$(python -c 'import os, privacyidea; print(os.path.join(os.path.dirname(privacyidea.__file__), "migrations"))')" \
+            || [ ! -d "${migration_dir}" ]; then
+            echo "[ERROR] Could not resolve the privacyIDEA migration directory." >&2
+            exit 1
+        fi
+        if ! privacyidea-schema-upgrade -d "${migration_dir}"; then
             echo "[ERROR] Schema upgrade failed. Check database connectivity and try again."
             exit 1
         fi
