@@ -359,8 +359,13 @@ jobs:
         if: matrix.arch == 'amd64'
         run: env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
 
+      # The runtime suite never pulls its MariaDB refusal fixture; fetch the
+      # default image before the check so both architecture legs are ready.
+      - name: Pull MariaDB fixture image
+        run: docker pull mariadb:10.11
+
       - name: Web audit rotation test
-        run: bash tests/test-web-audit-rotation.sh
+        run: bash tools/bats/run.sh tests/runtime/web-audit-rotation.bats
 
       - name: Assert installed privacyIDEA version
         env:
