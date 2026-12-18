@@ -341,6 +341,9 @@ jobs:
       - name: Enckey canary test
         run: bash tests/test-enckey-canary.sh
 
+      - name: Auto update test
+        run: bash tools/bats/run.sh tests/runtime/auto-update.bats
+
       # The SQLite round trip starts, stops and restarts the image, so it
       # carries its own budget of roughly 2-4 min (the starts alone are ~35-42 s)
       # and must not be folded into the 120 s compose integration timeout. It

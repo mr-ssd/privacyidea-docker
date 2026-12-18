@@ -578,6 +578,7 @@ const EXPECTED_JOB = {
   "database-uri-encoding": "test",
   "compose-hardening-image": "test",
   "enckey-canary": "test",
+  "auto-update": "test",
   "web-audit-rotation": "test",
   "backup-restore": "test",
   "backup-restore-mariadb": "test",

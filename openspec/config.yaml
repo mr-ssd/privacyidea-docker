@@ -17,7 +17,10 @@ context: |
   scheduler `rootfs/usr/local/bin/pi-cron.py` instead of gunicorn. The
   scheduler reuses the web role's configuration render (secret resolution,
   database-URI assembly and template render) without bootstrapping, and it
-  reads the same `pi.cfg` and secret files. After the configuration script
+  reads the same `pi.cfg` and secret files. When `PI_AUTO_UPDATE=true` and the
+  deployment is initialized, the configuration script resolves the
+  `migrations` directory from the installed `privacyidea` package and runs
+  `privacyidea-schema-upgrade` against it. After the configuration script
   returns and before the gunicorn `exec` on the web path, the entrypoint
   records an encryption-key canary in the privacyIDEA configuration table and
   verifies it, refusing to start when the configured key does not match the
@@ -70,6 +73,10 @@ context: |
       --pull never; CI pulls the digest-pinned alpine SUT helper image first)
     - bash tests/test-enckey-canary.sh (canary exit-status contract; starts
       containers from the already-built privacyidea:test image)
+    - bash tools/bats/run.sh tests/runtime/auto-update.bats (PI_AUTO_UPDATE
+      schema upgrade from the installed package migration directory on a fresh
+      start, a marker restart and PI_SKIP_BOOTSTRAP=true; starts containers
+      from the already-built privacyidea:test image)
     - bash tests/test-web-audit-rotation.sh (web-owned audit rotation)
     - bash tests/test-backup-restore.sh (SQLite backup and restore round trip
       on the already-built image) and env BACKUP_RESTORE_VENDOR=mariadb bash
@@ -169,6 +176,9 @@ checks:
     notes: Requires Bash, Docker Compose 2.24+, Git, jq, Python 3 and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
   - name: enckey-canary
     run: bash tests/test-enckey-canary.sh
+    notes: Requires Docker and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
+  - name: auto-update
+    run: bash tools/bats/run.sh tests/runtime/auto-update.bats
     notes: Requires Docker and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
   - name: web-audit-rotation
     run: bash tests/test-web-audit-rotation.sh

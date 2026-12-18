@@ -51,6 +51,7 @@ bash tools/bats/run.sh tests/runtime/compose-hardening.bats                    #
 bash tests/test-db-uri-encoding.sh                                             # Database URI encoding in each architecture job (Docker and built image)
 bash tools/bats/run.sh tests/unit/healthcheck-probe.bats                       # ci.yml healthcheck-probe job (local listeners, no image)
 bash tests/test-enckey-canary.sh                                               # ci.yml enckey-canary step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
+bash tools/bats/run.sh tests/runtime/auto-update.bats                          # ci.yml auto-update step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
 bash tests/test-pi-cron.sh                                                     # declared checks: pi-cron (run at Apply/Verify; no longer a ci.yml step)
 bash tests/test-web-audit-rotation.sh                                          # ci.yml web-audit-rotation step (same image prerequisite)
 bash tests/test-backup-restore.sh                                              # ci.yml round-trip step (needs make build IMAGE=privacyidea IMAGE_TAG=test)
@@ -59,7 +60,7 @@ env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh            #
 
 `tests/test-pi-cron.sh` remains the declared `pi-cron` check run at Apply and Verify, but it is no longer a pull-request CI step; pull-request CI keeps the web-audit-rotation step above. CI lint runs the checksum-verified ShellCheck v0.12.0 binary (`28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754`) at `-S error` over tracked `.sh`, `.bash`, `.bats` and `prebuildfs/usr/sbin/install_packages` files.
 
-The declared checks live in `openspec/config.yaml` (20 entries). The wrapper provisions the pinned CLI on first use. On a clean checkout, install the locked toolchain before running `test-wiring` and `release-workflow-wiring`. The OpenSpec validation job uses Node 22.24.0 for these steps. Run every command from the repository root; image-dependent runtime checks need `make build IMAGE=privacyidea IMAGE_TAG=test` and the backup/restore suite also needs jq.
+The declared checks live in `openspec/config.yaml` (21 entries). The wrapper provisions the pinned CLI on first use. On a clean checkout, install the locked toolchain before running `test-wiring` and `release-workflow-wiring`. The OpenSpec validation job uses Node 22.24.0 for these steps. Run every command from the repository root; image-dependent runtime checks need `make build IMAGE=privacyidea IMAGE_TAG=test` and the backup/restore suite also needs jq.
 
 ```bash
 bash tools/openspec/run.sh validate --all --strict        # checks: openspec-validate
@@ -77,6 +78,7 @@ make test-structure                                       # checks: structure (C
 bash tests/test-db-uri-encoding.sh                        # checks: database-uri-encoding (built privacyidea:test)
 bash tools/bats/run.sh tests/runtime/compose-hardening.bats       # checks: compose-hardening-image (built privacyidea:test)
 bash tests/test-enckey-canary.sh                          # checks: enckey-canary
+bash tools/bats/run.sh tests/runtime/auto-update.bats     # checks: auto-update
 bash tests/test-web-audit-rotation.sh                     # checks: web-audit-rotation
 bash tests/test-backup-restore.sh                         # checks: backup-restore
 env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh  # checks: backup-restore-mariadb (amd64 only)
@@ -103,7 +105,7 @@ secrets/                   generated, git-ignored dev secret files (0700 directo
 requirements.txt           psycopg2==2.9.10, gunicorn==23.0.0 (added to the venv)
 structure-tests.yaml       schemaVersion 2.0.0 (CI runs container-structure-test v1.22.1): metadata (env defaults, user nobody, workdir, entrypoint, port 8080, volume), file existence/permissions (including the readiness probe and the `curl` it uses), bash -n syntax checks, logging/audit template assertions
 run-tests.sh               integration check: waits for pi-app:8080, checks /healthz/readyz HTTP 200 and status "ready", then follows / redirect to /app/v2/ and checks privacyIDEA page content
-tests/                     helpers/load.bash: ordered bats helper loading, require_tool/require_compose/require_image and owned listener lifecycle; helpers/compose.bash: shared compose-hardening predicates (check_inventory, check_render, check_health); unit/: bats suites release-input.bats (32 scenarios), release-promotion.bats (8), healthcheck-probe.bats (16); render/: compose-hardening.bats (35) and compose-hardening-cases.bats (46); runtime/compose-hardening.bats (6); legacy scripts still in the tree: test-release-refs.sh, test-compose-secrets.sh, test-db-uri-encoding.sh, test-pi-cron.sh, test-web-audit-rotation.sh, test-enckey-canary.sh, test-backup-restore.sh, integration-provisioned-api.sh; check-release-workflow-wiring.mjs: YAML wiring and refusal fixtures; tools/bats/: pinned bats-core/helper manifest, verified wrapper and report.py; tools/openspec/check-wiring.mjs: declared-check/CI wiring guard
+tests/                     helpers/load.bash: ordered bats helper loading, require_tool/require_compose/require_image and owned listener lifecycle; helpers/compose.bash: shared compose-hardening predicates (check_inventory, check_render, check_health); unit/: bats suites release-input.bats (32 scenarios), release-promotion.bats (8), healthcheck-probe.bats (16); render/: compose-hardening.bats (35) and compose-hardening-cases.bats (46); runtime/compose-hardening.bats (6) and auto-update.bats (3); legacy scripts still in the tree: test-release-refs.sh, test-compose-secrets.sh, test-db-uri-encoding.sh, test-pi-cron.sh, test-web-audit-rotation.sh, test-enckey-canary.sh, test-backup-restore.sh, integration-provisioned-api.sh; check-release-workflow-wiring.mjs: YAML wiring and refusal fixtures; tools/bats/: pinned bats-core/helper manifest, verified wrapper and report.py; tools/openspec/check-wiring.mjs: declared-check/CI wiring guard
 README.md                  user-facing docs (partially drifted — see below)
 CLAUDE.md                  Claude-Code-specific guide (partially drifted — see below)
 prebuildfs/                /usr/sbin/install_packages helper sourced at Dockerfile:39/41
