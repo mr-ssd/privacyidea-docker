@@ -321,7 +321,7 @@ test-runtime: ## Run the built-image runtime tier
 	IMAGE="$(TEST_IMAGE)" bash tests/test-db-uri-encoding.sh
 	IMAGE="$(TEST_IMAGE)" bash tools/bats/run.sh tests/runtime/compose-hardening.bats
 	IMAGE="$(TEST_IMAGE)" bash tests/test-enckey-canary.sh
-	IMAGE="$(TEST_IMAGE)" bash tests/test-web-audit-rotation.sh
+	IMAGE="$(TEST_IMAGE)" bash tools/bats/run.sh tests/runtime/web-audit-rotation.bats
 	IMAGE="$(TEST_IMAGE)" bash tests/test-backup-restore.sh
 	IMAGE="$(TEST_IMAGE)" bash tests/test-pi-cron.sh
 	$(TEST_RUNTIME_MARIADB_CMD)
