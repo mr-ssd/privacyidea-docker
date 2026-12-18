@@ -737,36 +737,36 @@ ARCHIVE_PEPPER=$(sha256sum "$WORKDIR/interrupt/secrets/pi_pepper" | cut -d' ' -f
 bash scripts/restore.sh --secrets-only --force "$WORKDIR/interrupt.tar.gz" \
     >"$WORKDIR/interrupt.log" 2>&1 &
 INTERRUPT_PID=$!
+FIRST_WRITE_OBSERVED=0
 for _ in $(seq 1 2000); do
     if cmp -s "$SECRETS/pi_secret_key" "$WORKDIR/interrupt/secrets/pi_secret_key"; then
+        FIRST_WRITE_OBSERVED=1
         break
     fi
     sleep 0.005
 done
+if [ "$FIRST_WRITE_OBSERVED" = 0 ]; then
+    kill -TERM "$INTERRUPT_PID" 2>/dev/null || true
+    wait "$INTERRUPT_PID" || true
+    fail "the first secret write was not observed before the polling budget expired; the rollback path was not exercised"
+fi
 ALIVE=0
 kill -0 "$INTERRUPT_PID" 2>/dev/null && ALIVE=1
 kill -TERM "$INTERRUPT_PID" 2>/dev/null || true
 wait "$INTERRUPT_PID" || true
-if [ "$ALIVE" = 1 ]; then
-    echo "[interrupt] the signal landed while the second write was still running"
-else
-    echo "[interrupt] the commit completed before the signal"
+if [ "$ALIVE" = 0 ]; then
+    fail "the commit completed before the signal landed; the rollback path was not exercised"
 fi
+echo "[interrupt] the signal landed while the second write was still running"
 AFTER_SECRET=$(sha256sum "$SECRETS/pi_secret_key" | cut -d' ' -f1)
 AFTER_PEPPER=$(sha256sum "$SECRETS/pi_pepper" | cut -d' ' -f1)
-if [ "$ALIVE" = 0 ]; then
-    # The commit completed before the signal.
-    assert_equals "$AFTER_PEPPER" "$ARCHIVE_PEPPER" \
-        "an interrupted commit left a mixed credential set"
-else
-    # The interrupted commit rolled back: both members are the pre-run values.
-    assert_equals "$AFTER_SECRET" "$PRE_SECRET" \
-        "an interrupted commit did not restore the first member it wrote"
-    assert_equals "$AFTER_PEPPER" "$PRE_PEPPER" \
-        "an interrupted commit left a mixed credential set"
-    assert_contains "$WORKDIR/interrupt.log" "installation failed; restoring the previous state" \
-        "an interrupted commit did not run the verified rollback"
-fi
+# The interrupted commit rolled back: both members are the pre-run values.
+assert_equals "$AFTER_SECRET" "$PRE_SECRET" \
+    "an interrupted commit did not restore the first member it wrote"
+assert_equals "$AFTER_PEPPER" "$PRE_PEPPER" \
+    "an interrupted commit left a mixed credential set"
+assert_contains "$WORKDIR/interrupt.log" "installation failed; restoring the previous state" \
+    "an interrupted commit did not run the verified rollback"
 # The archived values again for the following scenarios.
 cp -p "$WORKDIR/good/secrets/pi_secret_key" "$SECRETS/pi_secret_key"
 cp -p "$WORKDIR/good/secrets/pi_pepper" "$SECRETS/pi_pepper"
