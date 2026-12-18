@@ -1,33 +1,36 @@
 # Tasks
 
-## 1. Baseline and fixture helpers
+## 1. Baseline and shared runtime helpers
 
-- [x] 1.1 Verify the existing pinned runtime runner before implementation with `bash tools/bats/run.sh tests/runtime/compose-hardening.bats` (6/6 scenarios passed); verify `node tools/openspec/check-wiring.mjs` (20 declared checks, 16 tracked entries, 2 helpers, 0 temporary exceptions).
-- [ ] 1.2 Add `tests/helpers/runtime.bash` with the fail-closed ownership and cleanup API in `design.md`; verify setup failure with an unavailable selected image returns nonzero, preserves the setup diagnostic, and leaves no prefixed container, volume, or network, while teardown after partial setup removes only recorded resources and retains the original failure.
-- [ ] 1.3 Load the source-only runtime helpers from `tests/helpers/load.bash`; verify existing host/render Bats suites still load without requiring Docker and `test-wiring` remains green.
+- [x] 1.1 Before implementation edits, verify the existing pinned runtime runner with `bash tools/bats/run.sh tests/runtime/compose-hardening.bats` (6/6 passed) and `node tools/openspec/check-wiring.mjs` (20 declared checks, 16 tracked entries, 2 helpers, no temporary exceptions).
+- [ ] 1.2 Add `tests/helpers/runtime.bash` with the fail-closed ownership, fixture and cleanup API in `design.md`; use an external one-shot helper probe to force failure after partial setup and verify recorded containers/volumes/networks are cleaned and the original failure is retained.
+- [ ] 1.3 Resolve the selected application image ID once per case and make every application container use that ID with `--pull=never`; verify an absent or disappearing selected image fails closed without pulling or substituting an image. Use only synthetic credentials and fixed event markers; report selected fields only (phase, status, exit code, OOM state, elapsed time), never raw logs or full inspect output.
+- [ ] 1.4 Load the source-only runtime helpers from `tests/helpers/load.bash`; verify existing host/render Bats suites still load without Docker and the wiring guard remains green.
 
-## 2. Five web audit scenarios
+## 2. Atomic five-scenario migration and runtime evidence
 
-- [ ] 2.1 Create `tests/runtime/web-audit-rotation.bats` with exactly the five specified scenarios and per-test isolated fixtures; verify `bash tools/bats/run.sh tests/runtime/web-audit-rotation.bats` reports all five named cases individually against the prebuilt `privacyidea:test` image.
-- [ ] 2.2 Verify `sqlite-default-control` reaches the configured low watermark; capture the named scenario result and row-count assertion from the declared `web-audit-rotation` check.
-- [ ] 2.3 Verify `loaded-override` rotates only the configured destination and leaves the main database unchanged; capture both counts and the named scenario result from the declared check.
-- [ ] 2.4 Verify `external-override-refusal` reports the expected refusal pair and no rotation outcome, with seeded external and main row counts unchanged before and after. Retain the MariaDB fixture unless an alternative demonstrates equivalent database refusal and row-preservation evidence; record the named scenario result from the declared check.
-- [ ] 2.5 Verify `worker-ownership` observes one lock holder, refusal by the peer, one rotation, and takeover after the holder's clean exit. The focused legacy probe at `7776e0d` passed (47.3 s): ownership web ready in 8 s/7 polls, peer refusal at 04:03:25.506Z, rotation at 04:03:32.889Z, takeover after SIGTERM, clean stop/cleanup. The prior readiness timeout was not reproduced and remains unexplained. Preserve the bounded readiness wait and diagnostics on expiry; diagnose any reproduced failure from captured evidence and do not add retries. Record the named scenario result from the declared check.
-- [ ] 2.6 Verify `drain` starts shutdown while rotation is active, observes completion before successful exit, and releases its lock; record the named scenario result from the declared check.
-- [ ] 2.7 Remove `tests/test-web-audit-rotation.sh` and only fixtures/helpers made unused by the five cases; verify no suite-specific dead helper remains and `test-wiring` accepts the replacement entry point.
+- [ ] 2.1 As one atomic migration, replace `tests/test-web-audit-rotation.sh` with `tests/runtime/web-audit-rotation.bats`, update the `web-audit-rotation` declared command and `Makefile` runtime target, and update the existing amd64/arm64 CI step to the same Bats entry point. Add a named `docker pull mariadb:10.11` CI step before the web check in both architecture legs. Preserve job/step identity and permissions; verify `node tools/openspec/check-wiring.mjs` passes after the coordinated replacement and `bash tools/bats/run.sh tests/runtime/web-audit-rotation.bats` reports exactly five named cases.
+- [ ] 2.2 Verify `sqlite-default-control` reaches the configured low watermark; retain the per-scenario result and row-count assertion from the declared `web-audit-rotation` check.
+- [ ] 2.3 Verify `loaded-override` rotates only its configured destination and leaves the main database untouched; retain before/after counts and the named scenario result from the declared check.
+- [ ] 2.4 Verify `external-override-refusal` uses one worker, emits exactly the refusal and disabled-start pair, emits no rotation outcome, and leaves seeded external and main row counts unchanged. Keep the MariaDB fixture unless equivalent serverless refusal and row-preservation evidence is demonstrated. Fail closed if its image is unavailable; the suite never pulls it. Record the named scenario result.
+- [ ] 2.5 Verify `worker-ownership` observes contention, one lock holder, a single rotation, and takeover after clean exit. The focused legacy probe at `7776e0d` passed in 47.3 s; ownership web readiness was 8 s/7 polls, the original web refusal was at 04:03:25.506Z, and the peer started at 04:03:25.508Z. That timestamp is not the peer refusal timestamp. Require the peer's own ready observation, refusal marker and absence of a peer rotation outcome, with its own timestamp captured. Keep the earlier readiness timeout unexplained and add no retries.
+- [ ] 2.6 Verify `drain` starts shutdown while rotation is active, observes completion before successful exit, and releases its lock; retain the named scenario result from the declared check.
+- [ ] 2.7 Verify the bounded diagnostics on a forced failure with a dummy marker: only synthetic credentials, fixed event markers and selected state fields are emitted, and the marker is absent from Bats output and saved evidence. Keep this helper verification inside the existing five cases; add no scenario.
 
-## 3. Check and documentation wiring
+## 3. Prerequisites and documentation
 
-- [ ] 3.1 Update the `Makefile` runtime target to invoke the Bats suite; verify the target invokes the same suite entry point as the declared check.
-- [ ] 3.2 Update the `web-audit-rotation` declaration and context in `openspec/config.yaml`; retain the check name and document built-image prerequisites. Verify `bash tools/openspec/run.sh validate --all --strict` and `bash tools/openspec/run.sh validate --archived`.
-- [ ] 3.3 Update the existing amd64 and arm64 web audit step in `.github/workflows/ci.yml` to the same Bats entry point without changing job/step identity or permissions; verify `test-wiring` maps both architecture legs and the declared check to that entry point.
-- [ ] 3.4 Inspect `tools/openspec/check-wiring.mjs` against the replacement path and existing Bats wrapper mapping; change it only if required. Verify `node tools/openspec/check-wiring.mjs` passes with the final tracked entry set.
-- [ ] 3.5 Update `AGENTS.md` runtime command, scenario summary, and test inventory; verify the described command and five-case scope match the declared check and suite.
-- [ ] 3.6 Update `CLAUDE.md` runtime command, scenario summary, and prerequisites; verify the description matches the declared check and suite.
-- [ ] 3.7 Update `README.md` runtime-tier description and remove the stale MariaDB refusal attribution; verify the tier command and coverage description match the declared check and suite.
-- [ ] 3.8 Update `openspec/specs/test-harness/spec.md` to reflect the retained web audit scenario contract; verify the delta with `bash tools/openspec/run.sh validate update-web-audit-rotation-tests --strict --json`.
+- [ ] 3.1 Update `openspec/config.yaml` check notes and context to document Bash, Python 3, curl, tar, gzip, xz, sha256sum, mktemp, mv, ln, readlink, dirname, basename, cat, grep and sed for `tools/bats/run.sh`; note first-use pinned archive fetching, Docker, the built application image, and the selected preloaded MariaDB image. Specify `MARIADB_IMAGE` defaults to `mariadb:10.11`, an explicit override must already exist locally, and the suite does not pull either image. Verify the declared command and notes match CI acquisition.
+- [ ] 3.2 Update `AGENTS.md` command blocks, runtime tier prerequisites and test inventory with the same host toolchain, app image, MariaDB preload, `MARIADB_IMAGE` behavior and named five-case command; verify each described command matches the declared check.
+- [ ] 3.3 Update `CLAUDE.md` command blocks and suite description with the same prerequisites, MariaDB preload and `MARIADB_IMAGE` behavior; verify the description matches the declared check and CI step.
+- [ ] 3.4 Update `README.md` runtime command/table and prerequisites with the same host toolchain, app image and MariaDB image acquisition/override behavior; correct the stale MariaDB attribution at the audit rotation section. Verify both descriptions match the five-case suite.
+- [ ] 3.5 Inspect `tools/openspec/check-wiring.mjs` mapping; no guard code change is expected. Verify `node tools/openspec/check-wiring.mjs` passes after task 2.1's atomic path/declaration/CI update.
+- [ ] 3.6 Verify the authored `specs/test-harness/spec.md` delta matches the five retained cases and named reporting. Apply must not edit `openspec/specs/`; the authored delta remains the source and archive merges it.
 
 ## 4. Integrated evidence
 
-- [ ] 4.1 Run the final declared `web-audit-rotation` check against the built image and confirm all five named scenarios pass; preserve its per-scenario output as the acceptance evidence.
-- [ ] 4.2 Run the final wiring guard, `node tools/openspec/check-wiring.mjs`, and strict OpenSpec validation, `bash tools/openspec/run.sh validate --all --strict`; record results on the exact handed-off head. Run the declared archived validation, `bash tools/openspec/run.sh validate --archived`, as well.
+- [ ] 4.1 Run the final declared `web-audit-rotation` check on the built application image with the preloaded selected MariaDB fixture; retain all five named results and scenario evidence.
+- [ ] 4.2 Run `node tools/openspec/check-wiring.mjs`, `bash tools/openspec/run.sh validate --all --strict`, and `bash tools/openspec/run.sh validate --archived`; record each command and result on the exact handed-off head.
+
+## Workflow follow-up
+
+- Archive the change only after the maintainer accepts the open multi-worker coverage withdrawal and diagnostics-only deferral, and Proposal Review approves the complete artifacts.
