@@ -47,7 +47,8 @@ RUN set -eux; \
 
 FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
 ARG PI_HOME
-LABEL maintainer="Sida Say <sida@kheek.com>"
+LABEL maintainer="Sida Say <sida@kheek.com>" \
+    org.opencontainers.image.source="https://github.com/mr-ssd/privacyidea-docker"
 ENV PI_SKIP_BOOTSTRAP=false \
     PI_AUTO_UPDATE=false \
     PI_DB_VENDOR=sqlite \

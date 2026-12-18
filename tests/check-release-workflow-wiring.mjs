@@ -143,6 +143,13 @@ function checkFeeder(workflow) {
   }
 }
 
+function checkContainerSourceLabel() {
+  const dockerfile = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8')
+  assert.ok(dockerfile.split('\n').some(line =>
+    line.trim() === 'org.opencontainers.image.source="https://github.com/mr-ssd/privacyidea-docker"'),
+  'Dockerfile: missing canonical OCI source label for GHCR package association')
+}
+
 function checkMutations(yaml, baseline, feederBaseline) {
   const fixture = mkdtempSync(join(tmpdir(), 'release-wiring-'))
   try {
@@ -151,6 +158,7 @@ function checkMutations(yaml, baseline, feederBaseline) {
     mkdirSync(join(fixture, 'tools/openspec'), { recursive: true })
     const script = join(fixture, 'tests/check-release-workflow-wiring.mjs')
     copyFileSync(new URL(import.meta.url), script)
+    copyFileSync(new URL('../Dockerfile', import.meta.url), join(fixture, 'Dockerfile'))
     const feeder = join(fixture, feederPath)
     writeFileSync(feeder, yaml.stringify(feederBaseline))
     const release = join(fixture, releasePath)
@@ -248,6 +256,7 @@ try {
   checkRelease(release)
   const feeder = readWorkflow(yaml, feederPath)
   checkFeeder(feeder)
+  checkContainerSourceLabel()
   if (process.argv[2] !== '--check-only') checkMutations(yaml, release, feeder)
   console.log('Release workflow wiring passed' + (process.argv[2] === '--check-only' ? '' : ', including refusal fixtures'))
 } catch (error) {
