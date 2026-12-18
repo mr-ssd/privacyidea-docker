@@ -5,6 +5,7 @@
 # named scenario; no network, GitHub or Docker is used.
 
 load "${BATS_TEST_DIRNAME}/../helpers/load.bash"
+bats_require_minimum_version 1.5.0
 
 RELEASE_SCRIPT="${BATS_TEST_DIRNAME}/../../.github/scripts/resolve-release-input.sh"
 

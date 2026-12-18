@@ -35,13 +35,22 @@ setup_file() {
         exit "$result"
       ' _ "$HELPER" "$ROOT" ) >"$BASELINE" 2>&1 || status=$?
   printf '%s\n' "$status" >"$BATS_FILE_TMPDIR/baseline.status"
-  local pair label file
+  local pair label file config_json rendered
   for pair in "root:docker-compose.yml" "example:example/docker-compose-posgresql.yml"; do
     label="${pair%%:*}"
     file="${pair#*:}"
-    if ! ( cd "$ROOT" && env -i PATH="$PATH" docker compose --profile '*' --env-file /dev/null -f "$file" config --format json ) \
-        | jq -r '.services | keys[]' > "$BATS_FILE_TMPDIR/${label}-services.txt"; then
+    if ! config_json="$( cd "$ROOT" && env -i PATH="$PATH" docker compose --profile '*' --env-file /dev/null -f "$file" config --format json )"; then
       printf 'docker compose config failed for %s\n' "$file" >&2
+      return 1
+    fi
+    rendered="$BATS_FILE_TMPDIR/${label}-rendered.json"
+    printf '%s\n' "$config_json" > "$rendered"
+    if ! jq -r '.services | keys[]' "$rendered" > "$BATS_FILE_TMPDIR/${label}-services.txt"; then
+      printf 'could not read services from rendered %s\n' "$file" >&2
+      return 1
+    fi
+    if [[ ! -s "$BATS_FILE_TMPDIR/${label}-services.txt" ]]; then
+      printf 'no services rendered for %s\n' "$file" >&2
       return 1
     fi
   done
@@ -62,6 +71,9 @@ assert_file_rule_line() {
 assert_rule_for_file() {
   local file="$1" label="$2" rulespec="$3"
   local service
+  if [[ ! -s "$BATS_FILE_TMPDIR/${label}-services.txt" ]]; then
+    fail "compose-rule rule=services-present file=$file service=-"
+  fi
   while IFS= read -r service; do
     [[ -n "$service" ]] || continue
     case "$rulespec" in

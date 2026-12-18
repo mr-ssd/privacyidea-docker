@@ -141,6 +141,49 @@ try {
     ));
   }, "declared check 'release-input-tests' has no pull-request CI step running exact command"));
 
+  passed.push(expectRefusal(base, "inert echo path in declaration and CI", (root) => {
+    writeConfig(root, configText(root).replace(
+      "    run: bash tools/bats/run.sh tests/unit/release-input.bats",
+      "    run: echo tests/unit/release-input.bats",
+    ));
+    writeCi(root, ciText(root).replace(
+      "        run: bash tools/bats/run.sh tests/unit/release-input.bats",
+      "        run: echo tests/unit/release-input.bats",
+    ));
+  }, "must be the sole suite argument of 'bash tools/bats/run.sh'"));
+
+  passed.push(expectRefusal(base, "job-level continue-on-error on required gate", (root) => {
+    writeCi(root, ciText(root).replace(
+      "  release-input:\n    name: Release input validation",
+      "  release-input:\n    name: Release input validation\n    continue-on-error: true",
+    ));
+  }, "sets continue-on-error; required jobs must not suppress failures"));
+
+  passed.push(expectRefusal(base, "step-level continue-on-error on required gate", (root) => {
+    writeCi(root, ciText(root).replace(
+      "      - name: Test release input resolution\n        run: bash tools/bats/run.sh tests/unit/release-input.bats",
+      "      - name: Test release input resolution\n        continue-on-error: true\n        run: bash tools/bats/run.sh tests/unit/release-input.bats",
+    ));
+  }, "required gate 'release-input-tests' step sets continue-on-error"));
+
+  passed.push(expectRefusal(base, "non-literal continue-on-error expression", (root) => {
+    writeCi(root, ciText(root).replace(
+      "  release-input:\n    name: Release input validation",
+      "  release-input:\n    name: Release input validation\n    continue-on-error: ${{ github.event_name == 'push' }}",
+    ));
+  }, "sets continue-on-error; required jobs must not suppress failures"));
+
+  passed.push(expectRefusal(base, "non-pull_request workflow trigger", (root) => {
+    writeCi(root, ciText(root).replace("on:\n  pull_request:", "on:\n  workflow_dispatch:"));
+  }, "must run only on pull_request"));
+
+  passed.push(expectRefusal(base, "filtered pull_request trigger", (root) => {
+    writeCi(root, ciText(root).replace(
+      "on:\n  pull_request:",
+      "on:\n  pull_request:\n    branches: [main]",
+    ));
+  }, "pull_request trigger must be unfiltered"));
+
   passed.push(expectRefusal(base, "commented-out CI step", (root) => {
     writeCi(root, ciText(root).replace(
       "      - name: Test release promotion offline\n        run: bash tools/bats/run.sh tests/unit/release-promotion.bats",

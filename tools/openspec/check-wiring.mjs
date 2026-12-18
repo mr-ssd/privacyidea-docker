@@ -6,6 +6,10 @@
 // helpers with git ls-files -s -z; validates the Compose integration exception
 // structurally; forbids nested suite dispatch; resolves Make targets; and
 // enforces explicit temporary legacy exceptions with a removal condition.
+//
+// Known limit (recorded follow-up for the maintainer): Make recipe bodies and
+// tier membership are not structurally validated. The CI-step/target checks
+// and `make test` in CI cover most of the risk.
 import { readFileSync, lstatSync, existsSync } from "node:fs";
 import { join, relative, resolve, posix } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -283,15 +287,6 @@ if (checks.length > 0) {
     declaredByName.set(name, { run, tokens });
 
     const pathTokens = tokens.filter((t) => t.startsWith("tests/") || t.startsWith("tools/"));
-    for (const token of pathTokens) {
-      if (!verifyTrackedRegular(token, `checks: '${name}'`)) continue;
-      if (token.startsWith("tests/")) {
-        // A script may back more than one declared variant (for example the
-        // backup-restore MariaDB check); the exact argv still has one CI step.
-        if (!wiredBy.has(token)) wiredBy.set(token, name);
-      }
-    }
-
     const batsIdx = tokens.indexOf("tools/bats/run.sh");
     if (batsIdx !== -1) {
       if (
@@ -304,6 +299,30 @@ if (checks.length > 0) {
         problems.push(
           `checks: '${name}' must use exactly 'bash tools/bats/run.sh <one tracked tests/*.bats suite>'`,
         );
+      }
+    }
+    for (const token of pathTokens) {
+      if (!verifyTrackedRegular(token, `checks: '${name}'`)) continue;
+      if (token.startsWith("tests/")) {
+        // A migrated .bats path is covered only as the sole suite argument of
+        // the pinned wrapper; an inert echo/path token earns no coverage.
+        if (token.endsWith(".bats")) {
+          const wrapped =
+            tokens.length === 3 &&
+            tokens[0] === "bash" &&
+            tokens[1] === "tools/bats/run.sh" &&
+            tokens[2] === token;
+          if (!wrapped) {
+            problems.push(
+              `checks: '${name}' migrated path '${relPath(token)}' must be the sole suite argument of ` +
+                "'bash tools/bats/run.sh'",
+            );
+            continue;
+          }
+        }
+        // A script may back more than one declared variant (for example the
+        // backup-restore MariaDB check); the exact argv still has one CI step.
+        if (!wiredBy.has(token)) wiredBy.set(token, name);
       }
     }
 
@@ -584,6 +603,41 @@ if (!ci || Object.keys(jobs).length === 0) {
   problems.push(".github/workflows/ci.yml has no jobs");
 }
 
+function validatePullRequestTrigger(ciDoc) {
+  const on = ciDoc?.on;
+  if (on === undefined || on === null) {
+    problems.push(".github/workflows/ci.yml must declare an unfiltered pull_request trigger under top-level on");
+    return;
+  }
+  let triggers = [];
+  let prConfig = null;
+  if (typeof on === "string") {
+    triggers = [on];
+  } else if (Array.isArray(on)) {
+    triggers = on.map((item) => String(item));
+  } else if (typeof on === "object") {
+    triggers = Object.keys(on);
+    prConfig = on.pull_request;
+  } else {
+    problems.push(".github/workflows/ci.yml top-level on must be a pull_request trigger");
+    return;
+  }
+  if (triggers.length !== 1 || triggers[0] !== "pull_request") {
+    problems.push(
+      ".github/workflows/ci.yml must run only on pull_request; found triggers: " +
+        quoteControlChars(triggers.join(", ")),
+    );
+    return;
+  }
+  if (prConfig === undefined || prConfig === null) return;
+  if (typeof prConfig === "object" && !Array.isArray(prConfig) && Object.keys(prConfig).length === 0) return;
+  problems.push(
+    ".github/workflows/ci.yml pull_request trigger must be unfiltered (no branch/path/type filters)",
+  );
+}
+
+validatePullRequestTrigger(ci);
+
 function normalizeCondition(value) {
   if (value === undefined || value === null) return null;
   if (typeof value === "boolean") return value ? "true" : "false";
@@ -601,6 +655,12 @@ function conditionState(value) {
   if (norm === "always()") return "known-always";
   if (/^matrix\.arch == ['"]amd64['"]$/.test(norm)) return "known-amd64";
   return "unknown";
+}
+
+function failureSuppressionDisabled(value) {
+  if (value === false) return true;
+  if (typeof value === "string") return normalizeCondition(value) === "false";
+  return false;
 }
 
 function stepLabel(jobId, step, index) {
@@ -726,6 +786,14 @@ for (const [name, entry] of declaredByName.entries()) {
     problems.push(`declared check '${name}' expects CI job '${expectedJob}', which is missing`);
     continue;
   }
+  if (
+    jobs[expectedJob]["continue-on-error"] !== undefined &&
+    !failureSuppressionDisabled(jobs[expectedJob]["continue-on-error"])
+  ) {
+    problems.push(
+      `required gate '${name}' job '${expectedJob}' sets continue-on-error; required jobs must not suppress failures`,
+    );
+  }
   const exact = exactStepByCommand.get(entry.run) ?? [];
   if (exact.length === 0) {
     const embedded = commandLinesInSteps.filter((item) => item.line === entry.run);
@@ -752,6 +820,14 @@ for (const [name, entry] of declaredByName.entries()) {
   if (match.jobId !== expectedJob) {
     problems.push(
       `declared check '${name}' must run in CI job '${expectedJob}' at its tier, found in '${match.jobId}'`,
+    );
+  }
+  if (
+    match.step["continue-on-error"] !== undefined &&
+    !failureSuppressionDisabled(match.step["continue-on-error"])
+  ) {
+    problems.push(
+      `required gate '${name}' step sets continue-on-error; required steps must not suppress failures`,
     );
   }
   if (EXPECTED_HOST_JOBS.has(expectedJob) && jobs[expectedJob]?.["runs-on"] !== "ubuntu-24.04") {
@@ -799,13 +875,17 @@ console.log(
 
 if (fixturesEnabled) {
   const fixtureScript = join(import.meta.dirname, "check-wiring-fixtures.mjs");
-  if (existsSync(fixtureScript)) {
-    const fixtureRun = spawnSync(process.execPath, [fixtureScript, join(import.meta.dirname, "check-wiring.mjs")], {
-      stdio: "inherit",
-      env: { ...process.env, CHECK_WIRING_LIVE_ROOT: REPO_ROOT },
-    });
-    if (fixtureRun.status !== 0) {
-      process.exit(1);
-    }
+  if (!existsSync(fixtureScript)) {
+    console.error(
+      `check-wiring: FAIL missing committed mutation fixtures script: ${rel(fixtureScript)}`,
+    );
+    process.exit(1);
+  }
+  const fixtureRun = spawnSync(process.execPath, [fixtureScript, join(import.meta.dirname, "check-wiring.mjs")], {
+    stdio: "inherit",
+    env: { ...process.env, CHECK_WIRING_LIVE_ROOT: REPO_ROOT },
+  });
+  if (fixtureRun.error || fixtureRun.status !== 0) {
+    process.exit(1);
   }
 }

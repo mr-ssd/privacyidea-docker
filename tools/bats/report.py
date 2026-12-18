@@ -28,8 +28,6 @@ DEFAULT_MAX_ANNOTATIONS = 10
 GITHUB_TOTAL_ANNOTATION_CAP = 50
 MAX_TITLE_CHARS = 200
 MAX_MESSAGE_CHARS = 500
-SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@/+-]{1,80}$")
-SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9._:/@%+,\- ]{1,80}$")
 COMPOSE_RULE_RE = re.compile(
     r"compose-rule rule=([a-z0-9-]+) file=([A-Za-z0-9._/-]+) service=([A-Za-z0-9._-]+)"
 )
@@ -224,35 +222,6 @@ def cross_check(report: Report, declarations: list[Declaration], declared_duplic
     report.unknown_results = sorted(result_names - declared_names)
 
 
-def captured_output_values(failure_text: str) -> list[str]:
-    values: list[str] = []
-    in_output_block = False
-    for raw in failure_text.splitlines():
-        line = raw.strip()
-        if in_output_block:
-            if line == "--":
-                in_output_block = False
-            elif line:
-                values.append(line.lstrip("- ").strip())
-            continue
-        m = re.match(r"^output(?:\s*\([0-9]+ lines\))?\s*:\s*(.*)$", line)
-        if m:
-            after = m.group(1).strip()
-            if after:
-                values.append(after)
-            else:
-                in_output_block = True
-    return [v for v in values if v]
-
-
-def safe_value(value: str, captured: list[str]) -> str | None:
-    if not SAFE_VALUE_RE.match(value):
-        return None
-    if any(cap and (cap == value or cap in value or value in cap) for cap in captured):
-        return None
-    return value
-
-
 def safe_failure_message(failure_text: str, setup: bool = False) -> str:
     """Return a fixed identifier plus explicitly safe typed values only."""
     m = COMPOSE_RULE_RE.search(failure_text)
@@ -285,23 +254,6 @@ def safe_failure_message(failure_text: str, setup: bool = False) -> str:
             assertion = m.group(1)
     if setup:
         return "setup_file=failed"
-    if assertion in ("assert_equal", "assert_not_equal"):
-        captured = captured_output_values(failure_text)
-        fields: dict[str, str] = {}
-        for raw in failure_text.splitlines():
-            line = raw.strip()
-            m = re.match(r"^(expected|actual)\s*:\s*(.*)$", line)
-            if not m:
-                continue
-            value = safe_value(m.group(2).strip(), captured)
-            if value is not None:
-                fields["expected" if m.group(1) == "expected" else "observed"] = value
-        parts = [f"assertion={assertion}"]
-        if "expected" in fields:
-            parts.append(f"expected={fields['expected']}")
-        if "observed" in fields:
-            parts.append(f"observed={fields['observed']}")
-        return " ".join(parts)
     if assertion:
         return f"assertion={assertion}"
     return "assertion=failed"
