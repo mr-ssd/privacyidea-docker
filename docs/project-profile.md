@@ -56,14 +56,14 @@ The URI suite mirrors the production encoding and URI assembly, so production ch
 
 ## Runtime and configuration
 
-The startup sequence selects the mount root, sources pre-configuration and pre-startup hooks, then sources `configure_privacyidea.sh` before launching Gunicorn (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:14-31`). Hook scripts are sourced in sorted glob order (`rootfs/usr/local/bin/_privacyidea_common.sh:3-24`). Configure owns generated `pi.cfg`, database URI assembly, file/script handling, bootstrap, keys/admin, and optional schema upgrade (`rootfs/usr/local/bin/configure_privacyidea.sh:19-103,120-196,205-309`). The entrypoint uses `exec` for Gunicorn, making it a direct child of `tini` for signal delivery (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:33-50`).
+The startup sequence selects the mount root, sources pre-configuration and pre-startup hooks, then sources `configure_privacyidea.sh` before launching Gunicorn (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:14-31`). Hook scripts are sourced in sorted glob order (`rootfs/usr/local/bin/_privacyidea_common.sh:3-24`). Configure owns generated `pi.cfg`, database URI assembly, file/script handling, bootstrap, keys/admin, and optional schema upgrade (`generate_pi_config`, `prestart_privacyidea`, and `render_privacyidea_config` in `rootfs/usr/local/bin/configure_privacyidea.sh`). The entrypoint uses `exec` for Gunicorn, making it a direct child of `tini` for signal delivery (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:33-50`).
 
 | Main inputs and defaults | Source owner and evidence |
 | --- | --- |
 | `PI_DATA_DIR=/data/privacyidea` (persistent data and SQLite DB); `PI_CFG_DIR=/etc/privacyidea`; `PI_CFG_FILE=pi.cfg`; image volume is `/data/privacyidea` | Docker defaults and volume: `Dockerfile:51-69`; SQLite URI: `rootfs/usr/local/bin/configure_privacyidea.sh:79-95`; generated config path: `rootfs/usr/local/bin/configure_privacyidea.sh:106-117` |
 | `PI_DB_VENDOR=sqlite`; empty `SQLALCHEMY_DATABASE_URI` selects `PI_DB_*` construction, while a supplied URI overrides those fields. SQLite stores `privacyidea.db` under `PI_DATA_DIR`; non-SQLite vendor inputs and DB password are required when constructing that URI. | Image default: `Dockerfile:51-55`; selection, URI override, and vendor-specific URI: `rootfs/usr/local/bin/configure_privacyidea.sh:19-103` |
 | `PI_SECRET_KEY` and `PI_PEPPER` are required; there is no source default. | Template exits if either is missing: `rootfs/opt/templates/pi-config.template:5-13` |
-| `PI_SKIP_BOOTSTRAP=false`; `PI_AUTO_UPDATE=false`. Bootstrap marker is `${PI_DATA_DIR}/.privacyidea_initialized`; update runs the schema upgrade when enabled. | Image defaults: `Dockerfile:51-55`; bootstrap and marker: `rootfs/usr/local/bin/configure_privacyidea.sh:198-220,248-295`; schema upgrade: `rootfs/usr/local/bin/configure_privacyidea.sh:297-304` |
+| `PI_SKIP_BOOTSTRAP=false`; `PI_AUTO_UPDATE=false`. Bootstrap marker is `${PI_DATA_DIR}/.privacyidea_initialized`; update runs the schema upgrade when enabled. | Image defaults: `Dockerfile:51-55`; bootstrap, marker and schema upgrade: `prestart_privacyidea` in `rootfs/usr/local/bin/configure_privacyidea.sh` |
 | `PI_LOGLEVEL=INFO`; `PI_LOGFILE` unset uses stdout, a real path selects rotating-file logging; logging config defaults to `/opt/privacyidea/pi-logging.yml`. | Template defaults: `rootfs/opt/templates/pi-config.template:31-33`; log level and destination: `rootfs/usr/local/bin/configure_privacyidea.sh:120-164`; handlers: `rootfs/opt/privacyidea/pi-logging.yml:7-25` |
 | Plain HTTP Gunicorn bind defaults to `0.0.0.0:8080`; `GUNICORN_BIND` overrides `GUNICORN_HOST` and `GUNICORN_PORT`. | `rootfs/opt/privacyidea/gunicorn_conf.py:12-19` |
 | TLS activates only if both `/etc/privacyidea/server.key` and `/etc/privacyidea/server.crt` exist; bind is `GUNICORN_BIND` if set, otherwise `0.0.0.0:${PI_SSLPORT:-8443}`. Port 8443 is not declared by the image. | `rootfs/usr/local/bin/privacyidea_entrypoint.sh:39-50`; declared port and volume: `Dockerfile:68-70` |
@@ -95,7 +95,7 @@ README summarizes registries and tag channels (`README.md:17-40`): stable releas
 ## Repository layout
 
 - Root: Dockerfile, requirements, Makefile, README, and demo/test Compose files (`Dockerfile:1-70`; `requirements.txt:1-11`; `Makefile:1-40`; `docker-compose.yml:1-57`; `docker-compose-test.yml:1-34`).
-- `rootfs/`: entrypoint/configuration scripts, templates, and Gunicorn/logging configuration (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:1-55`; `rootfs/usr/local/bin/configure_privacyidea.sh:1-309`; `rootfs/opt/templates/pi-config.template:1-42`; `rootfs/opt/privacyidea/gunicorn_conf.py:1-67`).
+- `rootfs/`: entrypoint/configuration scripts, templates, and Gunicorn/logging configuration (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:1-55`; `rootfs/usr/local/bin/configure_privacyidea.sh:1-342`; `rootfs/opt/templates/pi-config.template:1-42`; `rootfs/opt/privacyidea/gunicorn_conf.py:1-67`).
 - `.github/workflows/`: CI, release, and upstream version-check workflows (`.github/workflows/ci.yml`; `.github/workflows/release.yml:1-749`; `.github/workflows/check-pi-version.yml:1-230`).
 - `.github/scripts/`: release input resolution and promotion helpers (`.github/scripts/resolve-release-input.sh:1-252`; `.github/scripts/promote-release.sh`; `.github/scripts/release-refs.sh`).
 - `tests/`: release input, promotion and ref tests, the structural workflow guard, the DB URI contract mirror, and the provisioned API integration script.
@@ -105,7 +105,7 @@ README summarizes registries and tag channels (`README.md:17-40`): stable releas
 
 - Compare dependency pins in contributor guidance with `requirements.txt:1-11`.
 - `CLAUDE.md` places `pre-startup` after configuration; the entrypoint runs both hook directories before sourcing configure (`CLAUDE.md:30-34`; `rootfs/usr/local/bin/privacyidea_entrypoint.sh:23-31`).
-- README says `PI_AUTO_UPDATE` updates privacyIDEA to the latest version; source runs a schema upgrade (`README.md:114`; `rootfs/usr/local/bin/configure_privacyidea.sh:297-303`).
+- README says `PI_AUTO_UPDATE` updates privacyIDEA to the latest version; source runs a schema upgrade (`README.md:114`; `prestart_privacyidea` in `rootfs/usr/local/bin/configure_privacyidea.sh`).
 - README’s TLS description does not fully express that both files are required or that `GUNICORN_BIND` overrides `PI_SSLPORT` (`README.md:110`; `rootfs/usr/local/bin/privacyidea_entrypoint.sh:39-50`).
 - README and runbook together describe tag behavior; consult both because mutable aliases and rebuild routes have distinct rules (`README.md:24-40`; `docs/release-runbook.md:5-16`).
 - No claim is made here about successful execution of CI or release workflows, remote registry contents, real deployment mounts/proxies, or whether user-provided environment values work in every deployment. Those require environment-specific verification.

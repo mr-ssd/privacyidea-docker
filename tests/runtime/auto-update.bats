@@ -15,6 +15,7 @@ DK_TIMEOUT=60
 WAIT_LIMIT=90
 SECRET_KEY_VALUE="auto-update-test-secret"
 PEPPER_VALUE="auto-update-test-pepper"
+BOOTSTRAP_TABLES_LINE="Generating privacyIDEA database tables"
 AUTO_UPDATE_LINE="Auto updating privacyIDEA..."
 AUTO_UPDATE_DONE_LINE="privacyIDEA successfully updated."
 CANARY_INSTALLED_LINE="[enckey-canary] Installed __enckey_canary_v1."
@@ -22,35 +23,42 @@ CANARY_VERIFIED_LINE="[enckey-canary] __enckey_canary_v1 verified. The encryptio
 STARTING_LINE="[PrivacyIDEA] Starting privacyIDEA."
 
 setup() {
-  require_tool docker
-  require_image "$IMAGE_REF"
   PREFIX="auto-update-$$-${BATS_TEST_NUMBER}"
   WORKDIR="$BATS_TEST_TMPDIR"
+  OWNED_CONTAINERS=()
+  OWNED_VOLUMES=()
+  require_tool docker
+  require_image "$IMAGE_REF"
 }
 
 cleanup_containers() {
-  local ids
-  if ids=$(timeout 30 docker ps -aq --filter "name=^${PREFIX}" 2>/dev/null); then
-    if [ -n "$ids" ]; then
-      # shellcheck disable=SC2086 # one id per word, on purpose
-      timeout 30 docker rm -f $ids >/dev/null 2>&1 || true
-    fi
-  fi
+  [ -n "${PREFIX:-}" ] || return 0
+  local name
+  for name in "${OWNED_CONTAINERS[@]:-}"; do
+    [ -n "$name" ] || continue
+    timeout 30 docker rm -f "$name" >/dev/null 2>&1 || true
+  done
 }
 
 cleanup_volumes() {
-  local ids
-  if ids=$(timeout 30 docker volume ls -q --filter "name=^${PREFIX}" 2>/dev/null); then
-    if [ -n "$ids" ]; then
-      # shellcheck disable=SC2086 # one id per word, on purpose
-      timeout 30 docker volume rm -f $ids >/dev/null 2>&1 || true
-    fi
-  fi
+  [ -n "${PREFIX:-}" ] || return 0
+  local name
+  for name in "${OWNED_VOLUMES[@]:-}"; do
+    [ -n "$name" ] || continue
+    timeout 30 docker volume rm -f "$name" >/dev/null 2>&1 || true
+  done
 }
 
 teardown() {
   cleanup_containers
   cleanup_volumes
+}
+
+create_volume() {
+  local name="$1" volume="${PREFIX}-${name}"
+  timeout "$DK_TIMEOUT" docker volume create "$volume" >/dev/null \
+    || fail "creating the ${name} data volume failed"
+  OWNED_VOLUMES+=("$volume")
 }
 
 start_container() {
@@ -63,6 +71,7 @@ start_container() {
     -e PI_PEPPER="$PEPPER_VALUE" \
     -p 127.0.0.1::8080 "$@" "$IMAGE_REF" >/dev/null \
     || fail "starting container ${name} failed"
+  OWNED_CONTAINERS+=("${PREFIX}-${name}")
 }
 
 stop_container() {
@@ -151,8 +160,7 @@ bootstrap_initialized_volume() {
 @test "fresh SQLite deployment with PI_AUTO_UPDATE=true upgrades and reaches gunicorn" {
   local volume="${PREFIX}-fresh"
   local path
-  timeout "$DK_TIMEOUT" docker volume create "$volume" >/dev/null \
-    || fail "creating the fresh data volume failed"
+  create_volume fresh
   path="$(expected_migration_path)" || fail "resolving the installed migration directory failed"
 
   start_container fresh "$volume" -e PI_AUTO_UPDATE=true
@@ -170,6 +178,8 @@ bootstrap_initialized_volume() {
   assert_log_contains "$log" "$CANARY_INSTALLED_LINE" "the canary did not run after the upgrade"
   assert_log_contains "$log" "$STARTING_LINE" "the fresh start did not reach gunicorn"
   assert_log_order "$log" "$AUTO_UPDATE_LINE" "$AUTO_UPDATE_DONE_LINE" "upgrade order is wrong"
+  assert_log_order "$log" "$BOOTSTRAP_TABLES_LINE" "$AUTO_UPDATE_LINE" \
+    "the schema upgrade did not run after the first bootstrap in the same start"
   assert_log_order "$log" "$AUTO_UPDATE_DONE_LINE" "$CANARY_INSTALLED_LINE" \
     "the canary did not run after the schema upgrade"
   assert_log_order "$log" "$CANARY_INSTALLED_LINE" "$STARTING_LINE" \
@@ -183,14 +193,13 @@ bootstrap_initialized_volume() {
 
   run timeout "$DK_TIMEOUT" docker run --rm --entrypoint /bin/grep "$IMAGE_REF" \
     -F "/opt/privacyidea/lib/" /usr/local/bin/configure_privacyidea.sh
-  assert_failure
+  assert_failure 1
 }
 
 @test "restart with the bootstrap marker present runs the schema upgrade" {
   local volume="${PREFIX}-restart"
   local path
-  timeout "$DK_TIMEOUT" docker volume create "$volume" >/dev/null \
-    || fail "creating the restart data volume failed"
+  create_volume restart
   path="$(expected_migration_path)" || fail "resolving the installed migration directory failed"
 
   bootstrap_initialized_volume "$volume" bootstrap
@@ -208,10 +217,13 @@ bootstrap_initialized_volume() {
   assert_log_contains "$log" "Using path '${path}' for the migration." \
     "the marker restart did not use the installed package migration directory"
   assert_log_contains "$log" "$AUTO_UPDATE_DONE_LINE" "the marker restart schema upgrade did not succeed"
+  assert_log_contains "$log" "$CANARY_VERIFIED_LINE" "the canary did not verify after the upgrade"
   assert_log_contains "$log" "$STARTING_LINE" "the marker restart did not reach gunicorn"
   assert_log_order "$log" "$AUTO_UPDATE_LINE" "$AUTO_UPDATE_DONE_LINE" "upgrade order is wrong"
-  assert_log_order "$log" "$AUTO_UPDATE_DONE_LINE" "$STARTING_LINE" \
-    "gunicorn started before the schema upgrade finished"
+  assert_log_order "$log" "$AUTO_UPDATE_DONE_LINE" "$CANARY_VERIFIED_LINE" \
+    "the canary did not verify after the schema upgrade"
+  assert_log_order "$log" "$CANARY_VERIFIED_LINE" "$STARTING_LINE" \
+    "gunicorn started before the canary verified"
 
   run grep -Fc -- "$AUTO_UPDATE_LINE" "$log"
   assert_success
@@ -221,8 +233,7 @@ bootstrap_initialized_volume() {
 @test "skipped bootstrap over an initialized database with PI_AUTO_UPDATE=true upgrades" {
   local volume="${PREFIX}-skip"
   local path
-  timeout "$DK_TIMEOUT" docker volume create "$volume" >/dev/null \
-    || fail "creating the skip-bootstrap data volume failed"
+  create_volume skip
   path="$(expected_migration_path)" || fail "resolving the installed migration directory failed"
 
   bootstrap_initialized_volume "$volume" bootstrap
@@ -232,8 +243,8 @@ bootstrap_initialized_volume() {
     || fail "removing the bootstrap marker failed"
   run timeout "$DK_TIMEOUT" docker run --rm --entrypoint /bin/bash \
     -v "${volume}:/data/privacyidea" "$IMAGE_REF" \
-    -c 'test -f /data/privacyidea/.privacyidea_initialized'
-  assert_failure
+    -c 'test ! -f /data/privacyidea/.privacyidea_initialized'
+  assert_success
 
   start_container skip "$volume" -e PI_SKIP_BOOTSTRAP=true -e PI_AUTO_UPDATE=true
   if ! wait_ready skip; then
@@ -257,4 +268,54 @@ bootstrap_initialized_volume() {
     "the canary did not verify after the schema upgrade"
   assert_log_order "$log" "$CANARY_VERIFIED_LINE" "$STARTING_LINE" \
     "gunicorn started before the canary verified"
+}
+
+@test "a missing image fails setup and removes no containers or volumes" {
+  local stub_dir="${BATS_TEST_TMPDIR}/stub-bin"
+  local log="${BATS_TEST_TMPDIR}/docker-stub.log"
+  local saved_prefix="$PREFIX" saved_workdir="$WORKDIR" saved_path="$PATH"
+  local -a saved_containers=("${OWNED_CONTAINERS[@]:-}")
+  local -a saved_volumes=("${OWNED_VOLUMES[@]:-}")
+
+  mkdir -p "$stub_dir"
+  cat >"${stub_dir}/docker" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"${DOCKER_STUB_LOG}"
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  exit 1
+fi
+exit 0
+STUB
+  chmod 755 "${stub_dir}/docker"
+  export DOCKER_STUB_LOG="$log"
+  PATH="${stub_dir}:${PATH}"
+  export PATH
+
+  local setup_status=0
+  setup || setup_status=$?
+  assert_equal "$setup_status" 1
+  assert_equal "$PREFIX" "auto-update-$$-${BATS_TEST_NUMBER}"
+  assert_equal "${#OWNED_CONTAINERS[@]}" 0
+  assert_equal "${#OWNED_VOLUMES[@]}" 0
+  assert_equal "$(awk 'END {print NR}' "$log")" 1
+
+  cleanup_containers
+  cleanup_volumes
+  assert_equal "$(awk 'END {print NR}' "$log")" 1
+
+  : >"$log"
+  PREFIX=""
+  OWNED_CONTAINERS=("foreign-container")
+  OWNED_VOLUMES=("foreign-volume")
+  cleanup_containers
+  cleanup_volumes
+  assert_equal "$(awk 'END {print NR}' "$log")" 0
+
+  PREFIX="$saved_prefix"
+  WORKDIR="$saved_workdir"
+  PATH="$saved_path"
+  export PATH
+  unset DOCKER_STUB_LOG
+  OWNED_CONTAINERS=("${saved_containers[@]:-}")
+  OWNED_VOLUMES=("${saved_volumes[@]:-}")
 }

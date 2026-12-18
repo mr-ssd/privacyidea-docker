@@ -227,7 +227,7 @@ function prestart_privacyidea {
         # missing. New keys cannot decrypt existing tokens; restore the key
         # volume instead.
         if [ -n "$SQLALCHEMY_DATABASE_URI" ] && [[ "$SQLALCHEMY_DATABASE_URI" != sqlite:* ]] && [ ! -f "$PI_ENCFILE" ]; then
-            schema_present=$(/opt/privacyidea/bin/python - "$SQLALCHEMY_DATABASE_URI" <<'PY'
+            schema_present=$(python - "$SQLALCHEMY_DATABASE_URI" <<'PY'
 import sys
 from sqlalchemy import create_engine, inspect
 try:
