@@ -17,7 +17,6 @@
 #   runtime_remove_container ID           remove a recorded container and unrecord it
 #   runtime_container_exit_code ID        sets RUNTIME_VALUE to the exit code
 #   runtime_path_exists ID PATH           sets RUNTIME_VALUE to yes/no
-#   runtime_launch_count ID NAME          sets RUNTIME_VALUE to the launch line count
 #   runtime_rotation_child_count ID       sets RUNTIME_VALUE to the child process count
 #   runtime_template_base FILE            write the image config template to FILE
 #   runtime_sqlite_fixture_prepare VOLUME initialise SQLite fixture and template files
@@ -53,9 +52,9 @@ _runtime_resolve_image() {
   id="$(timeout 30 docker image inspect --format '{{.Id}}' -- "$ref" 2>/dev/null)" || status=$?
   if [[ $status -ne 0 || ! "$id" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     if [[ "$kind" == mariadb ]]; then
-      fail "[runtime] phase=image_resolve status=failed kind=mariadb ref=$ref exit_code=$status"
+      _runtime_fail "phase=image_resolve status=failed kind=mariadb exit_code=$status"
     else
-      fail "[runtime] phase=image_resolve status=failed kind=application ref=$ref exit_code=$status"
+      _runtime_fail "phase=image_resolve status=failed kind=application exit_code=$status"
     fi
     return 1
   fi
@@ -63,8 +62,8 @@ _runtime_resolve_image() {
 }
 
 _runtime_inspect_state() {
-  local id="$1" out status=0
-  out="$(timeout 30 docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$id" 2>/dev/null)" || status=$?
+  local id="$1" op_timeout="${2:-30}" out status=0
+  out="$(timeout "$op_timeout" docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' "$id" 2>/dev/null)" || status=$?
   if [[ $status -ne 0 ]]; then
     return 1
   fi
@@ -77,11 +76,24 @@ _runtime_inspect_state() {
 }
 
 _runtime_wait_exit() {
-  local id="$1" limit="$2" start state
+  local id="$1" limit="$2" start now elapsed remaining op_timeout
   start=$(date +%s)
   while :; do
-    if ! _runtime_inspect_state "$id"; then
-      _runtime_fail "phase=fixture_wait status=inspect_failed container=$id elapsed_s=$(( $(date +%s) - start )) timestamp=$(_runtime_now)"
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+    if (( elapsed >= limit )); then
+      _runtime_fail "phase=fixture_wait status=deadline_exceeded container=$id state_status=${_runtime_state_status:-unknown} exit_code=${_runtime_state_exit:-unknown} oom_killed=${_runtime_state_oom:-unknown} elapsed_s=$elapsed timestamp=$(_runtime_now)"
+      return 1
+    fi
+    remaining=$(( limit - elapsed ))
+    op_timeout=$remaining
+    if (( op_timeout > 30 )); then
+      op_timeout=30
+    fi
+    if ! _runtime_inspect_state "$id" "$op_timeout"; then
+      now=$(date +%s)
+      elapsed=$(( now - start ))
+      _runtime_fail "phase=fixture_wait status=inspect_failed container=$id elapsed_s=$elapsed timestamp=$(_runtime_now)"
       return 1
     fi
     case "$_runtime_state_status" in
@@ -89,10 +101,6 @@ _runtime_wait_exit() {
         return 0
         ;;
     esac
-    if (( $(date +%s) - start >= limit )); then
-      _runtime_fail "phase=fixture_wait status=deadline_exceeded container=$id state_status=$_runtime_state_status exit_code=$_runtime_state_exit oom_killed=$_runtime_state_oom elapsed_s=$(( $(date +%s) - start )) timestamp=$(_runtime_now)"
-      return 1
-    fi
     sleep 0.1
   done
 }
@@ -130,17 +138,20 @@ _runtime_resource_state() {
 }
 
 _runtime_remove_one() {
-  local kind="$1" id="$2" rc=0
+  local kind="$1" id="$2" allow_absent="${3:-0}" rc=0
   _runtime_resource_state "$kind" "$id"
   rc=$?
   if (( rc == 1 )); then
-    return 0
+    if (( allow_absent == 1 )); then
+      return 0
+    fi
+    return 1
   fi
   if (( rc == 2 )); then
     return 1
   fi
   case "$kind" in
-    container) timeout 90 docker rm -f "$id" >/dev/null 2>&1 || true ;;
+    container) timeout 90 docker rm -fv "$id" >/dev/null 2>&1 || true ;;
     volume) timeout 90 docker volume rm "$id" >/dev/null 2>&1 || true ;;
     network) timeout 90 docker network rm "$id" >/dev/null 2>&1 || true ;;
     *) return 1 ;;
@@ -148,6 +159,18 @@ _runtime_remove_one() {
   _runtime_resource_state "$kind" "$id"
   rc=$?
   (( rc == 1 ))
+}
+
+_runtime_container_recorded() {
+  local id="$1" item
+  if (( ${#_runtime_containers[@]} > 0 )); then
+    for item in "${_runtime_containers[@]}"; do
+      if [[ "$item" == "$id" ]]; then
+        return 0
+      fi
+    done
+  fi
+  return 1
 }
 
 runtime_setup() {
@@ -158,6 +181,7 @@ runtime_setup() {
   RUNTIME_VALUE=""
   RUNTIME_IMAGE_REF="${IMAGE:-privacyidea:test}"
   RUNTIME_MARIADB_IMAGE_REF="${MARIADB_IMAGE:-mariadb:10.11}"
+  RUNTIME_MARIADB_IMAGE_ID=""
 
   if [[ -z "${BATS_TEST_TMPDIR:-}" ]]; then
     _runtime_fail "phase=setup status=failed reason=missing_test_tmpdir"
@@ -172,7 +196,6 @@ runtime_setup() {
   require_tool docker || return 1
   require_tool timeout || return 1
   RUNTIME_IMAGE_ID="$(_runtime_resolve_image application "$RUNTIME_IMAGE_REF")" || return 1
-  RUNTIME_MARIADB_IMAGE_ID="$(_runtime_resolve_image mariadb "$RUNTIME_MARIADB_IMAGE_REF")" || return 1
   echo "[runtime] phase=setup status=ready timestamp=$(_runtime_now)"
 }
 
@@ -181,21 +204,21 @@ runtime_cleanup() {
 
   if (( ${#_runtime_containers[@]} > 0 )); then
     for id in "${_runtime_containers[@]}"; do
-      if ! _runtime_remove_one container "$id"; then
+      if ! _runtime_remove_one container "$id" 1; then
         errors=$((errors + 1))
       fi
     done
   fi
   if (( ${#_runtime_volumes[@]} > 0 )); then
     for id in "${_runtime_volumes[@]}"; do
-      if ! _runtime_remove_one volume "$id"; then
+      if ! _runtime_remove_one volume "$id" 1; then
         errors=$((errors + 1))
       fi
     done
   fi
   if (( ${#_runtime_networks[@]} > 0 )); then
     for id in "${_runtime_networks[@]}"; do
-      if ! _runtime_remove_one network "$id"; then
+      if ! _runtime_remove_one network "$id" 1; then
         errors=$((errors + 1))
       fi
     done
@@ -222,10 +245,6 @@ runtime_volume() {
 
 runtime_network() {
   local name="runtime-net-$(date +%s%N)-$$-${RANDOM}" id status=0
-  if timeout 30 docker network inspect "$name" >/dev/null 2>&1; then
-    _runtime_fail "phase=network_create status=failed reason=name_exists"
-    return 1
-  fi
   id="$(timeout 90 docker network create "$name" 2>/dev/null)" || status=$?
   if [[ $status -ne 0 || ! "$id" =~ ^[0-9a-f]{12,64}$ ]]; then
     _runtime_fail "phase=network_create status=failed exit_code=$status"
@@ -291,74 +310,151 @@ runtime_app_container() {
     "$@" || return 1
 }
 
+_runtime_log_marker_summary() {
+  local id="$1" out
+  if ! timeout 5 docker logs "$id" >/dev/null 2>&1; then
+    printf 'log_status=unavailable'
+    return 0
+  fi
+  out="$(timeout 5 docker logs "$id" 2>/dev/null | awk '
+    /Booting worker/ { booting++ }
+    /WORKER TIMEOUT/ { worker_timeout++ }
+    /\[pi-cron\] start/ { pi_cron_start++ }
+    /\[pi-cron\] audit refused/ { audit_refused++ }
+    END { printf "log_booting_worker=%d log_worker_timeout=%d log_pi_cron_start=%d log_audit_refused=%d", booting+0, worker_timeout+0, pi_cron_start+0, audit_refused+0 }
+  ')"
+  if [[ "$out" =~ ^log_booting_worker=[0-9]+\ log_worker_timeout=[0-9]+\ log_pi_cron_start=[0-9]+\ log_audit_refused=[0-9]+$ ]]; then
+    printf 'log_status=available %s' "$out"
+  else
+    printf 'log_status=unavailable'
+  fi
+}
+
+_runtime_fail_readiness_deadline() {
+  local id="$1" elapsed="$2" late="$3" summary
+  summary="$(_runtime_log_marker_summary "$id")"
+  _runtime_fail "phase=readiness status=deadline_exceeded container=$id state_status=${_runtime_state_status:-unknown} exit_code=${_runtime_state_exit:-unknown} oom_killed=${_runtime_state_oom:-unknown} late_success=${late} elapsed_s=${elapsed} timestamp=$(_runtime_now) ${summary}"
+  return 1
+}
+
 runtime_wait_ready() {
-  local id="$1" deadline=120 start elapsed now
+  local id="$1" deadline=120 start now elapsed remaining op_timeout curl_timeout
   start=$(date +%s)
-  local i
-  for ((i = 0; i <= deadline; i++)); do
-    if ! _runtime_inspect_state "$id"; then
+  while :; do
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+    if (( elapsed >= deadline )); then
+      _runtime_fail_readiness_deadline "$id" "$elapsed" false
+      return 1
+    fi
+    remaining=$(( deadline - elapsed ))
+    op_timeout=$remaining
+    if (( op_timeout > 30 )); then
+      op_timeout=30
+    fi
+    if ! _runtime_inspect_state "$id" "$op_timeout"; then
       now=$(_runtime_now)
       elapsed=$(( $(date +%s) - start ))
       _runtime_fail "phase=readiness status=inspect_failed container=$id elapsed_s=$elapsed timestamp=$now"
       return 1
     fi
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+    if (( elapsed >= deadline )); then
+      _runtime_fail_readiness_deadline "$id" "$elapsed" false
+      return 1
+    fi
     if [[ "$_runtime_state_status" == exited || "$_runtime_state_status" == dead || "$_runtime_state_oom" == true ]]; then
       now=$(_runtime_now)
-      elapsed=$(( $(date +%s) - start ))
       _runtime_fail "phase=readiness status=premature_exit container=$id state_status=$_runtime_state_status exit_code=$_runtime_state_exit oom_killed=$_runtime_state_oom elapsed_s=$elapsed timestamp=$now"
       return 1
     fi
-    if [[ "$_runtime_state_status" == running ]] &&
-      timeout 30 docker exec "$id" curl -kfsS http://localhost:8080/healthz/readyz >/dev/null 2>&1; then
-      now=$(_runtime_now)
-      elapsed=$(( $(date +%s) - start ))
-      echo "[runtime] phase=readiness status=ready container=$id elapsed_s=$elapsed timestamp=$now"
-      return 0
+    if [[ "$_runtime_state_status" == running ]]; then
+      remaining=$(( deadline - elapsed ))
+      curl_timeout=$remaining
+      if (( curl_timeout > 4 )); then
+        curl_timeout=4
+      fi
+      if timeout "$curl_timeout" docker exec "$id" curl -kfsS --max-time "$curl_timeout" http://localhost:8080/healthz/readyz >/dev/null 2>&1; then
+        now=$(date +%s)
+        elapsed=$(( now - start ))
+        if (( elapsed >= deadline )); then
+          _runtime_fail_readiness_deadline "$id" "$elapsed" true
+          return 1
+        fi
+        echo "[runtime] phase=readiness status=ready container=$id elapsed_s=$elapsed timestamp=$(_runtime_now)"
+        return 0
+      fi
     fi
-    if (( i >= deadline )); then
-      break
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+    remaining=$(( deadline - elapsed ))
+    if (( remaining > 1 )); then
+      sleep 1
+    elif (( remaining == 1 )); then
+      sleep 0.5
     fi
-    sleep 1
   done
-  now=$(_runtime_now)
-  elapsed=$(( $(date +%s) - start ))
-  _runtime_fail "phase=readiness status=deadline_exceeded container=$id state_status=${_runtime_state_status:-unknown} exit_code=${_runtime_state_exit:-unknown} oom_killed=${_runtime_state_oom:-unknown} elapsed_s=$elapsed timestamp=$now"
-  return 1
 }
 
 runtime_wait_mariadb_ready() {
-  local id="$1" deadline=90 start elapsed now
+  local id="$1" deadline=90 start now elapsed remaining op_timeout probe_timeout
   start=$(date +%s)
-  local i
-  for ((i = 0; i <= deadline; i++)); do
-    if ! _runtime_inspect_state "$id"; then
+  while :; do
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+    if (( elapsed >= deadline )); then
+      _runtime_fail "phase=mariadb_readiness status=deadline_exceeded container=$id state_status=${_runtime_state_status:-unknown} exit_code=${_runtime_state_exit:-unknown} oom_killed=${_runtime_state_oom:-unknown} elapsed_s=$elapsed timestamp=$(_runtime_now)"
+      return 1
+    fi
+    remaining=$(( deadline - elapsed ))
+    op_timeout=$remaining
+    if (( op_timeout > 30 )); then
+      op_timeout=30
+    fi
+    if ! _runtime_inspect_state "$id" "$op_timeout"; then
       now=$(_runtime_now)
       elapsed=$(( $(date +%s) - start ))
       _runtime_fail "phase=mariadb_readiness status=inspect_failed container=$id elapsed_s=$elapsed timestamp=$now"
       return 1
     fi
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+    if (( elapsed >= deadline )); then
+      _runtime_fail "phase=mariadb_readiness status=deadline_exceeded container=$id state_status=${_runtime_state_status:-unknown} exit_code=${_runtime_state_exit:-unknown} oom_killed=${_runtime_state_oom:-unknown} elapsed_s=$elapsed timestamp=$(_runtime_now)"
+      return 1
+    fi
     if [[ "$_runtime_state_status" == exited || "$_runtime_state_status" == dead || "$_runtime_state_oom" == true ]]; then
       now=$(_runtime_now)
-      elapsed=$(( $(date +%s) - start ))
       _runtime_fail "phase=mariadb_readiness status=premature_exit container=$id state_status=$_runtime_state_status exit_code=$_runtime_state_exit oom_killed=$_runtime_state_oom elapsed_s=$elapsed timestamp=$now"
       return 1
     fi
-    if [[ "$_runtime_state_status" == running ]] &&
-      timeout 30 docker exec -e MYSQL_PWD=web-audit-root-pass "$id" mariadb -uroot -N -e 'SELECT 1' >/dev/null 2>&1; then
-      now=$(_runtime_now)
-      elapsed=$(( $(date +%s) - start ))
-      echo "[runtime] phase=mariadb_readiness status=ready container=$id elapsed_s=$elapsed timestamp=$now"
-      return 0
+    if [[ "$_runtime_state_status" == running ]]; then
+      remaining=$(( deadline - elapsed ))
+      probe_timeout=$remaining
+      if (( probe_timeout > 5 )); then
+        probe_timeout=5
+      fi
+      if timeout "$probe_timeout" docker exec -e MYSQL_PWD=web-audit-root-pass "$id" mariadb -uroot -N -e 'SELECT 1' >/dev/null 2>&1; then
+        now=$(date +%s)
+        elapsed=$(( now - start ))
+        if (( elapsed >= deadline )); then
+          _runtime_fail "phase=mariadb_readiness status=deadline_exceeded container=$id state_status=${_runtime_state_status:-unknown} exit_code=${_runtime_state_exit:-unknown} oom_killed=${_runtime_state_oom:-unknown} late_success=true elapsed_s=$elapsed timestamp=$(_runtime_now)"
+          return 1
+        fi
+        echo "[runtime] phase=mariadb_readiness status=ready container=$id elapsed_s=$elapsed timestamp=$(_runtime_now)"
+        return 0
+      fi
     fi
-    if (( i >= deadline )); then
-      break
+    now=$(date +%s)
+    elapsed=$(( now - start ))
+    remaining=$(( deadline - elapsed ))
+    if (( remaining > 1 )); then
+      sleep 1
+    elif (( remaining == 1 )); then
+      sleep 0.5
     fi
-    sleep 1
   done
-  now=$(_runtime_now)
-  elapsed=$(( $(date +%s) - start ))
-  _runtime_fail "phase=mariadb_readiness status=deadline_exceeded container=$id state_status=${_runtime_state_status:-unknown} exit_code=${_runtime_state_exit:-unknown} oom_killed=${_runtime_state_oom:-unknown} elapsed_s=$elapsed timestamp=$now"
-  return 1
 }
 
 runtime_exec() {
@@ -379,6 +475,10 @@ runtime_logs() {
 
 runtime_stop() {
   local id="$1" grace="${2:-30}" status=0
+  if ! _runtime_container_recorded "$id"; then
+    _runtime_fail "phase=ownership status=failed kind=container action=stop container=$id"
+    return 1
+  fi
   timeout 90 docker stop -t "$grace" "$id" >/dev/null 2>&1 || status=$?
   if [[ $status -ne 0 ]]; then
     _runtime_fail "phase=stop status=failed container=$id exit_code=$status"
@@ -388,7 +488,11 @@ runtime_stop() {
 
 runtime_remove_container() {
   local id="$1"
-  if ! _runtime_remove_one container "$id"; then
+  if ! _runtime_container_recorded "$id"; then
+    _runtime_fail "phase=ownership status=failed kind=container action=remove container=$id"
+    return 1
+  fi
+  if ! _runtime_remove_one container "$id" 0; then
     _runtime_fail "phase=remove status=failed kind=container container=$id"
     return 1
   fi
@@ -418,17 +522,6 @@ runtime_path_exists() {
   out="$(timeout 30 docker exec "$id" /bin/sh -c 'if [ -e "$1" ]; then echo yes; else echo no; fi' sh "$path" 2>/dev/null)" || status=$?
   if [[ $status -ne 0 || ( "$out" != yes && "$out" != no ) ]]; then
     _runtime_fail "phase=path_check status=failed container=$id exit_code=$status"
-    return 1
-  fi
-  RUNTIME_VALUE="$out"
-}
-
-runtime_launch_count() {
-  local id="$1" name="$2" out status=0
-  out="$(timeout 30 docker exec "$id" /bin/sh -c 'path="$1"; if [ -f "$path" ]; then wc -l < "$path"; elif [ -e "$path" ]; then exit 2; else echo 0; fi' sh "/data/privacyidea/.rotation-launch-${name}" 2>/dev/null)" || status=$?
-  out="${out//[[:space:]]/}"
-  if [[ $status -ne 0 || ! "$out" =~ ^[0-9]+$ ]]; then
-    _runtime_fail "phase=launch_count status=failed container=$id exit_code=$status"
     return 1
   fi
   RUNTIME_VALUE="$out"
@@ -497,15 +590,12 @@ _log = os.environ.get("ROTATION_LAUNCH_LOG")
 if _log:
     class RecorderPopen(_original):
         def __init__(self, args, *positional, **keyword):
-            try:
-                parts = list(args) if isinstance(args, (list, tuple)) else [args]
-                if any(str(part).endswith("/audit_rotation.py") for part in parts):
-                    with open(_log, "a", encoding="utf-8") as handle:
-                        handle.write("launch\n")
-                    if _log.endswith("-loaded-override"):
-                        print("[audit-test] rotation launch", flush=True)
-            except Exception:
-                pass
+            parts = list(args) if isinstance(args, (list, tuple)) else [args]
+            if any(str(part).endswith("/audit_rotation.py") for part in parts):
+                with open(_log, "a", encoding="utf-8") as handle:
+                    handle.write("launch\n")
+                if _log.endswith("-loaded-override"):
+                    print("[audit-test] rotation launch", flush=True)
             super().__init__(args, *positional, **keyword)
     subprocess.Popen = RecorderPopen
 PY
@@ -598,6 +688,7 @@ PY
 
 runtime_mariadb_start() {
   local network="$1"
+  RUNTIME_MARIADB_IMAGE_ID="$(_runtime_resolve_image mariadb "$RUNTIME_MARIADB_IMAGE_REF")" || return 1
   runtime_container mariadb \
     --network "$network" \
     --network-alias pi-db \

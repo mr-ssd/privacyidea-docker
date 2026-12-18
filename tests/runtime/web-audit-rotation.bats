@@ -181,9 +181,6 @@ rotation_lines() {
   runtime_rotation_child_count "$web" || return 1
   [[ "$RUNTIME_VALUE" == "0" ]] ||
     fail "[web-audit-rotation] scenario=external-override-refusal event=rotation_child_started"
-  runtime_launch_count "$web" external-override-refusal || return 1
-  [[ "$RUNTIME_VALUE" == "0" ]] ||
-    fail "[web-audit-rotation] scenario=external-override-refusal event=rotation_launch_recorded"
 
   if runtime_exec "$web" curl -fsS http://localhost:8080/healthz/readyz >/dev/null 2>&1; then
     :

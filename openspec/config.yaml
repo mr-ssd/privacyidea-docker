@@ -95,7 +95,7 @@ context: |
   the image, so `make build IMAGE=privacyidea IMAGE_TAG=test` must run first.
   The web-audit-rotation check additionally requires the pinned runner host
   toolchain (Bash, Python 3, curl, tar, gzip, xz, sha256sum, mktemp, mv, ln,
-  readlink, dirname, basename, cat, grep and sed; first use fetches the four
+  readlink, dirname, basename, cat, grep, sed and timeout; first use fetches the four
   pinned archives and later runs use the cache), Docker, a prebuilt
   privacyidea:test image, and a preloaded MariaDB fixture image selected by
   MARIADB_IMAGE (default mariadb:10.11; an explicit override must already
@@ -182,7 +182,7 @@ checks:
     notes: Requires Docker and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
   - name: web-audit-rotation
     run: bash tools/bats/run.sh tests/runtime/web-audit-rotation.bats
-    notes: Requires Bash, Python 3, curl, tar, gzip, xz, sha256sum, mktemp, mv, ln, readlink, dirname, basename, cat, grep and sed for the pinned runner (first use fetches the four pinned archives; later runs use the cache), Docker, privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test, and a preloaded MariaDB fixture image selected by MARIADB_IMAGE (default mariadb:10.11; an explicit override must already exist locally). The suite never pulls either image.
+    notes: Requires Bash, Python 3, curl, tar, gzip, xz, sha256sum, mktemp, mv, ln, readlink, dirname, basename, cat, grep, sed and timeout for the pinned runner (first use fetches the four pinned archives; later runs use the cache), Docker, privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test, and a preloaded MariaDB fixture image selected by MARIADB_IMAGE (default mariadb:10.11; an explicit override must already exist locally). The suite never pulls either image.
   - name: backup-restore
     run: bash tests/test-backup-restore.sh
     notes: Requires Docker, jq and privacyidea:test built with make build IMAGE=privacyidea IMAGE_TAG=test.
