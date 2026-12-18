@@ -59,6 +59,34 @@ rotation_lines() {
   grep '^\[pi-cron\]' "$raw" >"$dest" || true
 }
 
+wait_drain_completion() {
+  local id="$1" pattern="$2" label="$3" limit="$4"
+  local start deadline now log="${BATS_TEST_TMPDIR}/drain-completion.log" state
+  start=$(date +%s)
+  deadline=$(( start + limit ))
+  while :; do
+    if runtime_logs "$id" "$log" 2>/dev/null &&
+      grep -Eq -- "$pattern" "$log"; then
+      echo "[web-audit-rotation] event=log_observed label=${label} container=${id} elapsed_s=$(( $(date +%s) - start )) timestamp=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+      return 0
+    fi
+    state="$(timeout 10 docker inspect --format '{{.State.Status}}' "$id" 2>/dev/null)" || state=""
+    if [[ "$state" == exited || "$state" == dead ]]; then
+      if runtime_logs "$id" "$log" 2>/dev/null &&
+        grep -Eq -- "$pattern" "$log"; then
+        echo "[web-audit-rotation] event=log_observed label=${label} container=${id} elapsed_s=$(( $(date +%s) - start )) timestamp=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+        return 0
+      fi
+      return 1
+    fi
+    now=$(date +%s)
+    if (( now >= deadline )); then
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
 @test "sqlite-default-control rotates the default SQLite database to the low watermark" {
   prepare_fixture
   runtime_sqlite_seed "$volume" || return 1
@@ -310,6 +338,12 @@ PYOWNER
     : >"${gate_dir}/resume"
     announced=1
   fi
+  local completion_ok=0
+  if (( announced == 1 )); then
+    if wait_drain_completion "$web" 'task=audit outcome=ok rc=0 .*rows_deleted=390$' "drain-completion" 20; then
+      completion_ok=1
+    fi
+  fi
   local stop_status=0
   wait "$stop_pid" || stop_status=$?
   (( announced == 1 )) ||
@@ -320,7 +354,7 @@ PYOWNER
   runtime_container_exit_code "$web" || return 1
   [[ "$RUNTIME_VALUE" == "0" ]] ||
     fail "[web-audit-rotation] scenario=drain event=exit_code_mismatch exit_code=${RUNTIME_VALUE}"
-  wait_log_pattern "$web" 'task=audit outcome=ok rc=0 .*rows_deleted=390$' 3 "drain-completion" ||
+  (( completion_ok == 1 )) ||
     fail "[web-audit-rotation] scenario=drain event=completion_timeout"
 
   rotation_lines "$web" "${BATS_TEST_TMPDIR}/rotation.log"

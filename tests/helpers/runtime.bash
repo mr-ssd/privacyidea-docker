@@ -311,18 +311,23 @@ runtime_app_container() {
 }
 
 _runtime_log_marker_summary() {
-  local id="$1" out
-  if ! timeout 5 docker logs "$id" >/dev/null 2>&1; then
+  local id="$1" log_file="${RUNTIME_SCRATCH}/log-marker-summary.log" status=0 out=""
+  timeout 5 docker logs "$id" >"$log_file" 2>&1 || status=$?
+  if (( status != 0 )); then
+    rm -f "$log_file" 2>/dev/null || true
     printf 'log_status=unavailable'
     return 0
   fi
-  out="$(timeout 5 docker logs "$id" 2>/dev/null | awk '
+  if ! out="$(awk '
     /Booting worker/ { booting++ }
     /WORKER TIMEOUT/ { worker_timeout++ }
     /\[pi-cron\] start/ { pi_cron_start++ }
     /\[pi-cron\] audit refused/ { audit_refused++ }
     END { printf "log_booting_worker=%d log_worker_timeout=%d log_pi_cron_start=%d log_audit_refused=%d", booting+0, worker_timeout+0, pi_cron_start+0, audit_refused+0 }
-  ')"
+  ' "$log_file" 2>/dev/null)"; then
+    out=""
+  fi
+  rm -f "$log_file" 2>/dev/null || true
   if [[ "$out" =~ ^log_booting_worker=[0-9]+\ log_worker_timeout=[0-9]+\ log_pi_cron_start=[0-9]+\ log_audit_refused=[0-9]+$ ]]; then
     printf 'log_status=available %s' "$out"
   else
