@@ -2,18 +2,18 @@
 
 ## Why
 
-The web audit rotation check is still a 1,244-line legacy shell test, so it reports failures as one opaque script and has an intermittent worker ownership readiness failure. Migrating it into the pinned scenario harness will make the five retained contracts individually visible and keep local and amd64/arm64 check wiring consistent. The prior readiness failure was not reproduced and its cause remains open pending maintainer acceptance of the diagnostics-only deferral.
+The web audit rotation check is still a 1,244-line legacy shell test, so it reports failures as one opaque script and has an intermittent worker ownership readiness failure. Migrating it into the pinned scenario harness will make the five retained contracts individually visible and keep local and amd64/arm64 check wiring consistent. The prior readiness failure was not reproduced and its cause remains unknown; Forger Guy accepted the diagnostics-only deferral in comment `01a28779-d270-72e5-9c92-2b890187d36a`.
 
 ## What Changes
 
 - Replace the legacy script with a five-scenario built-image Bats suite for `sqlite-default-control`, `loaded-override`, `external-override-refusal`, `worker-ownership`, and `drain`.
 - Use the pinned Bats runner, shared helper library, named scenario reporting, and existing `privacyidea:test` image default; remove discarded scenarios and now-unused fixtures/helpers.
-- Preserve bounded readiness diagnostics and do not add retries. The focused legacy probe did not reproduce the earlier timeout; defer a cause correction pending explicit maintainer acceptance of this diagnostics-only scope.
+- Preserve bounded readiness diagnostics and do not add retries. The focused legacy probe did not reproduce the earlier timeout; defer a cause correction, as accepted by Forger Guy in comment `01a28779-d270-72e5-9c92-2b890187d36a`.
 - Limit failure output to synthetic credentials, fixed event markers and selected state fields; verify a forced failure with a dummy marker does not leak into Bats output or saved evidence.
 - Keep the `web-audit-rotation` check name and CI job/step identity, but point the declared check, CI, and runtime Make target at the same new Bats entry point.
 - Add a named `mariadb:10.11` pre-pull step before the web audit check in both architecture legs. Locally, require the selected MariaDB fixture image to be preloaded; `MARIADB_IMAGE` selects the image, defaulting to `mariadb:10.11`, and the suite does not pull it.
 - Update the affected contributor and agent guidance, including the stale MariaDB attribution in the README.
-- Request acceptance of withdrawing the multi-worker refusal assertion as test-only coverage; keep this decision open until the maintainer responds. Product behavior and runtime code remain unchanged.
+- Withdraw the multi-worker refusal assertion as test-only coverage under Forger Guy's explicit waiver in comment `01a28779-d270-72e5-9c92-2b890187d36a`. Product behavior and runtime code remain unchanged.
 
 ## Capabilities
 

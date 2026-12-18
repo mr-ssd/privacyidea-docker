@@ -21,9 +21,9 @@ Use one worker for external refusal. Require exactly the unsafe-destination refu
 
 For ownership, observe contention and a single rotation on shared data, then a replacement acquiring ownership after the sole holder exits cleanly. For drain, observe active work before stop and completion before successful exit. Cleanup cannot count as either transition.
 
-## Open questions before review
+## Accepted scope decisions
 
-The focused legacy ownership probe passed in 47.3 seconds and did not reproduce the prior readiness deadline (8 seconds/7 polls for the ownership container). Its cause remains unknown; no corrective cause is established. This proposal defers a cause correction and retains bounded diagnostics only, pending explicit maintainer acceptance. If the maintainer does not accept this deferral, revise scope before Proposal Review. Separately, the scheduler spec's multi-worker test obligation remains pending explicit maintainer acceptance of the coverage withdrawal; the single-worker refusal case cannot establish multiplicity.
+The focused legacy ownership probe passed in 47.3 seconds and did not reproduce the prior readiness deadline (8 seconds/7 polls for the ownership container). Its cause remains unknown; no corrective cause is established. Forger Guy accepted the diagnostics-only deferral in comment `01a28779-d270-72e5-9c92-2b890187d36a`; retain bounded diagnostics and do not add retries. The same comment explicitly waives the multi-worker test obligation at `openspec/specs/maintenance-scheduler/spec.md:206`. The single-worker refusal case does not establish multiplicity, and no maintenance-scheduler requirement or runtime contract changes.
 
 ## Rollback
 
