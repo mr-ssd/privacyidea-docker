@@ -3,7 +3,7 @@
 ## 1. Baseline and shared runtime helpers
 
 - [x] 1.1 Before implementation edits, verify the existing pinned runtime runner with `bash tools/bats/run.sh tests/runtime/compose-hardening.bats` (6/6 passed) and `node tools/openspec/check-wiring.mjs` (20 declared checks, 16 tracked entries, 2 helpers, no temporary exceptions).
-- [ ] 1.2 Add `tests/helpers/runtime.bash` with the fail-closed ownership, fixture and cleanup API in `design.md`; use an external one-shot helper probe to force failure after partial setup and verify recorded containers/volumes/networks are cleaned and the original failure is retained.
+- [ ] 1.2 Add `tests/helpers/runtime.bash` with the fail-closed ownership, fixture and cleanup API in `design.md`; use an external one-shot helper probe that first acquires and records a disposable fixture resource, then forces setup failure. Verify cleanup removes that acquired resource, retains the original failure, and preserves a separate disposable resource created outside the helper and therefore unowned by it; explicitly remove the unrelated probe resource after confirming it survived.
 - [ ] 1.3 Resolve the selected application image ID once per case and make every application container use that ID with `--pull=never`; verify an absent or disappearing selected image fails closed without pulling or substituting an image. Use only synthetic credentials and fixed event markers; report selected fields only (phase, status, exit code, OOM state, elapsed time), never raw logs or full inspect output.
 - [ ] 1.4 Load the source-only runtime helpers from `tests/helpers/load.bash`; verify existing host/render Bats suites still load without Docker and the wiring guard remains green.
 
