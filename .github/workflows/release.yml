@@ -31,8 +31,8 @@ env:
   REBUILD_INTENT_MAX_AGE_DAYS: '7'
 
 # Supported invocations. Routing lives in .github/scripts/resolve-release-input.sh
-# and is regression-tested by tests/test-release-input.sh and
-# tests/test-release-refs.sh; operator guidance lives in docs/release-runbook.md.
+# and is regression-tested by tools/bats/run.sh tests/unit/release-input.bats
+# and tests/test-release-refs.sh; operator guidance lives in docs/release-runbook.md.
 #
 #   push of a numeric v<version> tag          -> route=numeric
 #   push of a rebuild tag v<V>-<YYYYMMDD>[..] -> route=rebuild

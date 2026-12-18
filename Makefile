@@ -1,4 +1,9 @@
 REPOSITORY_OWNER := $(shell git remote get-url origin 2>/dev/null | sed -nE '/github\.com[:/]/ { s@^.*github\.com[:/]@@; s@/.*@@; p; }' | tr '[:upper:]' '[:lower:]')
+# Capture a caller-supplied image before the defaults below are assigned, so
+# the test targets can use their own privacyidea:test defaults while still
+# honouring an explicit IMAGE/IMAGE_TAG from the command line or environment.
+CMDLINE_IMAGE := $(if $(filter command line environment,$(origin IMAGE)),$(IMAGE),)
+CMDLINE_IMAGE_TAG := $(if $(filter command line environment,$(origin IMAGE_TAG)),$(IMAGE_TAG),)
 IMAGE ?= $(if $(REPOSITORY_OWNER),$(REPOSITORY_OWNER)/privacyidea,privacyidea)
 IMAGE_TAG ?= dev
 
@@ -7,7 +12,26 @@ IMAGE_TAG ?= dev
 SHELL := /bin/bash
 .ONESHELL:
 
-.PHONY: help build push secrets run backup restore cleanup-secrets cleanup test
+.PHONY: help build push secrets run backup restore cleanup-secrets cleanup test \
+	test-wiring test-unit test-render test-structure test-runtime test-integration \
+	test-backup-restore-mariadb
+
+.NOTPARALLEL:
+
+ARCH := $(shell uname -m)
+TEST_TARGETS := test test-unit test-render test-structure test-runtime test-integration test-backup-restore-mariadb
+$(TEST_TARGETS): IMAGE = $(if $(CMDLINE_IMAGE),$(CMDLINE_IMAGE),privacyidea)
+$(TEST_TARGETS): IMAGE_TAG = $(if $(CMDLINE_IMAGE_TAG),$(CMDLINE_IMAGE_TAG),test)
+$(TEST_TARGETS): TEST_IMAGE := $(IMAGE):$(IMAGE_TAG)
+
+# The MariaDB backup-only variant is supported on amd64 only. It is included in
+# the aggregate runtime target there, and an explicit request on another
+# architecture fails naming that prerequisite.
+ifeq ($(filter $(ARCH),x86_64 amd64),)
+TEST_RUNTIME_MARIADB_CMD = @:
+else
+TEST_RUNTIME_MARIADB_CMD = IMAGE="$(TEST_IMAGE)" env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
+endif
 
 SECRET_IDS := pi_db_root_password pi_db_password pi_secret_key pi_pepper pi_admin_password wp_db_root_password wp_db_password
 
@@ -220,7 +244,155 @@ cleanup-secrets: ## Delete the generated secret files, including operator-provid
 cleanup: ## Stop the dev stack, keeping containers, volumes and secret files
 	@docker compose -f docker-compose.yml stop pi pi-cron pi-db
 
-test: ## Run container-structure-test against the built image
-	container-structure-test test --image $(IMAGE):$(IMAGE_TAG) --config structure-tests.yaml
+test-wiring: ## Run the declared checks/CI wiring guard
+	@set -euo pipefail
+	if ! command -v node >/dev/null 2>&1; then
+	  echo "[FAIL] test-wiring requires Node 22.24.0 or newer (node not found on PATH)" >&2
+	  exit 2
+	fi
+	node_version="$$(node --version)"
+	if ! [[ "$$node_version" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$$ ]]; then
+	  echo "[FAIL] test-wiring requires Node 22.24.0 or newer (could not parse $$node_version)" >&2
+	  exit 2
+	fi
+	if (( BASH_REMATCH[1] < 22 || (BASH_REMATCH[1] == 22 && BASH_REMATCH[2] < 24) )); then
+	  echo "[FAIL] test-wiring requires Node 22.24.0 or newer (observed $$node_version)" >&2
+	  exit 2
+	fi
+	if [ ! -d tools/openspec/node_modules ]; then
+	  echo "[FAIL] test-wiring requires tools/openspec/node_modules; run: npm ci --engine-strict --prefix tools/openspec" >&2
+	  exit 2
+	fi
+	node tools/openspec/check-wiring.mjs
+
+test-unit: test-wiring ## Run the no-Docker unit/host tier
+	@set -euo pipefail
+	if ! command -v node >/dev/null 2>&1; then
+	  echo "[FAIL] test-unit requires Node 22.24.0 or newer (node not found on PATH)" >&2
+	  exit 2
+	fi
+	node_version="$$(node --version)"
+	if ! [[ "$$node_version" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$$ ]]; then
+	  echo "[FAIL] test-unit requires Node 22.24.0 or newer (could not parse $$node_version)" >&2
+	  exit 2
+	fi
+	if (( BASH_REMATCH[1] < 22 || (BASH_REMATCH[1] == 22 && BASH_REMATCH[2] < 24) )); then
+	  echo "[FAIL] test-unit requires Node 22.24.0 or newer (observed $$node_version)" >&2
+	  exit 2
+	fi
+	if [ ! -d tools/openspec/node_modules ]; then
+	  echo "[FAIL] test-unit requires tools/openspec/node_modules; run: npm ci --engine-strict --prefix tools/openspec" >&2
+	  exit 2
+	fi
+	bash tools/bats/run.sh tests/unit/release-input.bats
+	bash tools/bats/run.sh tests/unit/release-promotion.bats
+	bash tools/bats/run.sh tests/unit/healthcheck-probe.bats
+	bash tests/test-release-refs.sh
+	node tests/check-release-workflow-wiring.mjs
+
+test-render: ## Run the Compose render-only tier
+	@set -euo pipefail
+	bash tests/test-compose-secrets.sh
+	bash tools/bats/run.sh tests/render/compose-hardening.bats
+	bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
+
+test-structure: ## Run container-structure-test against the test image
+	@set -euo pipefail
+	if ! command -v container-structure-test >/dev/null 2>&1; then
+	  echo "[FAIL] test-structure requires container-structure-test on PATH" >&2
+	  exit 2
+	fi
+	container-structure-test test --image $(TEST_IMAGE) --config structure-tests.yaml
+
+test-runtime: ## Run the built-image runtime tier
+	@set -euo pipefail
+	if ! command -v docker >/dev/null 2>&1; then
+	  echo "[FAIL] test-runtime requires docker" >&2
+	  exit 2
+	fi
+	if ! docker info >/dev/null 2>&1; then
+	  echo "[FAIL] test-runtime requires a reachable Docker daemon" >&2
+	  exit 2
+	fi
+	if ! docker image inspect "$(TEST_IMAGE)" >/dev/null 2>&1; then
+	  echo "[FAIL] test-runtime requires local image '$(TEST_IMAGE)'; build it first: make build IMAGE=$(IMAGE) IMAGE_TAG=$(IMAGE_TAG)" >&2
+	  exit 2
+	fi
+	IMAGE="$(TEST_IMAGE)" bash tests/test-db-uri-encoding.sh
+	IMAGE="$(TEST_IMAGE)" bash tools/bats/run.sh tests/runtime/compose-hardening.bats
+	IMAGE="$(TEST_IMAGE)" bash tests/test-enckey-canary.sh
+	IMAGE="$(TEST_IMAGE)" bash tests/test-web-audit-rotation.sh
+	IMAGE="$(TEST_IMAGE)" bash tests/test-backup-restore.sh
+	IMAGE="$(TEST_IMAGE)" bash tests/test-pi-cron.sh
+	$(TEST_RUNTIME_MARIADB_CMD)
+
+test-backup-restore-mariadb: ## Run the amd64-only MariaDB backup-only check
+	@set -euo pipefail
+	case "$(ARCH)" in
+	  x86_64|amd64) ;;
+	  *)
+	    echo "[FAIL] backup-restore-mariadb requires amd64; detected $(ARCH)" >&2
+	    exit 2
+	    ;;
+	esac
+	if ! command -v docker >/dev/null 2>&1; then
+	  echo "[FAIL] backup-restore-mariadb requires docker" >&2
+	  exit 2
+	fi
+	if ! docker info >/dev/null 2>&1; then
+	  echo "[FAIL] backup-restore-mariadb requires a reachable Docker daemon" >&2
+	  exit 2
+	fi
+	if ! docker image inspect "$(TEST_IMAGE)" >/dev/null 2>&1; then
+	  echo "[FAIL] backup-restore-mariadb requires local image '$(TEST_IMAGE)'; build it first: make build IMAGE=$(IMAGE) IMAGE_TAG=$(IMAGE_TAG)" >&2
+	  exit 2
+	fi
+	IMAGE="$(TEST_IMAGE)" env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
+
+test-integration: ## Run the Compose integration tier against a local SUT image
+	@set -euo pipefail
+	if ! command -v docker >/dev/null 2>&1; then
+	  echo "[FAIL] test-integration requires docker" >&2
+	  exit 2
+	fi
+	if ! docker info >/dev/null 2>&1; then
+	  echo "[FAIL] test-integration requires a reachable Docker daemon" >&2
+	  exit 2
+	fi
+	version=$$(docker compose version --short 2>/dev/null || true)
+	if [ -z "$$version" ]; then
+	  echo "[FAIL] test-integration requires Docker Compose 2.24 or newer (compose version query failed)" >&2
+	  exit 2
+	fi
+	major="$${version%%.*}"
+	minor="$${version#*.}"
+	minor="$${minor%%.*}"
+	if ! [[ "$$major" =~ ^[0-9]+$$ && "$$minor" =~ ^[0-9]+$$ ]] || (( major < 2 || (major == 2 && minor < 24) )); then
+	  echo "[FAIL] test-integration requires Docker Compose 2.24 or newer (found $$version)" >&2
+	  exit 2
+	fi
+	if ! docker image inspect "$(TEST_IMAGE)" >/dev/null 2>&1; then
+	  echo "[FAIL] test-integration requires local SUT image '$(TEST_IMAGE)'; build it first: make build IMAGE=$(IMAGE) IMAGE_TAG=$(IMAGE_TAG)" >&2
+	  exit 2
+	fi
+	project="privacyidea-integration-$$$$-$$(date +%s)"
+	cleanup() {
+	  local status="$$?"
+	  local cleanup_status=0
+	  docker compose --project-name "$$project" --file docker-compose-test.yml down -v >/dev/null 2>&1 || cleanup_status="$$?"
+	  if [ "$$status" -ne 0 ]; then
+	    exit "$$status"
+	  fi
+	  if [ "$$cleanup_status" -ne 0 ]; then
+	    echo "[FAIL] test-integration cleanup failed" >&2
+	    exit "$$cleanup_status"
+	  fi
+	  exit 0
+	}
+	trap cleanup EXIT INT TERM
+	PI_IMAGE="$(TEST_IMAGE)" docker compose --project-name "$$project" --file docker-compose-test.yml up --no-build --pull never --exit-code-from sut --timeout 120
+
+test: test-unit test-render test-structure test-runtime test-integration ## Run the full serial test suite
+	@:
 
 .DEFAULT_GOAL := help

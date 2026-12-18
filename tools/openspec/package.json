@@ -5,7 +5,8 @@
   "description": "Pinned OpenSpec CLI used by the repository's change workflow and CI validation gate.",
   "license": "Apache-2.0",
   "dependencies": {
-    "@fission-ai/openspec": "2.3.0"
+    "@fission-ai/openspec": "2.3.0",
+    "yaml": "2.9.1"
   },
   "overrides": {
     "tar": "^8.0.0"

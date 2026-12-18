@@ -44,13 +44,32 @@ jobs:
       # Gate on errors only. Existing runtime scripts carry warnings
       # (SC2166, SC2155, SC1090, SC2221/2222); tightening this to warning
       # needs those fixed in a separate change.
+      - name: Install ShellCheck
+        env:
+          SHELLCHECK_VERSION: v0.12.0
+          SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d "${RUNNER_TEMP}/shellcheck-stage.XXXXXX")"
+          archive="${staging}/shellcheck.tar.xz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          printf '%s  %s\n' "${SHELLCHECK_SHA256}" "$archive" | sha256sum -c -
+          dest="${RUNNER_TEMP}/shellcheck-v012"
+          mkdir -p "$dest"
+          tar -xJf "$archive" -C "$dest" --strip-components=1 \
+            "shellcheck-${SHELLCHECK_VERSION}/shellcheck"
+          chmod 0755 "${dest}/shellcheck"
+          rm -rf "$staging"
+
       - name: ShellCheck
-        uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
-        with:
-          scandir: .
-          additional_files: prebuildfs/usr/sbin/install_packages
-          severity: error
-          check_together: 'yes'
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(git ls-files '*.sh' '*.bash' '*.bats' 'prebuildfs/usr/sbin/install_packages')
+          printf 'shellcheck files:\n'
+          printf '  %s\n' "${files[@]}"
+          test "${#files[@]}" -gt 0
+          "${RUNNER_TEMP}/shellcheck-v012/shellcheck" -S error "${files[@]}"
 
       - name: Install actionlint
         env:
@@ -81,7 +100,7 @@ jobs:
       # The rejection message is the only guard rail GitHub leaves us for the
       # workflow_dispatch ref dropdown, so it is tested like behaviour.
       - name: Test release input resolution
-        run: bash tests/test-release-input.sh
+        run: bash tools/bats/run.sh tests/unit/release-input.bats
 
   release-promotion:
     name: Release promotion
@@ -94,7 +113,7 @@ jobs:
           persist-credentials: false
 
       - name: Test release promotion offline
-        run: bash tests/test-release-promotion.sh
+        run: bash tools/bats/run.sh tests/unit/release-promotion.bats
 
   release-refs-tests:
     name: Release refs
@@ -149,7 +168,7 @@ jobs:
           persist-credentials: false
 
       - name: Check compose hardening policy
-        run: bash tests/test-compose-hardening.sh --no-image
+        run: bash tools/bats/run.sh tests/render/compose-hardening.bats
 
   compose-hardening-cases:
     name: Compose hardening cases
@@ -164,7 +183,7 @@ jobs:
           persist-credentials: false
 
       - name: Check compose hardening fail-closed cases
-        run: bash tests/test-compose-hardening-cases.sh
+        run: bash tools/bats/run.sh tests/render/compose-hardening-cases.bats
 
   # The shipped probe is exercised against local loopback listeners; it needs no
   # image, build or secret.
@@ -181,7 +200,7 @@ jobs:
           persist-credentials: false
 
       - name: Check readiness probe behaviour
-        run: bash tests/test-healthcheck-probe.sh
+        run: bash tools/bats/run.sh tests/unit/healthcheck-probe.bats
 
   openspec:
     name: OpenSpec validation
@@ -210,6 +229,9 @@ jobs:
       - name: Install pinned OpenSpec CLI
         run: npm ci --engine-strict --prefix tools/openspec
 
+      - name: Check test wiring
+        run: node tools/openspec/check-wiring.mjs
+
       - name: Check release workflow wiring
         run: node tests/check-release-workflow-wiring.mjs
 
@@ -217,9 +239,10 @@ jobs:
         run: npm audit --omit=dev --prefix tools/openspec
 
       - name: Validate change set
-        run: |
-          tools/openspec/node_modules/.bin/openspec validate --all --strict --json
-          tools/openspec/node_modules/.bin/openspec validate --archived
+        run: bash tools/openspec/run.sh validate --all --strict
+
+      - name: Validate archived changes
+        run: bash tools/openspec/run.sh validate --archived
 
       # The wrapper is what the declared checks run, so its fresh-install
       # branch needs coverage: copy the tracked toolchain to a tree with no
@@ -299,24 +322,23 @@ jobs:
           container-structure-test version
 
       - name: Container structure test
-        run: container-structure-test test --image privacyidea:test --config structure-tests.yaml
+        run: make test-structure
 
       # The image's HEALTHCHECK metadata is compared with the rendered compose
       # probe on each architecture, after normalising inspect nanoseconds.
       - name: Compose hardening image
-        env:
-          IMAGE: privacyidea:test
-        run: bash tests/test-compose-hardening.sh
+        run: bash tools/bats/run.sh tests/runtime/compose-hardening.bats
+
+      # The SUT helper container uses a digest-pinned external image. The
+      # integration target uses --pull never, so fetch that fixture up front;
+      # it never builds or pulls the privacyIDEA SUT image itself.
+      - name: Pull integration SUT helper image
+        run: docker pull alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
       - name: Integration test
-        run: |
-          set -euo pipefail
-          docker compose --file docker-compose-test.yml up --no-build --exit-code-from sut --timeout 120
-          docker compose --file docker-compose-test.yml down -v
+        run: make test-integration
 
       - name: Enckey canary test
-        env:
-          IMAGE: privacyidea:test
         run: bash tests/test-enckey-canary.sh
 
       # The SQLite round trip starts, stops and restarts the image, so it
@@ -325,8 +347,6 @@ jobs:
       # starts the application alone (`--no-deps`); the MariaDB step is the
       # backup-only external-database scenario.
       - name: Backup and restore round trip (SQLite)
-        env:
-          IMAGE: privacyidea:test
         run: bash tests/test-backup-restore.sh
 
       # The repository's own stack is MariaDB, so the external-database backup
@@ -334,14 +354,9 @@ jobs:
       # is not part of this change and the arm64 job runs the SQLite step only.
       - name: Backup and restore round trip (MariaDB, backup only)
         if: matrix.arch == 'amd64'
-        env:
-          IMAGE: privacyidea:test
-          BACKUP_RESTORE_VENDOR: mariadb
-        run: bash tests/test-backup-restore.sh
+        run: env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
 
       - name: Web audit rotation test
-        env:
-          IMAGE: privacyidea:test
         run: bash tests/test-web-audit-rotation.sh
 
       - name: Assert installed privacyIDEA version

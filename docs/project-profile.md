@@ -1,8 +1,10 @@
 # Project Profile
 
+> **Historical profile.** This document is a point-in-time profile of tracked `main` at `f3c01c28cefd6f3df6ea2fe95c4653088ee4024e` (2026-11-26), kept for historical reference. It is **not** the current test inventory, command map or CI description. For current contributor and agent guidance use `AGENTS.md`, `CLAUDE.md`, `README.md` and the declared `checks:` in `openspec/config.yaml`.
+
 ## Purpose and verified source
 
-`privacyidea-docker` builds a container image that installs privacyIDEA from PyPI on the official Python image (`README.md:5`, `Dockerfile:10,48`). This profile describes tracked `main` at `f3c01c28cefd6f3df6ea2fe95c4653088ee4024e` (2026-11-26). All file references below refer to that commit except the dated dependency-pin update below, verified against `main` at `259f8de086a251e9185f333e6df53acb67d26d8c` (2026-11-26). Workflow definitions and scripts were inspected; workflow runs, published registry state, and deployment-specific behavior were not independently exercised.
+`privacyidea-docker` builds a container image that installs privacyIDEA from PyPI on the official Python image (`README.md:5`, `Dockerfile:10,48`). This historical profile describes tracked `main` at `f3c01c28cefd6f3df6ea2fe95c4653088ee4024e` (2026-11-26). All file references below refer to that commit except the dated dependency-pin update below, verified against `main` at `259f8de086a251e9185f333e6df53acb67d26d8c` (2026-11-26). Workflow definitions and scripts were inspected; workflow runs, published registry state, and deployment-specific behavior were not independently exercised.
 
 ## Languages and versions
 
@@ -16,7 +18,7 @@ The builder creates `/opt/privacyidea`, installs privacyIDEA’s upstream requir
 
 ## Build, test, lint, and run commands
 
-Run commands from the repository root. The Makefile defines these targets (`Makefile:6-38`):
+The commands and gates in this section are historical, as of the commit named above; current commands and test tiers are in `AGENTS.md`, `CLAUDE.md`, `README.md` and `openspec/config.yaml`. Run commands from the repository root. At that commit the Makefile defined these targets (`Makefile:6-38`):
 
 ```sh
 make build   # docker build -t $(IMAGE):$(IMAGE_TAG) .
@@ -28,7 +30,7 @@ make cleanup # stop/remove privacyidea-dev and remove /tmp/privacyidea-data
 
 `IMAGE` defaults to the repository owner’s `privacyidea` image (or `privacyidea` if no owner is detected), and `IMAGE_TAG` defaults to `dev` (`Makefile:2-4`). `make run` uses the existing image; it does not build it. Although its prerequisites create `/tmp/privacyidea-data`, its `docker run` command does not mount that directory. `cleanup` removes the data directory but leaves generated `secretkey` and `pipepper` files in the repository root (`Makefile:18-35`). These details differ from the simplified usage description in `CLAUDE.md:12-16`.
 
-The tracked CI gates and their evidence are:
+The historical CI gates and their evidence at that commit were:
 
 | Command or gate | What it checks | Source |
 | --- | --- | --- |
