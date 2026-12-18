@@ -33,4 +33,4 @@
 
 ## Workflow follow-up
 
-- Archive the change only after the maintainer accepts the open multi-worker coverage withdrawal and diagnostics-only deferral, and Proposal Review approves the complete artifacts.
+- Archive the change after Proposal Review approval and the project's archive requirements are met. The maintainer accepted both the multi-worker coverage withdrawal and diagnostics-only deferral in comment `01a28779-d270-72e5-9c92-2b890187d36a`; neither acceptance remains a blocker to Archive.
