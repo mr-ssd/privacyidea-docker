@@ -8,6 +8,11 @@ bats_load_library bats-support
 bats_load_library bats-assert
 bats_load_library bats-file
 
+# Shared built-image runtime fixture helpers. Source-only: loading defines
+# functions only and does not run Docker, so host and render suites still load
+# without a Docker daemon.
+source "${BASH_SOURCE[0]%/*}/runtime.bash"
+
 # require_tool NAME — fail the current test if NAME is not on PATH.
 require_tool() {
   local name="$1"

@@ -371,7 +371,7 @@ The role runs no task until one read-only check has confirmed the core privacyID
 
 To roll back, disable web rotation and drain all web instances, then restore the previous image and Compose definitions. Keep legacy cron stopped or its audit task disabled. Preserve volumes, keys and secrets. The old settings record and empty lock file are inert. Restore a backup to recover deleted rows.
 
-Both runtime checks exercise SQLite rotation and the MariaDB refusal evidence (including a file-backed SQLite override with a MariaDB main database). External audit rotation is deferred to SMIT-123, which also records the in-process chunked research direction; external-database deployments keep their audit rows and should retain audit backups because nothing rotates them automatically.
+The web audit rotation check exercises SQLite rotation and refuses an external MariaDB audit destination with unchanged SQLite and MariaDB rows; the scheduler check exercises web-independent maintenance tasks. External audit rotation is deferred to SMIT-123, which also records the in-process chunked research direction; external-database deployments keep their audit rows and should retain audit backups because nothing rotates them automatically.
 
 ## Providing Files to the Container
 
@@ -634,7 +634,7 @@ bash tools/openspec/run.sh validate --all --strict
 bash tools/openspec/run.sh validate --archived
 ```
 
-The 20 declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change. Run them from the repository root. Use Node 22.24.0 and run `npm ci --engine-strict --prefix tools/openspec` before `test-wiring` and `release-workflow-wiring` on a clean checkout. Image-dependent checks need `make build IMAGE=privacyidea IMAGE_TAG=test`; the backup/restore suite also needs jq; `backup-restore-mariadb` is amd64-only; `pi-cron` is local-only and not a pull-request CI step.
+The 20 declared `checks:` entries in `openspec/config.yaml` are the evidence set for a change. Run them from the repository root. Use Node 22.24.0 and run `npm ci --engine-strict --prefix tools/openspec` before `test-wiring` and `release-workflow-wiring` on a clean checkout. Image-dependent checks need `make build IMAGE=privacyidea IMAGE_TAG=test`; the backup/restore suite also needs jq; `backup-restore-mariadb` is amd64-only; `pi-cron` is local-only and not a pull-request CI step. The web audit rotation check additionally requires the pinned runner host toolchain (Bash, Python 3, curl, tar, gzip, xz, sha256sum, mktemp, mv, ln, readlink, dirname, basename, cat, grep, sed and timeout; first use fetches the four pinned archives and later runs use the cache), Docker, the built `privacyidea:test` image, and a preloaded MariaDB fixture image selected by `MARIADB_IMAGE` (default `mariadb:10.11`; an explicit override must already exist locally). The suite never pulls either image; CI pre-pulls `mariadb:10.11` before its step on both architecture legs.
 
 ```sh
 bash tools/openspec/run.sh validate --all --strict
@@ -652,7 +652,7 @@ make test-structure
 bash tests/test-db-uri-encoding.sh
 bash tools/bats/run.sh tests/runtime/compose-hardening.bats
 bash tests/test-enckey-canary.sh
-bash tests/test-web-audit-rotation.sh
+bash tools/bats/run.sh tests/runtime/web-audit-rotation.bats
 bash tests/test-backup-restore.sh
 env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh
 bash tests/test-pi-cron.sh
@@ -661,14 +661,14 @@ make test-integration
 
 ### Test harness and tiers
 
-Tests run through the pinned bats harness in `tools/bats/` (`manifest`, `run.sh`, `report.py`): `bash tools/bats/run.sh <suite>` verifies and caches the four reviewed upstream archives under the git-ignored `tools/bats/.cache/`, extracts a private tree per run and reports named TAP scenarios. `tools/bats/report.py` validates a JUnit run against the suite's single-line literal `@test` declarations and preserves the runner status. Shared helpers live in `tests/helpers/load.bash` (tool/Compose/image prerequisites and owned listeners) and `tests/helpers/compose.bash` (`check_inventory`, `check_render`, `check_health` predicates); a suite uses those helpers and never copies or invokes another suite (the Compose integration driver/provisioned API pair is the recorded exception).
+Tests run through the pinned bats harness in `tools/bats/` (`manifest`, `run.sh`, `report.py`): `bash tools/bats/run.sh <suite>` verifies and caches the four reviewed upstream archives under the git-ignored `tools/bats/.cache/`, extracts a private tree per run and reports named TAP scenarios. `tools/bats/report.py` validates a JUnit run against the suite's single-line literal `@test` declarations and preserves the runner status. Shared helpers live in `tests/helpers/load.bash` (tool/Compose/image prerequisites, owned listeners and source-only runtime helper loading), `tests/helpers/compose.bash` (`check_inventory`, `check_render`, `check_health` predicates) and `tests/helpers/runtime.bash` (owned built-image runtime fixtures, seeding, row reads, bounded readiness diagnostics and cleanup); a suite uses those helpers and never copies or invokes another suite (the Compose integration driver/provisioned API pair is the recorded exception).
 
 | Tier | Make target | Suites | Prerequisites |
 | --- | --- | --- | --- |
 | unit/host | `make test-unit` | `tests/unit/release-input.bats`, `release-promotion.bats`, `healthcheck-probe.bats`, `tests/test-release-refs.sh`, `tests/check-release-workflow-wiring.mjs` plus `test-wiring` | Bash, Git, jq, curl, Python 3, Node 22.24.0 with `npm ci --engine-strict --prefix tools/openspec`; no Docker daemon |
 | render | `make test-render` | `tests/test-compose-secrets.sh`, `tests/render/compose-hardening.bats`, `compose-hardening-cases.bats` | Bash, Docker Compose 2.24+, Git, jq, Python 3; no image |
 | structure | `make test-structure` | `structure-tests.yaml` via `container-structure-test` | `container-structure-test` and a built test image |
-| runtime | `make test-runtime` | `tests/runtime/compose-hardening.bats` plus the canary, web-audit-rotation, backup/restore, DB-URI and pi-cron scripts | Docker daemon, Compose 2.24+, jq, Python 3 and a built test image; MariaDB backup-only runs only on amd64 |
+| runtime | `make test-runtime` | `tests/runtime/compose-hardening.bats`, `tests/runtime/web-audit-rotation.bats` (five named scenarios), plus the canary, backup/restore, DB-URI and pi-cron scripts | Docker daemon, Compose 2.24+, jq, Python 3, the pinned runner host toolchain for Bats (including timeout), a built `privacyidea:test` image and a preloaded `MARIADB_IMAGE` fixture (default `mariadb:10.11`; the suite never pulls either image); MariaDB backup-only runs only on amd64 |
 | integration | `make test-integration` | `docker-compose-test.yml` (`run-tests.sh` + provisioned API script) | Docker daemon, Compose 2.24+, local SUT image and the digest-pinned `alpine` helper image; uses `--pull never`, so it never builds or pulls the SUT image |
 
 `make test` runs the five tiers serially in that order and stops at the first failure. Test targets default `IMAGE=privacyidea` and `IMAGE_TAG=test` (`TEST_IMAGE=privacyidea:test`), accept an explicit `IMAGE`/`IMAGE_TAG` override, pass `IMAGE` to scripts and `PI_IMAGE` to the integration stack, and are separate from the non-test targets' owner-based `IMAGE` and `IMAGE_TAG=dev` defaults. `make test-integration` inspects the local SUT image before starting Compose, refuses a missing image or an older/unavailable Compose with a named error, uses a unique Compose project and `--pull never`, and removes its project volumes on exit or interrupt. Because it never pulls, CI fetches the digest-pinned `alpine:3.24` SUT helper image explicitly before running the target.
