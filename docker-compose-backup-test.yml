@@ -1,8 +1,8 @@
 # Round-trip fixture for tests/test-backup-restore.sh. This is not a
-# supported deployment: it exists because neither shipped stack declares
-# /data/privacyidea (the image declares it as an anonymous volume), and the
-# check needs a data volume it can address by name and, for the
-# external-database path, a database service it can start on its own.
+# supported deployment: it exists because the check needs a data volume of its
+# own that it can address by name, apart from the root stack's `pi_app_data`,
+# and, for the external-database path, a database service it can start on its
+# own.
 #
 # The check runs it with `--no-build` against the image it already has, under
 # its own COMPOSE_PROJECT_NAME, and removes everything with `down -v`.
