@@ -5,9 +5,11 @@
 # archive, and the restored deployment must answer readiness with the archived
 # database, keys and secret values. The refusal paths are asserted too: a
 # running application, a held lock, encryption without its inputs, a crafted or
-# tampered archive, a differing key or secret file, a rollback failure, and an
-# archive built for another database vendor. `BACKUP_RESTORE_VENDOR=mariadb`
-# runs the backup-only external-database scenario.
+# tampered archive, a differing key or secret file, a rollback failure, an
+# archive built for another database vendor, an ambiguous or invalid service
+# selection, a data mount that cannot be verified, and any active writer (web,
+# scheduler or a peer on the same mount). `BACKUP_RESTORE_VENDOR=mariadb` runs
+# the backup-only external-database scenario with its dump-service refusals.
 #
 # Usage: IMAGE=privacyidea:test bash tests/test-backup-restore.sh
 #        IMAGE=privacyidea:test BACKUP_RESTORE_VENDOR=mariadb \
@@ -54,13 +56,17 @@ SCENARIO="harness"
 BACKUP_ARCHIVE=
 LAST_LOG=
 BACKUPS_EXISTED=0
+# Projects of the generated variants, removed by the trap, and the bind-mounted
+# data directory of one of them, whose files belong to the container's user.
+OWN_PROJECTS=()
+BIND_DIR="$WORKDIR/bound"
 
 [ -d backups ] && BACKUPS_EXISTED=1
 
 # Every compose and docker call runs under the run's own project and a timeout.
 dk() { timeout "$DK_TIMEOUT" docker "$@"; }
 compose() { timeout "$HELPER_TIMEOUT" docker compose -f "$COMPOSE_FILE" "$@"; }
-compose_down() { timeout "$HELPER_TIMEOUT" docker compose -f "$COMPOSE_FILE" down "$@"; }
+compose_down() { timeout "$HELPER_TIMEOUT" docker compose -f "$COMPOSE_FILE" --profile cron down "$@"; }
 
 export COMPOSE_PROJECT_NAME="$PROJECT"
 export PI_COMPOSE_FILE="$COMPOSE_FILE"
@@ -69,12 +75,19 @@ export BACKUP_RESTORE_DB_VENDOR="$VENDOR"
 export PRIVACYIDEA_IMAGE="$IMAGE"
 
 cleanup() {
-    local ids
+    local ids project
+    for project in ${OWN_PROJECTS[@]+"${OWN_PROJECTS[@]}"}; do
+        COMPOSE_PROJECT_NAME="$project" compose_down -v --remove-orphans >/dev/null 2>&1 || true
+    done
+    if [ -d "$BIND_DIR" ]; then
+        dk run --rm --user 0 -v "$BIND_DIR:/bound" --entrypoint find "$IMAGE" /bound -mindepth 1 -delete >/dev/null 2>&1 || true
+    fi
+    export COMPOSE_PROJECT_NAME="$PROJECT"
     compose_down -v --remove-orphans >/dev/null 2>&1 || true
     ids=$(dk ps -aq --filter "name=^${PREFIX}" 2>/dev/null || true)
     if [ -n "$ids" ]; then
         # shellcheck disable=SC2086 # one container id per word, on purpose
-        dk rm -f $ids >/dev/null 2>&1 || true
+        dk rm -fv $ids >/dev/null 2>&1 || true
     fi
     ids=$(dk volume ls -q --filter "name=^${PREFIX}" 2>/dev/null || true)
     if [ -n "$ids" ]; then
@@ -255,6 +268,33 @@ volume_fingerprint() {
         -C /data/privacyidea -cf - . 2>/dev/null | sha256sum | cut -d' ' -f1
 }
 
+# Everything a refused run must leave alone besides the archive count.
+deployment_fingerprint() {
+    (volume_fingerprint && sha256sum "$SECRETS"/*) | sha256sum | cut -d' ' -f1
+}
+
+# A disposable variant of the tracked fixture: the rendered stack through a jq
+# filter, written to VARIANT. JSON is valid compose YAML. The resolved names are
+# dropped so a variant run under its own project gets its own volumes.
+render_variant() {
+    VARIANT="$WORKDIR/$1.yml"
+    compose config --format json | jq "del(.name, .volumes[]?.name, .networks[]?.name) | $2" >"$VARIANT" ||
+        fail "could not render the $1 variant"
+}
+
+# Remove the variant's own project, including volumes only the variant declares.
+variant_down() {
+    COMPOSE_PROJECT_NAME="$OWN_PROJECT" timeout "$HELPER_TIMEOUT" \
+        docker compose -f "$VARIANT" down -v --remove-orphans >/dev/null 2>&1 ||
+        fail "removing the project of $VARIANT failed"
+}
+
+# A compose project of its own for one scenario, set in OWN_PROJECT.
+own_project() {
+    OWN_PROJECT="$PREFIX-$1"
+    OWN_PROJECTS+=("$OWN_PROJECT")
+}
+
 # ---------------------------------------------------------------------------
 # Script invocations.
 
@@ -336,7 +376,7 @@ fi
 assert_contains "$WORKDIR/make-restore.log" "Usage: make restore" "make restore did not print its usage"
 grep -Fq -- "--encrypt" <(make -n backup ARGS="--encrypt" 2>&1) ||
     fail "make backup does not forward ARGS"
-if grep -rn "sudo" Makefile scripts/backup.sh scripts/restore.sh >/dev/null 2>&1; then
+if grep -rn "sudo" Makefile scripts/*.sh >/dev/null 2>&1; then
     fail "the tooling needs host sudo; the privileged step must live inside a container"
 fi
 
@@ -543,6 +583,288 @@ services:
       - PI_DB_VENDOR=cockroach
 YAML
 expect_refusal "unsupported PI_DB_VENDOR" env PI_COMPOSE_FILE="$WORKDIR/bad-vendor.yml" bash scripts/backup.sh
+
+# ---------------------------------------------------------------------------
+# Recovery targets and writers. Every variant is disposable YAML rendered from
+# the tracked fixture into this run's temporary directory, so no further
+# compose-named file is tracked. Unless it names a project of its own, a
+# variant addresses the running fixture's project.
+
+assert_untouched() {
+    assert_equals "$(archive_count) $(deployment_fingerprint)" "$UNTOUCHED" "$1"
+}
+
+# Each refusal is checked on every entry point that could write something.
+expect_backup_refusal() {
+    local pattern="$1" file="$2"
+    shift 2
+    expect_refusal "$pattern" env PI_COMPOSE_FILE="$file" bash scripts/backup.sh "$@"
+    assert_untouched "a refused backup wrote an archive or changed the deployment"
+}
+
+expect_restore_refusal() {
+    local pattern="$1" file="$2"
+    shift 2
+    expect_refusal "$pattern" env PI_COMPOSE_FILE="$file" bash scripts/restore.sh --force "$@" "$ARCHIVE"
+    assert_untouched "a refused forced restore changed the deployment"
+}
+
+backup_accepted() {
+    local file="$1"
+    shift
+    PI_COMPOSE_FILE="$file" backup_run "$@" >/dev/null || {
+        cat "$LAST_LOG" >&2
+        fail "a backup with a resolvable target and drained writers was refused"
+    }
+    assert_members "$BACKUP_ARCHIVE" "$EXPECTED"
+    rm -f "$BACKUP_ARCHIVE"
+}
+
+UNTOUCHED="$(archive_count) $(deployment_fingerprint)"
+
+scenario "the web service is inferred beside a scheduler and selected when ambiguous"
+COMPOSE_PROFILES=cron backup_accepted "$COMPOSE_FILE"
+render_variant two-webs '.services["pi-other"] = .services["pi-app"]'
+expect_backup_refusal "select one with --app-service" "$VARIANT"
+expect_restore_refusal "select one with --app-service" "$VARIANT"
+expect_restore_refusal "select one with --app-service" "$VARIANT" --secrets-only
+backup_accepted "$VARIANT" --app-service pi-app
+
+scenario "an invalid application selection is refused"
+expect_backup_refusal "is not a service" "$COMPOSE_FILE" --app-service absent
+expect_backup_refusal "declares no PI_DB_VENDOR" "$COMPOSE_FILE" --app-service pi-db
+expect_restore_refusal "is not a service" "$COMPOSE_FILE" --secrets-only --app-service absent
+export COMPOSE_PROFILES=cron
+expect_backup_refusal "is a scheduler" "$COMPOSE_FILE" --app-service pi-cron
+expect_restore_refusal "is a scheduler" "$COMPOSE_FILE" --app-service pi-cron
+unset COMPOSE_PROFILES
+render_variant bad-vendor '.services["pi-app"].environment.PI_DB_VENDOR = "cockroach"'
+expect_restore_refusal "unsupported PI_DB_VENDOR" "$VARIANT" --app-service pi-app
+
+scenario "a missing or ambiguous application container is refused"
+own_project missing
+export COMPOSE_PROJECT_NAME="$OWN_PROJECT"
+expect_backup_refusal "no application container exists" "$COMPOSE_FILE"
+expect_restore_refusal "no application container exists" "$COMPOSE_FILE"
+export COMPOSE_PROJECT_NAME="$PROJECT"
+compose create --no-recreate --scale pi-app=2 pi-app >/dev/null 2>&1 ||
+    fail "creating a second application container failed"
+expect_backup_refusal "several application containers" "$COMPOSE_FILE"
+expect_restore_refusal "several application containers" "$COMPOSE_FILE"
+dk rm -fv "${PROJECT}-pi-app-2" >/dev/null || fail "removing the second application container failed"
+
+# ---------------------------------------------------------------------------
+scenario "a running scheduler alone refuses every recovery mode without its profile"
+compose --profile cron up -d --no-build --no-deps pi-cron >/dev/null 2>&1 ||
+    fail "starting the scheduler container failed"
+if compose config --services | grep -Fxq pi-cron; then
+    fail "the default render includes the scheduler, so this scenario does not omit its profile"
+fi
+expect_backup_refusal "service 'pi-cron' is running" "$COMPOSE_FILE"
+expect_restore_refusal "service 'pi-cron' is running" "$COMPOSE_FILE"
+expect_restore_refusal "service 'pi-cron' is running" "$COMPOSE_FILE" --secrets-only
+dk pause "${PROJECT}-pi-cron-1" >/dev/null || fail "pausing the scheduler failed"
+expect_backup_refusal "service 'pi-cron' is paused" "$COMPOSE_FILE"
+expect_restore_refusal "service 'pi-cron' is paused" "$COMPOSE_FILE" --secrets-only
+dk unpause "${PROJECT}-pi-cron-1" >/dev/null || fail "resuming the scheduler failed"
+# The documented drain names the scheduler without its profile. The stopped
+# container keeps its own anonymous data mount, which must not matter.
+compose stop pi-app pi-cron >/dev/null 2>&1 || fail "draining web and cron failed"
+backup_accepted "$COMPOSE_FILE"
+
+scenario "writer state that cannot be read is refused"
+mkdir "$WORKDIR/shim-inspect"
+cat >"$WORKDIR/shim-inspect/docker" <<SH
+#!/bin/sh
+[ "\$1" != inspect ] || exit 1
+exec "$(command -v docker)" "\$@"
+SH
+chmod 755 "$WORKDIR/shim-inspect/docker"
+PATH_BEFORE=$PATH
+PATH="$WORKDIR/shim-inspect:$PATH"
+expect_backup_refusal "writers cannot be established" "$COMPOSE_FILE"
+expect_restore_refusal "writers cannot be established" "$COMPOSE_FILE" --secrets-only
+PATH=$PATH_BEFORE
+
+scenario "a peer sharing the data mount blocks recovery and an unrelated service does not"
+render_variant peers '
+    .services["pi-app"] as $app
+    | {image: $app.image, entrypoint: ["sleep", "infinity"], init: true, healthcheck: {disable: true}} as $idle
+    | .services.unrelated = $idle
+    | .services.peer = $idle + {volumes: $app.volumes}'
+PEERS=$VARIANT
+timeout "$HELPER_TIMEOUT" docker compose -f "$PEERS" up -d --no-build --no-deps peer unrelated >/dev/null 2>&1 ||
+    fail "starting the peer containers failed"
+# The caller's file does not know the peer: it is found through its project.
+for file in "$PEERS" "$COMPOSE_FILE"; do
+    expect_backup_refusal "service 'peer' is running" "$file"
+    assert_not_contains "$LAST_LOG" "unrelated" "the refusal names a service that cannot write the deployment"
+    expect_restore_refusal "service 'peer' is running" "$file"
+    expect_restore_refusal "service 'peer' is running" "$file" --secrets-only
+done
+dk stop -t 2 "${PROJECT}-peer-1" >/dev/null || fail "stopping the peer failed"
+backup_accepted "$PEERS"
+if [ "$VENDOR" = sqlite ]; then
+    restore_run "$ARCHIVE" >/dev/null || fail "an unrelated running service blocked a restore"
+fi
+restore_run --secrets-only "$ARCHIVE" >/dev/null ||
+    fail "an unrelated running service blocked a secrets-only restore"
+assert_equals "$(dk inspect -f '{{.State.Running}}' "${PROJECT}-unrelated-1")" "true" \
+    "recovery stopped the unrelated service"
+dk rm -fv "${PROJECT}-peer-1" "${PROJECT}-unrelated-1" "${PROJECT}-pi-cron-1" >/dev/null ||
+    fail "removing the extra containers failed"
+# A restore rewrites what it installs, so later comparisons start from here.
+UNTOUCHED="$(archive_count) $(deployment_fingerprint)"
+
+scenario "a scheduler blocks seeding secrets on a host without a web container"
+own_project rebuilt
+export COMPOSE_PROJECT_NAME="$OWN_PROJECT"
+compose --profile cron up -d --no-build --no-deps pi-cron >/dev/null 2>&1 ||
+    fail "starting the scheduler container failed"
+expect_restore_refusal "service 'pi-cron' is running" "$COMPOSE_FILE" --secrets-only
+compose stop pi-cron >/dev/null 2>&1 || fail "stopping the scheduler failed"
+restore_run --secrets-only "$ARCHIVE" >/dev/null ||
+    fail "a stopped scheduler blocked a secrets-only restore without a web container"
+export COMPOSE_PROJECT_NAME="$PROJECT"
+
+# ---------------------------------------------------------------------------
+scenario "a data mount that differs from the stack's declaration is refused"
+render_variant mismatch '.volumes.replacement = {} | .services["pi-app"].volumes[0].source = "replacement"'
+expect_backup_refusal "declares volume" "$VARIANT"
+expect_restore_refusal "declares volume" "$VARIANT"
+render_variant mismatch-bind '.services["pi-app"].volumes = [{type: "bind", source: "/nonexistent/app-data", target: "/data/privacyidea"}]'
+expect_backup_refusal "declares bind /nonexistent/app-data" "$VARIANT"
+render_variant mismatch-anonymous '.services["pi-app"].volumes = [{type: "volume", target: "/data/privacyidea"}]'
+expect_backup_refusal "declares volume anonymous" "$VARIANT"
+
+scenario "an absent, split or unsupported data mount is refused"
+# Any image without the data volume serves the absent case; nothing is started.
+try_mount() {
+    local name="$1" pattern="$2" filter="$3"
+    own_project "$name"
+    render_variant "$name" "$filter | del(.services[\"pi-app\"].depends_on)"
+    COMPOSE_PROJECT_NAME="$OWN_PROJECT" timeout "$HELPER_TIMEOUT" \
+        docker compose -f "$VARIANT" create pi-app >/dev/null 2>&1 ||
+        fail "creating the $name container failed"
+    export COMPOSE_PROJECT_NAME="$OWN_PROJECT"
+    expect_backup_refusal "$pattern" "$VARIANT"
+    expect_restore_refusal "$pattern" "$VARIANT"
+    export COMPOSE_PROJECT_NAME="$PROJECT"
+    variant_down
+}
+try_mount absent "has no mount at /data/privacyidea" \
+    '.services["pi-app"].image = "mariadb:10.11" | .services["pi-app"].volumes = []'
+try_mount split "has several mounts for its data" \
+    '.volumes.keys = {} | .services["pi-app"].volumes += [{type: "volume", source: "keys", target: "/data/privacyidea/keys"}]'
+try_mount tmpfs "unsupported type 'tmpfs'" \
+    '.services["pi-app"].volumes = [{type: "tmpfs", target: "/data/privacyidea"}]'
+try_mount subpath "mounts a subpath" \
+    '.services["pi-app"].volumes[0].volume = {subpath: "nested"}'
+
+if [ "$VENDOR" = sqlite ]; then
+scenario "anonymous and bind data mounts round-trip like the named one"
+# Both the undeclared legacy form, where the image supplies the volume, and an
+# explicit anonymous declaration.
+round_trip_mount() {
+    local name="$1" filter="$2"
+    own_project "$name"
+    render_variant "$name" "$filter"
+    export COMPOSE_PROJECT_NAME="$OWN_PROJECT" PI_COMPOSE_FILE="$VARIANT"
+    timeout "$HELPER_TIMEOUT" docker compose -f "$VARIANT" create pi-app >/dev/null 2>&1 ||
+        fail "creating the $name container failed"
+    restore_run "$ARCHIVE" >/dev/null || {
+        cat "$LAST_LOG" >&2
+        fail "the restore into a $name data mount failed"
+    }
+    backup_run >/dev/null || {
+        cat "$LAST_LOG" >&2
+        fail "the backup of a $name data mount failed"
+    }
+    extract_archive "$BACKUP_ARCHIVE" "$WORKDIR/$name-tree"
+    rm -f "$BACKUP_ARCHIVE"
+    for member in "${ARCHIVE_MEMBERS[@]}"; do
+        cmp -s "$WORKDIR/$name-tree/$member" "$WORKDIR/good/$member" ||
+            fail "the $name data mount does not hold the archived $member"
+    done
+    export COMPOSE_PROJECT_NAME="$PROJECT" PI_COMPOSE_FILE="$COMPOSE_FILE"
+    variant_down
+}
+round_trip_mount legacy 'del(.services["pi-app"].volumes)'
+round_trip_mount anonymous '.services["pi-app"].volumes = [{type: "volume", target: "/data/privacyidea"}]'
+mkdir "$BIND_DIR"
+dk run --rm --user 0 -v "$BIND_DIR:/bound" --entrypoint chown "$IMAGE" nobody:nogroup /bound ||
+    fail "could not give the bind directory to the application user"
+round_trip_mount bind ".services[\"pi-app\"].volumes = [{type: \"bind\", source: \"$BIND_DIR\", target: \"/data/privacyidea\"}]"
+dk run --rm -v "$BIND_DIR:/bound:ro" --entrypoint test "$IMAGE" -s /bound/privacyidea.db ||
+    fail "the restore did not write the bind directory"
+assert_untouched "recovery of another project changed this deployment"
+
+scenario "a database service selection is refused for SQLite"
+expect_backup_refusal "uses SQLite" "$COMPOSE_FILE" --db-service pi-db
+else
+# ---------------------------------------------------------------------------
+# The client services run no server: they dump through the configured endpoint.
+render_variant clients '
+    .services["pi-app"].image as $app
+    | {image: "mariadb:10.11", entrypoint: ["sleep", "infinity"], init: true} as $idle
+    | [{source: "pi_db_password", target: "/run/secrets/pi_db_password"}] as $grant
+    | .services.granted = $idle + {secrets: $grant}
+    | .services.ungranted = $idle + {secrets: [{source: "pi_db_root_password", target: "/run/secrets/pi_db_password"}]}
+    | .services.clientless = $idle + {image: $app, secrets: $grant, healthcheck: {disable: true}}'
+CLIENTS=$VARIANT
+timeout "$HELPER_TIMEOUT" docker compose -f "$CLIENTS" up -d --no-build --no-deps \
+    --scale granted=2 granted ungranted clientless >/dev/null 2>&1 ||
+    fail "starting the dump client containers failed"
+
+# The refused client saw no credential file (a created and removed file would
+# still show /tmp as changed) and the output carries no credential.
+assert_no_transfer() {
+    dk diff "${PROJECT}-ungranted-1" >"$WORKDIR/client.diff" || fail "could not inspect the refused client"
+    assert_not_contains "$WORKDIR/client.diff" "/tmp" "a refused dump client received a file"
+    tr -d '\n' <"$SECRETS/pi_db_password" >"$WORKDIR/secret-pattern"
+    if grep -Fq -f "$WORKDIR/secret-pattern" "$LAST_LOG"; then
+        fail "a refused backup printed the database password"
+    fi
+    rm -f "$WORKDIR/secret-pattern"
+}
+
+scenario "a dump client without the application's database secret is refused"
+expect_backup_refusal "is not authorized for the database credential" "$CLIENTS" --db-service ungranted
+assert_no_transfer
+jq '.services["pi-app"].environment.PI_DB_HOST = "ungranted"' "$CLIENTS" >"$WORKDIR/inferred-ungranted.yml"
+expect_backup_refusal "is not authorized for the database credential" "$WORKDIR/inferred-ungranted.yml"
+assert_no_transfer
+# A grant added to the file after the container was created is not a grant.
+jq '.services.ungranted.secrets = .services.granted.secrets' "$CLIENTS" >"$WORKDIR/stale-grant.yml"
+expect_backup_refusal "is not authorized for the database credential" "$WORKDIR/stale-grant.yml" --db-service ungranted
+assert_no_transfer
+
+scenario "an ambiguous, unknown or unusable dump service is refused"
+expect_backup_refusal "several running containers" "$CLIENTS" --db-service granted
+jq '.services["pi-app"].environment.PI_DB_HOST = "granted"' "$CLIENTS" >"$WORKDIR/inferred-several.yml"
+expect_backup_refusal "several running containers" "$WORKDIR/inferred-several.yml"
+expect_backup_refusal "has no usable mysqldump" "$CLIENTS" --db-service clientless
+expect_backup_refusal "is not a service" "$CLIENTS" --db-service absent
+jq '.services["pi-app"].environment.PI_DB_HOST = "db.example.net"' "$CLIENTS" >"$WORKDIR/external-host.yml"
+expect_backup_refusal "with --db-service" "$WORKDIR/external-host.yml"
+
+scenario "an explicitly selected authorized client dumps the configured endpoint"
+dk rm -fv "${PROJECT}-granted-2" >/dev/null || fail "removing the second client failed"
+backup_accepted "$COMPOSE_FILE" --db-service pi-db
+backup_accepted "$CLIENTS" --db-service granted
+dk exec "${PROJECT}-granted-1" test ! -e /tmp/privacyidea-backup-defaults ||
+    fail "the credential file outlived the backup in the selected client"
+
+scenario "a stopped or missing database container is refused"
+dk stop -t 2 "${PROJECT}-granted-1" >/dev/null || fail "stopping the client failed"
+expect_backup_refusal "is not running" "$CLIENTS" --db-service granted
+dk rm -fv "${PROJECT}-granted-1" "${PROJECT}-ungranted-1" "${PROJECT}-clientless-1" >/dev/null ||
+    fail "removing the dump clients failed"
+expect_backup_refusal "has no container" "$CLIENTS" --db-service granted
+compose stop pi-db >/dev/null 2>&1 || fail "stopping the database failed"
+expect_backup_refusal "'pi-db' is not running" "$COMPOSE_FILE"
+start_database
+fi
 
 # ---------------------------------------------------------------------------
 scenario "four simultaneous backups write exactly one archive"
@@ -1049,6 +1371,9 @@ fi
 
 # ---------------------------------------------------------------------------
 scenario "the run leaves no container or volume behind"
+for project in "${OWN_PROJECTS[@]}"; do
+    COMPOSE_PROJECT_NAME="$project" compose_down -v --remove-orphans >/dev/null 2>&1 || true
+done
 compose_down -v --remove-orphans >/dev/null 2>&1 || true
 if [ -n "$(dk ps -aq --filter "name=^${PREFIX}" 2>/dev/null || true)" ]; then
     fail "containers of this run were left behind"

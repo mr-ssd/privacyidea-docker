@@ -26,12 +26,16 @@ STAGING=
 STAGE_DIR=
 TMP_OUTPUT=
 OWN_LOCK=0
+APP_SERVICE_OPTION=
+DB_SERVICE_OPTION=
 DB_SERVICE=
+DB_CONTAINER=
 DEFAULTS_STAGED=0
 
 usage() {
     cat <<'EOF'
-Usage: scripts/backup.sh [--encrypt] [--help]
+Usage: scripts/backup.sh [--app-service SERVICE] [--db-service SERVICE]
+                         [--encrypt] [--help]
 
 Writes backups/privacyidea-backup-<UTC timestamp>.tar.gz holding:
   privacyidea.db (SQLite) or database.sql (external database)
@@ -42,11 +46,18 @@ Writes backups/privacyidea-backup-<UTC timestamp>.tar.gz holding:
   MANIFEST (format version, database vendor, creation time, privacyIDEA
     version, one SHA-256 per member)
 
-The deployment's application service must be stopped; the archive is only as
-safe as the host it is written on, so use --encrypt for any archive that
-leaves the host. Per-member SHA-256 proves integrity, not authenticity.
+Every container that can write the deployment must be stopped and stay stopped
+until the run ends: the web service, every scheduler (PI_CRON_MODE=true) and any
+project container sharing the data mount. An external database keeps running
+for the dump. The archive is only as safe as the host it is written on, so use
+--encrypt for any archive that leaves the host. Per-member SHA-256 proves
+integrity, not authenticity.
 
 Options:
+  --app-service SERVICE  web service to back up, when the stack defines several
+  --db-service SERVICE   service that runs the dump client of an external
+               database, when no service is named like PI_DB_HOST; it must be
+               granted the application's database password secret
   --encrypt    encrypt the archive with age; requires age on PATH and
                AGE_RECIPIENT
   --help       show this help
@@ -122,123 +133,89 @@ require_tools() {
         die "docker compose is required; install the compose plugin and retry"
 }
 
-# Resolve the stack from the rendered compose configuration. Everything that
-# cannot be resolved is a refusal with a named reason, never a guess.
-STACK_JSON=
-APP_SERVICE=
-APP_VENDOR=
+# shellcheck source=scripts/recovery-lib.sh
+. "$SCRIPT_DIR/recovery-lib.sh"
+
 DB_NAME=
 DB_HOST=
 DB_USER=
 DB_PORT=
-APP_CONTAINER=
-VOLUME_TYPE=
-VOLUME_SOURCE=
-APP_IMAGE=
 
-resolve_stack() {
-    local candidates count depends
-    [ -f "$COMPOSE_FILE" ] || die "compose file $COMPOSE_FILE does not exist (set PI_COMPOSE_FILE)"
-    STACK_JSON=$(docker compose -f "$COMPOSE_FILE" config --format json 2>/dev/null) ||
-        die "could not render $COMPOSE_FILE with docker compose config"
-
-    candidates=$(jq -r '
-        .services | to_entries[]
-        | select(.value.environment != null)
-        | select(.value.environment | has("PI_DB_VENDOR"))
-        | .key' <<<"$STACK_JSON")
-    count=$(printf '%s\n' "$candidates" | grep -c . || true)
-    if [ "$count" -eq 0 ]; then
-        die "no service in $COMPOSE_FILE defines PI_DB_VENDOR, so the application service cannot be identified"
+resolve_database() {
+    if [ "$APP_VENDOR" = sqlite ]; then
+        [ -z "$DB_SERVICE_OPTION" ] ||
+            die "--db-service does not apply: service '$APP_SERVICE' uses SQLite, which is read from the data mount at $DATA_DIR"
+        return 0
     fi
-    if [ "$count" -gt 1 ]; then
-        die "several services in $COMPOSE_FILE define PI_DB_VENDOR ($(printf '%s' "$candidates" | tr '\n' ' ')), so the application service is ambiguous"
-    fi
-    APP_SERVICE=$candidates
-
-    APP_VENDOR=$(jq -r --arg app "$APP_SERVICE" '.services[$app].environment.PI_DB_VENDOR // ""' <<<"$STACK_JSON")
-    case "$APP_VENDOR" in
-        sqlite | mariadb | mysql | postgresql) ;;
-        "") die "service '$APP_SERVICE' declares no PI_DB_VENDOR value" ;;
-        *) die "service '$APP_SERVICE' declares unsupported PI_DB_VENDOR '$APP_VENDOR' (supported: sqlite, mariadb, mysql, postgresql)" ;;
-    esac
-
-    DB_NAME=$(jq -r --arg app "$APP_SERVICE" '.services[$app].environment.PI_DB_NAME // ""' <<<"$STACK_JSON")
-    DB_HOST=$(jq -r --arg app "$APP_SERVICE" '.services[$app].environment.PI_DB_HOST // ""' <<<"$STACK_JSON")
-    DB_USER=$(jq -r --arg app "$APP_SERVICE" '.services[$app].environment.PI_DB_USER // ""' <<<"$STACK_JSON")
-    DB_PORT=$(jq -r --arg app "$APP_SERVICE" '.services[$app].environment.PI_DB_PORT // ""' <<<"$STACK_JSON")
-
-    if [ "$APP_VENDOR" != sqlite ]; then
-        [ -n "$DB_NAME" ] || die "service '$APP_SERVICE' declares PI_DB_VENDOR=$APP_VENDOR but no PI_DB_NAME"
-        [ -n "$DB_HOST" ] || die "service '$APP_SERVICE' declares PI_DB_VENDOR=$APP_VENDOR but no PI_DB_HOST"
-        [ -n "$DB_USER" ] || die "service '$APP_SERVICE' declares PI_DB_VENDOR=$APP_VENDOR but no PI_DB_USER"
-        if [ -z "$DB_PORT" ]; then
-            case "$APP_VENDOR" in
-                postgresql) DB_PORT=5432 ;;
-                *) DB_PORT=3306 ;;
-            esac
-        fi
-
-        depends=$(jq -r --arg app "$APP_SERVICE" '.services[$app].depends_on // {} | keys[]' <<<"$STACK_JSON")
-        if printf '%s\n' "$depends" | grep -Fxq "$DB_HOST"; then
-            DB_SERVICE=$DB_HOST
-        else
-            count=$(printf '%s\n' "$depends" | grep -c . || true)
-            if [ "$count" -eq 1 ]; then
-                DB_SERVICE=$depends
-            elif [ "$count" -eq 0 ]; then
-                die "service '$APP_SERVICE' uses an external database but depends_on no service, so the database service cannot be identified"
-            else
-                die "service '$APP_SERVICE' depends on several services ($(printf '%s' "$depends" | tr '\n' ' ')) and none is PI_DB_HOST '$DB_HOST', so the database service is ambiguous"
-            fi
-        fi
+    DB_NAME=$(stack '.services[$app].environment.PI_DB_NAME // ""')
+    DB_HOST=$(stack '.services[$app].environment.PI_DB_HOST // ""')
+    DB_USER=$(stack '.services[$app].environment.PI_DB_USER // ""')
+    DB_PORT=$(stack '.services[$app].environment.PI_DB_PORT // ""')
+    [ -n "$DB_NAME" ] || die "service '$APP_SERVICE' declares PI_DB_VENDOR=$APP_VENDOR but no PI_DB_NAME"
+    [ -n "$DB_HOST" ] || die "service '$APP_SERVICE' declares PI_DB_VENDOR=$APP_VENDOR but no PI_DB_HOST"
+    [ -n "$DB_USER" ] || die "service '$APP_SERVICE' declares PI_DB_VENDOR=$APP_VENDOR but no PI_DB_USER"
+    if [ -z "$DB_PORT" ]; then
+        case "$APP_VENDOR" in
+            postgresql) DB_PORT=5432 ;;
+            *) DB_PORT=3306 ;;
+        esac
     fi
 
-    # The data volume is only discoverable through the application container:
-    # neither shipped stack declares /data/privacyidea (the image declares it
-    # as an anonymous volume), so the rendered stack renders no such volume.
-    APP_CONTAINER=$(docker compose -f "$COMPOSE_FILE" ps -aq "$APP_SERVICE" 2>/dev/null | sed -n '1p')
-    [ -n "$APP_CONTAINER" ] ||
-        die "no application container exists for service '$APP_SERVICE'. Create one without running bootstrap with: docker compose -f $COMPOSE_FILE create $APP_SERVICE"
-
-    if [ "$(docker inspect -f '{{.State.Running}}' "$APP_CONTAINER")" = "true" ]; then
-        die "service '$APP_SERVICE' is running; stop it first: docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
+    DB_SERVICE=${DB_SERVICE_OPTION:-$DB_HOST}
+    if [ "$(stack --arg db "$DB_SERVICE" '.services | has($db)')" != true ]; then
+        [ -z "$DB_SERVICE_OPTION" ] ||
+            die "--db-service '$DB_SERVICE' is not a service of the rendered $COMPOSE_FILE"
+        die "no service of $COMPOSE_FILE is named like PI_DB_HOST '$DB_HOST', so the database service cannot be identified; select the one that runs the dump client with --db-service"
     fi
-
-    MOUNTS_JSON=$(docker inspect -f '{{json .Mounts}}' "$APP_CONTAINER")
-    VOLUME_TYPE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | .Type // ""' <<<"$MOUNTS_JSON")
-    VOLUME_SOURCE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | if .Type == "volume" then .Name else .Source end' <<<"$MOUNTS_JSON")
-    [ -n "$VOLUME_SOURCE" ] ||
-        die "the application container of '$APP_SERVICE' has no mount at /data/privacyidea, so the data volume cannot be determined"
-
-    APP_IMAGE=$(docker inspect -f '{{.Image}}' "$APP_CONTAINER")
-    [ -n "$APP_IMAGE" ] || die "could not read the image of the application container"
+    resolve_dump_container
+    require_credential_grant
+    require_dump_client
 }
 
-require_stopped_external_database() {
-    local running
-    [ "$APP_VENDOR" != sqlite ] || return 0
-    running=$(docker compose -f "$COMPOSE_FILE" ps -aq "$DB_SERVICE" 2>/dev/null | sed -n '1p')
-    [ -n "$running" ] ||
+# The dump client runs in exactly one running container of the service.
+resolve_dump_container() {
+    local rows running count
+    rows=$(containers --arg db "$DB_SERVICE" '.[] | select(.service == $db) | .name')
+    [ -n "$rows" ] ||
         die "the external database service '$DB_SERVICE' has no container. Start it with: docker compose -f $COMPOSE_FILE up -d $DB_SERVICE"
-    if [ "$(docker inspect -f '{{.State.Running}}' "$running")" != "true" ]; then
+    running=$(containers --arg db "$DB_SERVICE" '.[] | select(.service == $db and .status == "running") | .name')
+    count=$(printf '%s\n' "$running" | grep -c . || true)
+    [ "$count" -gt 0 ] ||
         die "the external database service '$DB_SERVICE' is not running. Start it with: docker compose -f $COMPOSE_FILE up -d $DB_SERVICE"
-    fi
+    [ "$count" -eq 1 ] ||
+        die "the external database service '$DB_SERVICE' has several running containers ($(join_lines "$running")), so the dump container is ambiguous; scale it to one"
+    DB_CONTAINER=$(containers --arg db "$DB_SERVICE" '.[] | select(.service == $db and .status == "running") | .id')
 }
 
-# Secret id behind an application variable: the basename of the container
-# path, which is the rendered secret id the host file is mapped under.
-secret_id_for_variable() {
-    local variable="$1" container_path
-    container_path=$(jq -r --arg app "$APP_SERVICE" --arg var "$variable" '.services[$app].environment[$var] // ""' <<<"$STACK_JSON")
-    [ -n "$container_path" ] || die "service '$APP_SERVICE' declares no $variable, so the secret file cannot be resolved"
-    printf '%s' "${container_path##*/}"
+# The dump hands the application's database password to this container, so it
+# must already hold that exact secret: granted by the stack, and mounted from
+# the same host file in the running container.
+require_credential_grant() {
+    local path id file target mounted
+    path=$(stack '.services[$app].environment.PI_DB_PASSWORD_FILE // ""')
+    [ -n "$path" ] || die "service '$APP_SERVICE' declares no PI_DB_PASSWORD_FILE, so the secret file cannot be resolved"
+    id=$(granted_secret_at "$APP_SERVICE" "$path")
+    [ -n "$id" ] ||
+        die "service '$APP_SERVICE' has no secret grant at its PI_DB_PASSWORD_FILE path, so the database credential cannot be matched to the database service"
+    file=$(require_secret_file "$id")
+    while IFS= read -r target; do
+        [ -n "$target" ] || continue
+        mounted=$(containers --arg id "$DB_CONTAINER" --arg target "$target" '
+            .[] | select(.id == $id) | .mounts[] | select(.destination == $target and .type == "bind") | .source')
+        if [ -n "$mounted" ] && same_path "$mounted" "$file"; then
+            return 0
+        fi
+    done <<<"$(stack --arg db "$DB_SERVICE" --arg id "$id" '
+        .services[$db].secrets // [] | .[] | select(.source == $id) | (.target // .source)
+        | if startswith("/") then . else "/run/secrets/" + . end')"
+    die "the database service '$DB_SERVICE' is not authorized for the database credential: secret '$id' is not granted to it and mounted in its running container. Grant that secret to the service and recreate it, or select the authorized service with --db-service"
 }
 
-# Host file behind a secret id, resolved through the rendered top-level
-# secrets mapping.
-secret_host_file_for_id() {
-    jq -r --arg id "$1" '.secrets[$id].file // ""' <<<"$STACK_JSON"
+require_dump_client() {
+    local client=mysqldump
+    [ "$APP_VENDOR" != postgresql ] || client=pg_dump
+    docker exec "$DB_CONTAINER" sh -c "command -v $client" >/dev/null 2>&1 ||
+        die "the database service '$DB_SERVICE' has no usable $client; select a service that runs the dump client with --db-service"
 }
 
 require_secret_file() {
@@ -265,28 +242,29 @@ DEFAULTS_PATH=/tmp/privacyidea-backup-defaults
 
 stage_db_defaults() {
     local password="$1"
+    # Set first, so a partly written file is removed as well.
+    DEFAULTS_STAGED=1
     case "$APP_VENDOR" in
         mariadb | mysql)
             printf '[client]\nuser=%s\nhost=%s\nport=%s\npassword=%s\n' \
                 "$DB_USER" "$DB_HOST" "$DB_PORT" "$password" |
-                docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
+                docker exec -i "$DB_CONTAINER" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
                 die "could not stage the database client defaults file inside '$DB_SERVICE'"
             ;;
         postgresql)
             # libpq matches the whole entry, so the database field is a
             # wildcard: the same file serves pg_dump, psql and createdb.
             printf '%s:%s:*:%s:%s\n' "$DB_HOST" "$DB_PORT" "$DB_USER" "$password" |
-                docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
+                docker exec -i "$DB_CONTAINER" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
                 die "could not stage the database client defaults file inside '$DB_SERVICE'"
             ;;
         *) die "no database client path for vendor '$APP_VENDOR'" ;;
     esac
-    DEFAULTS_STAGED=1
 }
 
 remove_defaults_file() {
-    if [ "$DEFAULTS_STAGED" = 1 ] && [ -n "$DB_SERVICE" ]; then
-        docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" rm -f "$DEFAULTS_PATH" >/dev/null 2>&1 || true
+    if [ "$DEFAULTS_STAGED" = 1 ]; then
+        docker exec "$DB_CONTAINER" rm -f "$DEFAULTS_PATH" >/dev/null 2>&1 || true
         DEFAULTS_STAGED=0
     fi
 }
@@ -316,13 +294,13 @@ stage_database() {
                     # stack's (its name comes from the rendered configuration),
                     # and the application user has no server-wide CREATE
                     # privilege to recreate it.
-                    docker compose -f "$COMPOSE_FILE" exec -T "$DB_SERVICE" mysqldump \
+                    docker exec "$DB_CONTAINER" mysqldump \
                         --defaults-extra-file="$DEFAULTS_PATH" --single-transaction --routines --triggers \
                         --no-tablespaces "$DB_NAME" >"$STAGE_DIR/database.sql" ||
                         die "mysqldump of database '$DB_NAME' failed in service '$DB_SERVICE'"
                     ;;
                 postgresql)
-                    docker compose -f "$COMPOSE_FILE" exec -T -e PGPASSFILE="$DEFAULTS_PATH" "$DB_SERVICE" \
+                    docker exec -e PGPASSFILE="$DEFAULTS_PATH" "$DB_CONTAINER" \
                         pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" >"$STAGE_DIR/database.sql" ||
                         die "pg_dump of database '$DB_NAME' failed in service '$DB_SERVICE'"
                     ;;
@@ -434,6 +412,11 @@ main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --encrypt) ENCRYPT=1 ;;
+            --app-service | --db-service)
+                [ -n "${2:-}" ] || die "$1 requires a service name"
+                if [ "$1" = --app-service ]; then APP_SERVICE_OPTION=$2; else DB_SERVICE_OPTION=$2; fi
+                shift
+                ;;
             -h | --help)
                 usage
                 exit 0
@@ -456,8 +439,12 @@ main() {
     fi
 
     require_tools
-    resolve_stack
-    require_stopped_external_database
+    resolve_application
+    load_project_containers
+    resolve_app_container
+    resolve_data_mount
+    require_stopped_writers
+    resolve_database
 
     # Every required input is checked before the first write, through the
     # variable the application declares (a stack may name the secret pg_*).

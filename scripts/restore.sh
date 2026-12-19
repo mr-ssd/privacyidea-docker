@@ -28,6 +28,7 @@ ARCHIVE_TAR=
 FORCE=0
 SECRETS_ONLY=0
 IDENTITY=${AGE_IDENTITY:-}
+APP_SERVICE_OPTION=
 STAGING=
 OWN_LOCK=0
 COMMIT_STARTED=0
@@ -42,7 +43,8 @@ THROWAWAY_VOLUME=
 
 usage() {
     cat <<'EOF'
-Usage: scripts/restore.sh FILE [--secrets-only] [--force] [--identity FILE] [--help]
+Usage: scripts/restore.sh FILE [--app-service SERVICE] [--secrets-only] [--force]
+                          [--identity FILE] [--help]
 
 Installs the archived database, keys, bootstrap marker and application secret
 files into a stopped deployment. The archive is verified before anything is
@@ -55,8 +57,11 @@ then refused by name — --force never clears that — because external-database
 restore belongs to a separate change; its secret members can still be installed
 with --secrets-only.
 
-The application service must be stopped. A differing key file or secret file is
-refused unless --force is given. Restore is destructive: take a backup first,
+Every container that can write the deployment must be stopped and stay stopped
+until the run ends, with --secrets-only too: the web service, every scheduler
+(PI_CRON_MODE=true) and any project container sharing the data mount. --force
+never clears that. A differing key file or secret file is refused unless
+--force is given. Restore is destructive: take a backup first,
 and take the archive from trusted custody or authenticate it independently,
 because the manifest proves integrity, not who produced it.
 
@@ -64,6 +69,7 @@ The script refuses to run as host root: extraction is the unprivileged
 operator's step, and the only privileged step is a --user 0 helper container.
 
 Options:
+  --app-service SERVICE  web service to restore, when the stack defines several
   --secrets-only    install only the verified archived secret files, without
                     requiring an application container or a database; this is
                     how a rebuilt host seeds the archived credential before a
@@ -144,84 +150,8 @@ require_tools() {
         die "docker compose is required; install the compose plugin and retry"
 }
 
-STACK_JSON=
-APP_SERVICE=
-APP_VENDOR=
-APP_CONTAINER=
-VOLUME_TYPE=
-VOLUME_SOURCE=
-APP_IMAGE=
-
-# Render the stack and name the application service and its vendor. No
-# container is required, so --secrets-only can use this on a rebuilt host.
-render_stack() {
-    local candidates count
-    [ -f "$COMPOSE_FILE" ] || die "compose file $COMPOSE_FILE does not exist (set PI_COMPOSE_FILE)"
-    STACK_JSON=$(docker compose -f "$COMPOSE_FILE" config --format json 2>/dev/null) ||
-        die "could not render $COMPOSE_FILE with docker compose config"
-
-    candidates=$(jq -r '
-        .services | to_entries[]
-        | select(.value.environment != null)
-        | select(.value.environment | has("PI_DB_VENDOR"))
-        | .key' <<<"$STACK_JSON")
-    count=$(printf '%s\n' "$candidates" | grep -c . || true)
-    if [ "$count" -eq 0 ]; then
-        die "no service in $COMPOSE_FILE defines PI_DB_VENDOR, so the application service cannot be identified"
-    fi
-    if [ "$count" -gt 1 ]; then
-        die "several services in $COMPOSE_FILE define PI_DB_VENDOR ($(printf '%s' "$candidates" | tr '\n' ' ')), so the application service is ambiguous"
-    fi
-    APP_SERVICE=$candidates
-
-    APP_VENDOR=$(jq -r --arg app "$APP_SERVICE" '.services[$app].environment.PI_DB_VENDOR // ""' <<<"$STACK_JSON")
-    case "$APP_VENDOR" in
-        sqlite | mariadb | mysql | postgresql) ;;
-        "") die "service '$APP_SERVICE' declares no PI_DB_VENDOR value" ;;
-        *) die "service '$APP_SERVICE' declares unsupported PI_DB_VENDOR '$APP_VENDOR' (supported: sqlite, mariadb, mysql, postgresql)" ;;
-    esac
-
-}
-
-resolve_container() {
-    local mounts
-    APP_CONTAINER=$(docker compose -f "$COMPOSE_FILE" ps -aq "$APP_SERVICE" 2>/dev/null | sed -n '1p')
-    [ -n "$APP_CONTAINER" ] ||
-        die "no application container exists for service '$APP_SERVICE'. Create one without running bootstrap with: docker compose -f $COMPOSE_FILE create $APP_SERVICE"
-
-    if [ "$(docker inspect -f '{{.State.Running}}' "$APP_CONTAINER")" = "true" ]; then
-        die "service '$APP_SERVICE' is running; stop it first: docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
-    fi
-
-    mounts=$(docker inspect -f '{{json .Mounts}}' "$APP_CONTAINER")
-    VOLUME_TYPE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | .Type // ""' <<<"$mounts")
-    VOLUME_SOURCE=$(jq -r '([.[] | select(.Destination == "/data/privacyidea")][0] // {}) | if .Type == "volume" then .Name else .Source end' <<<"$mounts")
-    [ -n "$VOLUME_SOURCE" ] ||
-        die "the application container of '$APP_SERVICE' has no mount at /data/privacyidea, so the data volume cannot be determined"
-
-    APP_IMAGE=$(docker inspect -f '{{.Image}}' "$APP_CONTAINER")
-    [ -n "$APP_IMAGE" ] || die "could not read the image of the application container"
-}
-
-refuse_running_application() {
-    local container
-    container=$(docker compose -f "$COMPOSE_FILE" ps -aq "$APP_SERVICE" 2>/dev/null | sed -n '1p')
-    [ -n "$container" ] || return 0
-    if [ "$(docker inspect -f '{{.State.Running}}' "$container")" = "true" ]; then
-        die "service '$APP_SERVICE' is running; stop it first: docker compose -f $COMPOSE_FILE stop $APP_SERVICE"
-    fi
-}
-
-secret_id_for_variable() {
-    local variable="$1" container_path
-    container_path=$(jq -r --arg app "$APP_SERVICE" --arg var "$variable" '.services[$app].environment[$var] // ""' <<<"$STACK_JSON")
-    [ -n "$container_path" ] || die "service '$APP_SERVICE' declares no $variable, so the secret file cannot be resolved"
-    printf '%s' "${container_path##*/}"
-}
-
-secret_host_file_for_id() {
-    jq -r --arg id "$1" '.secrets[$id].file // ""' <<<"$STACK_JSON"
-}
+# shellcheck source=scripts/recovery-lib.sh
+. "$SCRIPT_DIR/recovery-lib.sh"
 
 # Target host file for an archived secret member. The stack's own *_FILE
 # variable decides which rendered secret and host file it is, whatever id the
@@ -761,6 +691,11 @@ main() {
         case "$1" in
             --force) FORCE=1 ;;
             --secrets-only) SECRETS_ONLY=1 ;;
+            --app-service)
+                [ -n "${2:-}" ] || die "--app-service requires a service name"
+                APP_SERVICE_OPTION=$2
+                shift
+                ;;
             --identity)
                 shift
                 [ $# -gt 0 ] || die "--identity requires a file path"
@@ -794,12 +729,13 @@ main() {
     umask 077
 
     require_tools
-    render_stack
+    resolve_application
+    load_project_containers
     if [ "$SECRETS_ONLY" = 0 ]; then
-        resolve_container
-    else
-        refuse_running_application
+        resolve_app_container
+        resolve_data_mount
     fi
+    require_stopped_writers
 
     if [ ! -d "$BACKUP_DIR" ]; then
         mkdir -m 700 "$BACKUP_DIR" || die "could not create $BACKUP_DIR"
