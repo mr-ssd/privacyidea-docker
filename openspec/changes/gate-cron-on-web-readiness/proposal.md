@@ -20,7 +20,7 @@ On a cold Compose start, the web container can be running while initialization i
 
 ## Impact
 
-Cron may start later on a slow or degraded deployment. Compose can return a dependency error before an eventually successful bootstrap reports healthy. An operator can wait for healthy status and retry the same start command. An exited web service or persistent probe failure needs diagnosis before retry. The health dependency governs Compose startup, and cron retains its own safety checks.
+Cron may start later on a slow or degraded deployment. If web exhausts its health retry budget while initialization progresses, Compose can return an unhealthy dependency error and leave cron unstarted. Once web reports healthy, the operator can rerun the same start command. An exited web service or persistent probe failure needs diagnosis before retry. The health dependency governs Compose startup, and cron retains its own safety checks.
 
 To roll back, stop the scheduler, restore the previous deployment configuration and matching operator instructions, and keep the existing app and database volumes. Start the web role, verify readiness, then start the scheduler separately under the previous ordering.
 
@@ -43,6 +43,7 @@ The pinned upstream deploy graph gates cron on successful one-shot initializatio
 
 - **Resolved — sizing and contract drift.** Mika confirmed Standard in decision `01a28f78-d1fe-773e-8b9f-e741f15a23f3` after Verify round 1 found changes to the scheduler and probe contracts. The two deltas reconcile those contracts with the reviewed prototype and put them through Proposal Review.
 - **Resolved — ownership overlap with SMIT-138.** Stage 2's shared app-state mount has landed. SMIT-137 addresses the startup race in the existing graph. SMIT-138 owns the one-shot initialization graph and follows this issue.
-- **Resolved in scope — startup example and diagnostics.** Apply will align image selection with the local build, separate a slow bootstrap from a refusal, and verify the exact README sequence from a clean checkout. The prototype run used an explicit fixture tag.
-- **Resolved for feasibility — runtime evidence gap.** Mika's disposable runs cover cold and warm startup, delay and refusal, and the supported listener matrix at the reviewed prototype. Apply must repeat the observations on the candidate.
+- **Resolved for feasibility — startup example and diagnostics.** The Developer built the local image in a clean prototype checkout and started cron with the proposed README command after both dependencies became healthy. The shared runner needed a host-port-only override. Task 2.2 records the result and requires the candidate repeat.
+- **Resolved for feasibility — runtime evidence gap.** Mika observed cold and warm startup, delay and refusal, and the listener matrix. The Developer also exhausted the shipped health retry budget with a disposable probe override, saw cron held after Compose exited, then let web report healthy and started cron by rerunning the same command. Task 3.4 records the observation and requires the candidate repeat.
+- **Resolved — optional proxy evidence.** Task 1.1 records the rendered healthy-web dependency for Caddy and requires a separate readback on the candidate.
 - **Still open for Apply — local structure evidence.** Verify round 1 could not run `structure` because `container-structure-test` was absent from PATH. The Apply record must account for this declared check independently of CI.

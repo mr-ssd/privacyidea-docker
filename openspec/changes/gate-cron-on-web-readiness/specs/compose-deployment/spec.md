@@ -63,9 +63,10 @@ The operator Compose stack SHALL offer an opt-in scheduler using the web image, 
 - **THEN** Compose waits for both services to report healthy again before starting the scheduler, which can use the retained app state
 
 #### Scenario: Slow initialization can be retried
-- **WHEN** the database is healthy and web initialization is still progressing
-- **THEN** the scheduler remains stopped until web reports healthy
-- **AND** the operator instructions explain how to wait for health and retry the start if Compose has already returned a dependency error
+- **WHEN** the database is healthy and web exhausts its health retry budget while initialization is still progressing
+- **THEN** Compose reports an unhealthy dependency and leaves the scheduler unstarted
+- **AND** once web reports healthy, rerunning the same startup invocation starts the scheduler if both dependencies are healthy
+- **AND** the operator instructions explain how to check health, wait and retry
 
 #### Scenario: Failed initialization holds the scheduler
 - **WHEN** web initialization fails before the web service reports healthy
