@@ -12,7 +12,40 @@ Until the migrated deployment is verified:
 - Keep the source, the database recovery point and the previous image.
 - Stop whenever a check below refuses or you are unsure what a source or destination contains. Do not start `pi` or `pi-cron`, and do not clear or merge either tree.
 
-The commands need Bash, `jq` and Docker Compose 2.24 or newer, and run from the repository root. Keep one shell open so the variables persist. If your deployment uses more Compose files, add their `-f` options to every `docker compose` command.
+The commands need a Linux host with Bash, GNU coreutils, `jq` and Docker Compose 2.24 or newer, and run from the repository root. Keep one shell open so the variables and functions persist. If your deployment uses more Compose files, add their `-f` options to `STACK` in step 4 and to `PREVIOUS_STACK` in the rollback.
+
+Define the checks that later blocks use. Each one refuses when Docker cannot answer, so a failed listing is never read as "nothing uses it":
+
+```bash
+# block: helpers
+refuse() { echo "refused: $*" >&2; exit 1; }   # only called inside ( ... ) blocks
+state_path() {   # TYPE SOURCE -> normalized host path
+  local path
+  case "$1" in
+    volume) path=$(docker volume inspect -f '{{.Mountpoint}}' "$2") || return 1 ;;
+    bind) path=$2 ;;
+    *) return 1 ;;
+  esac
+  case "$path" in /*) realpath -m -- "$path" ;; *) return 1 ;; esac
+}
+require_idle() {   # SOURCE: no running container uses it
+  local users
+  users=$(docker ps -q --filter "volume=$1") || refuse "could not list the containers using $1"
+  [ -z "$users" ] || refuse "a running container still uses the source"
+}
+require_unused() {   # DEST: no container at all uses it
+  local users
+  users=$(docker ps -aq --filter "volume=$1") || refuse "could not list the containers using $1"
+  [ -z "$users" ] || refuse "another container uses the destination"
+}
+require_apart() {   # neither path equals or contains the other
+  local from to
+  from=$(state_path "$SOURCE_TYPE" "$SOURCE") || refuse "could not resolve the source path"
+  to=$(state_path "$DEST_TYPE" "$DEST") || refuse "could not resolve the destination path"
+  case "${to%/}/" in "${from%/}/"*) refuse "the destination is the source or inside it" ;; esac
+  case "${from%/}/" in "${to%/}/"*) refuse "the source is inside the destination" ;; esac
+}
+```
 
 ## 1. Identify the source
 
@@ -45,13 +78,14 @@ SOURCE=<volume name or absolute bind path, as printed>
 
 Stop here if there is no line, if the lines differ, or if several candidate volumes exist and none is tied to this deployment by its container or your records. A volume's age or size does not identify it.
 
-Keep the previous image and Compose file for rollback. `PREVIOUS_REV` is the revision you deployed before this update:
+Keep the previous image and Compose file for rollback:
 
 ```bash
+PREVIOUS_REV=<commit or tag you deployed before this update>
 docker tag "$(docker inspect -f '{{.Image}}' "$(docker ps -aq \
   --filter "label=com.docker.compose.project=$PROJECT" \
   --filter label=com.docker.compose.service=pi)")" privacyidea:before-app-state
-git show "$PREVIOUS_REV:docker-compose.yml" > docker-compose.previous.yml
+git show "${PREVIOUS_REV:?set PREVIOUS_REV first}:docker-compose.yml" > docker-compose.previous.yml
 ```
 
 ## 2. Stop the writers and check the source
@@ -64,10 +98,8 @@ docker compose -p "$PROJECT" --profile cron stop pi pi-cron pi-db
 # block: check-source
 (
   set -eu
-  if [ "$SOURCE_TYPE" = volume ]; then docker volume inspect "$SOURCE" >/dev/null; fi
-  if [ -n "$(docker ps -q --filter "volume=$SOURCE")" ]; then
-    echo "refused: a running container still uses the source" >&2; exit 1
-  fi
+  state_path "$SOURCE_TYPE" "$SOURCE" >/dev/null || refuse "could not resolve the source"
+  require_idle "$SOURCE"
   docker run --rm --network none --user 0 --entrypoint bash \
     --mount "type=$SOURCE_TYPE,source=$SOURCE,target=/from,readonly" \
     privacyidea:before-app-state -euc '
@@ -95,42 +127,54 @@ With an offline copy (step 4B) the untouched source is itself the app-state reco
 
 ### Copy procedure
 
-The destination must be new, distinct from the source, empty and used by nothing else. Neither path may contain the other. Create it first:
+The destination must be new, distinct from the source, empty and used by nothing else. Neither path may contain the other. Name it, then create it. The block checks the path and refuses an existing destination before it creates anything:
 
 ```bash
-DEST_TYPE=volume
+DEST_TYPE=volume             # or bind, with an absolute path in DEST
 DEST=<new volume name>
-docker volume inspect "$DEST" >/dev/null 2>&1 && echo "stop: $DEST already exists" || docker volume create "$DEST"
 ```
 
-For a bind destination use `DEST_TYPE=bind`, an absolute path in `DEST` and `mkdir "$DEST"` without `-p`, so that an existing directory is an error. Then copy. The block mounts the source read-only, refuses before writing anything, and compares content, numeric ownership and modes afterwards:
+```bash
+# block: create-destination
+(
+  set -eu
+  if [ "$DEST_TYPE" = bind ]; then
+    require_apart
+    mkdir -- "$DEST" || refuse "could not create $DEST as a new directory"
+  else
+    volumes=$(docker volume ls -q) || refuse "could not list the volumes"
+    if grep -Fxq -- "$DEST" <<<"$volumes"; then refuse "volume $DEST already exists"; fi
+    labels=()
+    if [ "$DEST" = "${PROJECT}_pi_app_data" ]; then   # let Compose recognise its own volume
+      labels=(--label "com.docker.compose.project=$PROJECT" --label com.docker.compose.volume=pi_app_data)
+    fi
+    docker volume create "${labels[@]}" "$DEST"
+  fi
+)
+```
+
+Then copy. The block mounts the source read-only, refuses before writing anything, and compares content, numeric ownership and modes afterwards:
 
 ```bash
 # block: copy
 (
   set -eu
-  for pair in "$SOURCE_TYPE:$SOURCE" "$DEST_TYPE:$DEST"; do
-    if [ "${pair%%:*}" = volume ]; then docker volume inspect "${pair#*:}" >/dev/null; fi
-  done
-  if [ -n "$(docker ps -q --filter "volume=$SOURCE")" ]; then
-    echo "refused: a running container still uses the source" >&2; exit 1
-  fi
-  if [ -n "$(docker ps -aq --filter "volume=$DEST")" ]; then
-    echo "refused: another container uses the destination" >&2; exit 1
-  fi
+  require_apart
+  require_idle "$SOURCE"
+  require_unused "$DEST"
   docker run --rm --network none --user 0 --entrypoint bash \
     --mount "type=$SOURCE_TYPE,source=$SOURCE,target=/from,readonly" \
     --mount "type=$DEST_TYPE,source=$DEST,target=/to" \
     privacyidea:before-app-state -euo pipefail -c '
-      [ "$(stat -c %d:%i /from)" != "$(stat -c %d:%i /to)" ] ||
-        { echo "refused: source and destination are the same" >&2; exit 1; }
+      from_id=$(stat -c %d:%i /from); to_id=$(stat -c %d:%i /to)
+      [ "$from_id" != "$to_id" ] || { echo "refused: source and destination are the same" >&2; exit 1; }
       entries=$(ls -A /to)
       [ -z "$entries" ] || { echo "refused: destination is populated" >&2; exit 1; }
       cp -a /from/. /to/
       manifest() {
-        cd "$1"
-        find . -printf "%y %U:%G %m %P %l\n" | sort
-        find . -type f -print0 | sort -z | xargs -0r sha256sum
+        cd "$1" &&
+          find . -printf "%y %U:%G %m %P %l\n" | sort &&
+          find . -type f -print0 | sort -z | xargs -0r sha256sum
       }
       from=$(manifest /from); to=$(manifest /to)
       [ "$from" = "$to" ] || { echo "failed: the copy differs from the source" >&2; exit 1; }
@@ -168,29 +212,31 @@ For a bind source, drop the `volumes:` section at the end and use `- /absolute/p
 
 The override must replace `/data/privacyidea` on **both** `pi` and `pi-cron`. Compose merges mounts per service, so naming only one leaves the other on the default volume.
 
+```bash
+STACK=(-f docker-compose.yml -f docker-compose.app-state.yml)
+```
+
 From now on every command needs both files. `make run` passes only `docker-compose.yml` and would start on the empty default volume, so start this deployment with `docker compose` and both `-f` options instead, or use an offline copy to the default volume.
 
 ### B. Copy offline to the default volume
 
-This needs no override afterwards, and `make run` keeps working. Run the copy procedure with the recorded source and this destination. The labels let Compose recognise the volume as its own:
+This needs no override file, and `make run` keeps working. Set this destination, then run the `create-destination` and `copy` blocks from step 3 with the recorded source:
 
 ```bash
 DEST_TYPE=volume
 DEST="${PROJECT}_pi_app_data"
-docker volume inspect "$DEST" >/dev/null 2>&1 && echo "stop: $DEST already exists" ||
-  docker volume create --label "com.docker.compose.project=$PROJECT" \
-    --label com.docker.compose.volume=pi_app_data "$DEST"
+STACK=(-f docker-compose.yml)
 ```
 
-If the volume already exists, an earlier start may have populated it. Stop, and use a differently named new volume with the override from option A.
+If the volume already exists, an earlier start may have populated it. Stop, and use a differently named new volume with the override and `STACK` from option A.
 
 ## 5. Check the rendered mounts before starting
 
-Include `-f docker-compose.app-state.yml` only if you created it:
+`STACK` holds the files for the option you chose:
 
 ```bash
-docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.app-state.yml \
-  --profile cron config --format json > app-state-render.json
+docker compose -p "$PROJECT" "${STACK[@]:?set STACK in step 4}" --profile cron \
+  config --format json > app-state-render.json
 ```
 
 A service mount names a Compose volume *key*. The Engine name is in the top-level `volumes.<key>.name`, so resolve the key before comparing:
@@ -211,7 +257,7 @@ Expect exactly one line for `pi` and one for `pi-cron`, both with the same type 
 Start web alone and wait until it reports healthy:
 
 ```bash
-docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.app-state.yml up -d pi
+docker compose -p "$PROJECT" "${STACK[@]:?set STACK in step 4}" up -d pi
 ```
 
 Verify before resuming normal operation:
@@ -222,48 +268,77 @@ Verify before resuming normal operation:
 - A token enrolled before the migration accepts its next code.
 - Audit entries from before the migration and the new ones show a valid signature in the audit view.
 
-Then start the scheduler with the same files and `--profile cron up -d pi-cron`, and run `discover` again: both roles must report the same source.
+Then start the scheduler and run `discover` again. Both roles must report the same source:
+
+```bash
+docker compose -p "$PROJECT" "${STACK[@]:?set STACK in step 4}" --profile cron up -d pi-cron
+```
 
 Keep the source, the recovery point and `privacyidea:before-app-state` until you have also taken and checked a new backup ([Backup and restore](../README.md#backup-and-restore)). Remove them by exact name only after that. With option A the source is now the live volume and must stay.
 
 ## Rollback
 
-Stop both roles, and stop the database before switching its volume:
+First decide whether the data written since the migration is still good. **With SQLite the database is part of the app state, so the volume you attach also decides which database you get.**
+
+| Choice | Migrated by | Attach as app state | `pi_db_data` |
+| --- | --- | --- | --- |
+| **Keep current data.** The database is healthy and its schema was not upgraded | A, reattached | The recorded source | Omit |
+| | B, copied, SQLite | The copy (`<project>_pi_app_data` unless you named it differently): it holds the current database, the recorded source does not | Omit |
+| | B, copied, external database | The recorded source | Omit |
+| **Restore the pre-migration state.** The database is damaged or its schema was upgraded | A, reattached | The app-state recovery copy | The database recovery volume (MariaDB) |
+| | B, copied | The recorded source | The database recovery volume (MariaDB) |
+
+For another external database, restore the dump from step 3 with that server's tools instead of attaching `pi_db_data`.
+
+**Restoring loses data.** Enrollments, logins, token counters and audit entries written since the recovery point are gone, and one-time codes used since then could be accepted again. Follow [After a restore](#after-a-restore) before you reopen access. Attaching a recovery volume also starts changing it, so copy it first if you need to keep it.
+
+Stop and remove the containers of both roles and the database, so that the next start cannot keep an old mount. This removes no volume:
 
 ```bash
 docker compose -p "$PROJECT" --profile cron stop pi pi-cron pi-db
+docker compose -p "$PROJECT" --profile cron rm -f pi pi-cron pi-db
 ```
 
-Save `docker-compose.rollback.yml`. It attaches the recorded source explicitly, because the previous Compose file alone would create another anonymous volume:
+Save `docker-compose.rollback.yml` with the volume from the table. The previous Compose file alone would not attach it:
 
 ```yaml
 services:
   pi:
     volumes:
-      - legacy_app_state:/data/privacyidea
+      - rollback_app_state:/data/privacyidea
   pi-cron:
     volumes:
-      - legacy_app_state:/data/privacyidea
+      - rollback_app_state:/data/privacyidea
 volumes:
-  legacy_app_state:
+  rollback_app_state:
     external: true
-    name: RECORDED_VOLUME_NAME
-  # Only when the database must return to its recovery point:
+    name: APP_STATE_VOLUME_NAME
+  # Only when restoring the MariaDB recovery volume:
   pi_db_data:
     external: true
     name: DATABASE_RECOVERY_VOLUME_NAME
 ```
 
-For a bind source use its path on both services, as in option A.
-
-- **The database was not changed beyond normal use:** the recorded source and the current database still match. Omit `pi_db_data`.
-- **The database is damaged or its schema was upgraded:** attach the recovery volume. After a direct reattachment, also use the app-state recovery copy instead of the source. Logins, token counters and audit entries written since the recovery point are lost, so one-time codes used since then could be accepted again. Copy a recovery volume first if you need to keep it unmodified.
-
-Render, check the mounts as in step 5, then start the previous configuration:
+For a bind source, remove `rollback_app_state` from `volumes:` and use its path on both services, as in option A.
 
 ```bash
+PREVIOUS_STACK=(-f docker-compose.previous.yml -f docker-compose.rollback.yml)
 export PRIVACYIDEA_IMAGE=privacyidea:before-app-state
-docker compose -p "$PROJECT" -f docker-compose.previous.yml -f docker-compose.rollback.yml up -d --no-build pi
+docker compose -p "$PROJECT" "${PREVIOUS_STACK[@]}" --profile cron config --format json > app-state-render.json
 ```
 
-Repeat the step 6 checks before starting `pi-cron` with the same files and resuming normal use.
+Run the `check-render` block from step 5. Both roles must show the volume from the table. Then start web, repeat the step 6 checks, and start the scheduler:
+
+```bash
+docker compose -p "$PROJECT" "${PREVIOUS_STACK[@]}" up -d --no-build pi
+docker compose -p "$PROJECT" "${PREVIOUS_STACK[@]}" --profile cron up -d --no-build pi-cron
+```
+
+### After a restore
+
+The restored counters of HOTP tokens are behind the users' devices. Keep users and client systems away (for example, leave the proxy stopped; the stack itself listens on loopback only) until this is done:
+
+1. List the tokens used since the recovery point from the audit view or your client systems' logs. If you cannot establish that list, treat every HOTP token as affected.
+2. Disable the affected tokens.
+3. For each one, resynchronize it with two new consecutive codes from the user's device, then enable it. This moves the counter past every code already used.
+4. Enroll again any token that was created after the recovery point.
