@@ -14,7 +14,7 @@
 
 ## Frameworks and image build
 
-The builder creates `/opt/privacyidea`, installs privacyIDEA’s upstream requirements first, the exact privacyIDEA package next, and local `requirements.txt` overrides last (`Dockerfile:14-45`). `PI_VERSION` defaults to `main` and empty/`main` resolves to the current PyPI privacyIDEA release. The upstream requirements ref defaults to `v<version>`; Dockerfile falls back to `v<major.minor>` if the first ref has no requirements file (`Dockerfile:2-7,17-38`). The runtime image copies the virtual environment and `rootfs`, installs `tini`, runs as `nobody`, declares port `8080/tcp` and volume `/data/privacyidea`, and starts `tini` with the entrypoint (`Dockerfile:48-70`). The application is served by Gunicorn using `privacyidea.app:create_app(...)` (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:39-50`).
+The builder creates `/opt/privacyidea`, installs privacyIDEA’s upstream requirements first, the exact privacyIDEA package next, and local `requirements.txt` overrides last (`Dockerfile:14-45`). `PI_VERSION` defaults to `main` and empty/`main` resolves to the current PyPI privacyIDEA release. The upstream requirements ref defaults to `v<version>`; Dockerfile falls back to `v<major.minor>` if the first ref has no requirements file (`Dockerfile:2-7,17-38`). The runtime image copies the virtual environment and `rootfs`, installs `tini`, runs as `nobody`, declares port `8080/tcp` and volume `/data/privacyidea` (an anonymous volume unless a deployment mounts one), and starts `tini` with the entrypoint (`Dockerfile:48-70`). The application is served by Gunicorn using `privacyidea.app:create_app(...)` (`rootfs/usr/local/bin/privacyidea_entrypoint.sh:39-50`).
 
 ## Build, test, lint, and run commands
 
@@ -60,7 +60,7 @@ The startup sequence selects the mount root, sources pre-configuration and pre-s
 
 | Main inputs and defaults | Source owner and evidence |
 | --- | --- |
-| `PI_DATA_DIR=/data/privacyidea` (persistent data and SQLite DB); `PI_CFG_DIR=/etc/privacyidea`; `PI_CFG_FILE=pi.cfg`; image volume is `/data/privacyidea` | Docker defaults and volume: `Dockerfile:51-69`; SQLite URI: `rootfs/usr/local/bin/configure_privacyidea.sh:79-95`; generated config path: `rootfs/usr/local/bin/configure_privacyidea.sh:106-117` |
+| `PI_DATA_DIR=/data/privacyidea` (persistent data and SQLite DB); `PI_CFG_DIR=/etc/privacyidea`; `PI_CFG_FILE=pi.cfg`; image volume is `/data/privacyidea`, which the root stack mounts from `pi_app_data` | Docker defaults and volume: `Dockerfile:51-69`; SQLite URI: `rootfs/usr/local/bin/configure_privacyidea.sh:79-95`; generated config path: `rootfs/usr/local/bin/configure_privacyidea.sh:106-117` |
 | `PI_DB_VENDOR=sqlite`; empty `SQLALCHEMY_DATABASE_URI` selects `PI_DB_*` construction, while a supplied URI overrides those fields. SQLite stores `privacyidea.db` under `PI_DATA_DIR`; non-SQLite vendor inputs and DB password are required when constructing that URI. | Image default: `Dockerfile:51-55`; selection, URI override, and vendor-specific URI: `rootfs/usr/local/bin/configure_privacyidea.sh:19-103` |
 | `PI_SECRET_KEY` and `PI_PEPPER` are required; there is no source default. | Template exits if either is missing: `rootfs/opt/templates/pi-config.template:5-13` |
 | `PI_SKIP_BOOTSTRAP=false`; `PI_AUTO_UPDATE=false`. Bootstrap marker is `${PI_DATA_DIR}/.privacyidea_initialized`; update runs the schema upgrade when enabled. | Image defaults: `Dockerfile:51-55`; bootstrap, marker and schema upgrade: `prestart_privacyidea` in `rootfs/usr/local/bin/configure_privacyidea.sh` |
@@ -68,7 +68,7 @@ The startup sequence selects the mount root, sources pre-configuration and pre-s
 | Plain HTTP Gunicorn bind defaults to `0.0.0.0:8080`; `GUNICORN_BIND` overrides `GUNICORN_HOST` and `GUNICORN_PORT`. | `rootfs/opt/privacyidea/gunicorn_conf.py:12-19` |
 | TLS activates only if both `/etc/privacyidea/server.key` and `/etc/privacyidea/server.crt` exist; bind is `GUNICORN_BIND` if set, otherwise `0.0.0.0:${PI_SSLPORT:-8443}`. Port 8443 is not declared by the image. | `rootfs/usr/local/bin/privacyidea_entrypoint.sh:39-50`; declared port and volume: `Dockerfile:68-70` |
 
-The image declares only `8080/tcp` and `/data/privacyidea` (`Dockerfile:64-70`). Gunicorn environment settings should be read from its tracked config (`rootfs/opt/privacyidea/gunicorn_conf.py:5-48`), not inferred from README’s table.
+The image declares only `8080/tcp` and `/data/privacyidea` (`Dockerfile:64-70`). The root `docker-compose.yml` mounts the named volume `pi_app_data` at that path on both `pi` and `pi-cron`; `example/docker-compose-posgresql.yml` declares no mount there and gets the image's anonymous volume. Gunicorn environment settings should be read from its tracked config (`rootfs/opt/privacyidea/gunicorn_conf.py:5-48`), not inferred from README’s table.
 
 The operator compose stacks publish that port on `127.0.0.1` only, so a stack started as documented serves the host loopback and no network interface (`docker-compose.yml:31-33`; `example/docker-compose-posgresql.yml:35-37`). The root file’s optional `tls` profile adds a TLS-terminating `caddy` service that publishes host 80 and 443, reaches `pi` over the `tls_proxy` network at the fixed address `10.95.0.2` (subnet `10.95.0.0/24`, dynamic range `10.95.0.128/25`, outside Docker’s built-in pools), and runs with `cap_drop: ["ALL"]` and `no-new-privileges`; rendering the root file needs Compose 2.24 for its optional `caddy.env`, and a replacing `ports: !override` needs 2.25 (`docker-compose.yml:72-98,170-182`; `Caddyfile`; `caddy-guard.sh`).
 
@@ -84,7 +84,7 @@ README summarizes registries and tag channels (`README.md:17-40`): stable releas
 
 - Local build/run uses Docker and Docker Compose; the Makefile and compose files are the command definitions (`Makefile:12-38`; `docker-compose.yml:1-182`; `docker-compose-test.yml:1-34`). The demo stack publishes privacyIDEA on the host loopback only (`127.0.0.1:8080`); remote access is the opt-in `tls` profile, whose `caddy` service publishes host 80 and 443 and holds the fixed address `10.95.0.2`, and rendering the root file requires Compose 2.24 (2.25 for the replacing override).
 - CI uses GitHub-hosted `ubuntu-24.04` and `ubuntu-24.04-arm` runners (`.github/workflows/ci.yml`).
-- The container defaults to SQLite and `/data/privacyidea`; mounts must be writable by the runtime user. Fresh named volumes inherit image ownership on first use, while bind mounts may need pre-chowning (`Dockerfile:51-63`; `README.md:216-218`).
+- The container defaults to SQLite and `/data/privacyidea`. The root stack keeps that path in the project-scoped `pi_app_data` volume, shared by web and the scheduler; older root deployments migrate with `docs/app-state-migration.md`. Mounts must be writable by the runtime user. Fresh named volumes inherit image ownership on first use, while bind mounts may need pre-chowning (`Dockerfile:51-63`; `README.md:216-218`).
 
 ## Conventions
 
