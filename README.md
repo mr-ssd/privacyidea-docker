@@ -496,7 +496,7 @@ Follow the [backup and restore procedure](docs/backup-restore.md) for the step-b
 
 ### Prerequisites
 
-- Every writer is **stopped and stays stopped** until the run ends: the web service, the scheduler and any project container sharing the data mount. On the shipped stack that is `docker compose stop pi pi-cron`. This also applies to `--secrets-only`, and `--force` does not bypass it. Unrelated services can stay up.
+- Every writer is **stopped and stays stopped** until the run ends: every web service, the scheduler and any project container sharing the data mount. With several web services, stop all of them, not only the selected one. On the shipped stack that is `docker compose stop pi pi-cron`. This also applies to `--secrets-only`, and `--force` does not bypass it. Unrelated services can stay up.
 - The right deployment is selected. `PI_COMPOSE_FILE` selects another compose file, for example `PI_COMPOSE_FILE=example/docker-compose-posgresql.yml`, and `--app-service` selects the web service when a stack defines several.
 - An external database service is running **for a backup** and is granted the application's database password secret. It is the service named like `PI_DB_HOST`, or the one given with `--db-service`.
 - The data volume is fresh or operator-owned. A volume owned by another UID fails startup, so restore refuses to write one that the application user cannot write.
@@ -529,7 +529,7 @@ Restore does **not** upgrade the schema. The image defaults `PI_AUTO_UPDATE` to 
 
 ### Supported databases
 
-**Backup:** `sqlite`, `mariadb`, `mysql` and `postgresql`. **Restore:** `sqlite` only. The vendor, the database service and the password file are read from the rendered stack, so `PI_COMPOSE_FILE` makes the PostgreSQL example usable for backups without editing it. The dump runs through the database server's own client inside the database container, so no client is added to the image and the password never reaches a command line. Nothing here loads a dump.
+**Backup:** `sqlite`, `mariadb`, `mysql` and `postgresql`. **Restore:** `sqlite` only. The vendor, endpoint and password file are read from the rendered stack, so `PI_COMPOSE_FILE` makes the PostgreSQL example usable for backups without editing it. The dump runs with the client of one running service: the one named like `PI_DB_HOST`, or the one given with `--db-service`, which need not be the database server itself. Before the password is sent, that service must be granted the web service's exact database password secret and have it mounted. The password is kept in a private directory created for the run, removed afterwards, and never reaches a command line. Nothing here loads a dump.
 
 ### Refusals
 
@@ -548,6 +548,7 @@ Every one of these writes nothing and exits non-zero, naming what to do:
 | `no service ... is named like PI_DB_HOST` | Select the service that runs the dump client with `--db-service`. |
 | `the external database service ... is not running` / `has no container` / `several running containers` / `has no usable ...` | The dump needs exactly one running container that has the dump client. |
 | `is not authorized for the database credential` | The database service does not hold the application's database password secret, so the password is not sent to it. Grant the secret and recreate the container. |
+| `could not create a private directory for the database client file` | The client container cannot create a private directory under `/tmp`, so the password is not sent. Make `/tmp` writable there. |
 | `--db-service does not apply` | The deployment uses SQLite, which is read from the data mount. |
 | `archive verification failed` / `is missing its required member` / `format version ... is not supported` | The archive is corrupt, incomplete or from a newer format. |
 | `absolute path` / `parent-directory segment` / `symbolic-link` / `hard-link` | The archive is crafted or damaged; it is refused before anything is extracted. |

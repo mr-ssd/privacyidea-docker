@@ -58,6 +58,9 @@ services:
       - pi_db_password
 ```
 
+The password is kept in a private directory created for the run and removed when
+it ends.
+
 `--db-service` chooses where the client runs. The dump still connects to the web
 service's `PI_DB_HOST` and `PI_DB_PORT`.
 
@@ -74,15 +77,15 @@ The second command must show `pi` and, if it exists, `pi-cron` as exited. Naming
 Both helpers check every container of the project, whatever profile is active, and
 refuse while any of these is not stopped (paused and restarting count as active):
 
-- a container of the selected web service
+- a container of any web service, selected or not (a container with `PI_DB_VENDOR` set, which the image does by default)
 - a scheduler, meaning a container with `PI_CRON_MODE=true`
 - a container with the same volume or directory at `/data/privacyidea`
 
 The check also applies to `--secrets-only`, and `--force` does not bypass it.
 Unrelated services such as the WordPress demo or the proxy can stay up.
 
-The check runs once, at the start. **Keep the writers stopped until the helper
-exits.** It cannot see writers outside the compose project, such as a container
+Restore checks again right before its first write. A writer started later is not
+detected, so **keep the writers stopped until the helper exits**. The check cannot see writers outside the compose project, such as a container
 started with `docker run` or another host using the same database. Stop those
 yourself.
 
@@ -105,9 +108,11 @@ docker compose --profile cron up -d pi-cron   # only if you run the scheduler
 
 ## 4. Restore a SQLite deployment
 
-Take a backup of the current state first, then, with the writers still stopped:
+Take a backup of the current state first (steps 2 and 3). If you started the
+deployment again afterwards, stop the writers again, then restore:
 
 ```bash
+docker compose stop pi pi-cron
 make restore FILE=backups/<archive>
 ```
 

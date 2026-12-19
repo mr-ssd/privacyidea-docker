@@ -143,11 +143,15 @@ Backup and full restore SHALL require exactly one identifiable, supported app-da
 - **THEN** the helper exits non-zero before staging or modifying deployment state and names the attachment problem
 
 ### Requirement: External database backup resolves the intended dump service
-External database backup SHALL use the app's configured endpoint and exactly one running client container from the explicitly selected service or a service name matching the database host. Before transferring credentials, backup SHALL verify a Compose grant for the app's exact database password secret on the actual client container. Unknown or unauthorized targets SHALL be refused without fallback.
+External database backup SHALL use the app's configured endpoint and exactly one running client container, from the explicitly selected service or a service name matching the database host. Before transferring the credential, backup SHALL verify a Compose grant for the app's exact database password secret on that container. Unknown or unauthorized targets SHALL be refused without fallback. The credential SHALL be staged there only in private storage created for the run.
 
 #### Scenario: A drained deployment has a running database service
 - **WHEN** the app writes to an external database, all application writers have drained, and the inferred or explicitly selected dump service has exactly one running container with a verified grant for the app's database secret
 - **THEN** backup runs the logical dump using the selected app's configured database endpoint and retains the dump in the archive
+
+#### Scenario: The credential is staged privately in the client container
+- **WHEN** backup transfers the credential to the dump client
+- **THEN** it uses a newly created location that only the client's user can access, refuses when that location cannot be created, and removes only what this run created after success or failure
 
 #### Scenario: The running dump client lacks a verified credential grant
 - **WHEN** the inferred or explicitly selected service has a running dump client but lacks the matching secret grant, or its grant cannot be verified on the running container
@@ -162,18 +166,26 @@ External database backup SHALL use the app's configured endpoint and exactly one
 - **THEN** the helper exits non-zero and explains that SQLite is read from the app-data attachment
 
 ### Requirement: Recovery requires quiescent application writers
-Before staging app data or writing deployment state, backup and restore SHALL establish that relevant containers in the selected Compose project are stopped. Across profiles, this includes containers of the selected web service, containers with `PI_CRON_MODE=true`, and containers holding the same actual app-data attachment at the app-data destination. Uncertain writer relevance or state SHALL cause refusal.
+Backup and restore SHALL establish that every relevant container of the selected Compose project is stopped, before staging app data and, for restore, again immediately before the first write to deployment state. Across profiles, relevant containers are those of any web service, schedulers, and those holding the selected web container's actual app-data attachment. Uncertain relevance or state SHALL cause refusal.
 
 #### Scenario: Only the scheduler is active
-- **WHEN** web is stopped and cron is active in the selected deployment, even if the caller omitted the cron profile or cron has a distinct legacy mount
+- **WHEN** web is stopped and a container with `PI_CRON_MODE=true` is active in the selected deployment, even if the caller omitted the cron profile or cron has a distinct legacy mount
 - **THEN** backup, full restore and secrets-only restore exit non-zero before staging or writing deployment state, identifying the writer to drain
+
+#### Scenario: Another web service is active
+- **WHEN** the operator selects one web service and a container of a different web service in the project, configured with an application database vendor, is active, even on its own app-data attachment
+- **THEN** backup, full restore and secrets-only restore exit non-zero before staging or writing deployment state, identifying that service
+
+#### Scenario: A writer starts while a restore is being verified
+- **WHEN** every relevant writer is stopped when full or secrets-only restore begins and one becomes active before its first write to deployment state
+- **THEN** the restore exits non-zero with keys, database and secret files unchanged and identifies that writer
 
 #### Scenario: A project peer using the same attachment is active
 - **WHEN** another project container is active with the selected web container's actual volume identity or bind source at the app-data destination
 - **THEN** backup and restore refuse before staging or writing deployment state and name that container
 
 #### Scenario: Unrelated project workloads stay up
-- **WHEN** an unrelated project container such as a demo WordPress or proxy container remains active without the selected web service identity, scheduler role or shared app-data attachment, and all relevant writers are stopped
+- **WHEN** an unrelated project container such as a demo WordPress or proxy container remains active without a web service role, scheduler role or shared app-data attachment, and all relevant writers are stopped
 - **THEN** the guard permits recovery to proceed when its other prerequisites pass
 
 #### Scenario: Another applicable writer is active or uninspectable
@@ -187,5 +199,5 @@ Before staging app data or writing deployment state, backup and restore SHALL es
 - **AND** secrets-only restore checks for peers using any actual app-data attachment identifiable from the selected web containers if they exist
 
 #### Scenario: Secrets-only restore on a rebuilt host
-- **WHEN** no selected web container exists, the application configuration resolves and the project has no active scheduler
+- **WHEN** no selected web container exists, the application configuration resolves and the project has no active web service or scheduler
 - **THEN** secrets-only restore can proceed without an application mount or database container

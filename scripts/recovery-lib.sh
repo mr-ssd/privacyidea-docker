@@ -80,7 +80,7 @@ resolve_application() {
 # Reduce every container of the project, whatever profile or compose command
 # created it, to the facts the guards use. Found by label rather than through
 # the rendered services, so a scheduler whose profile is not active is seen.
-# Environment values stay out of the result: only the scheduler role is kept.
+# Environment values stay out of the result: only the writer role is kept.
 load_project_containers() {
     local ids inspected
     ids=$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$PROJECT_NAME") ||
@@ -99,9 +99,14 @@ load_project_containers() {
             service: (.Config.Labels["com.docker.compose.service"] // ""),
             status: (.State.Status // "unknown"),
             image: .Image,
-            scheduler: any(.Config.Env[]?; . == "PI_CRON_MODE=true"),
-            mounts: [.Mounts[]? | {type: .Type, destination: .Destination,
-                source: (if .Type == "volume" then .Name else .Source end)}],
+            # A web or scheduler role of the application image: it carries the
+            # vendor whether the stack or the image sets it.
+            writer_role: any(.Config.Env[]?; . == "PI_CRON_MODE=true" or startswith("PI_DB_VENDOR=")),
+            # Docker lists a `tmpfs:` entry outside .Mounts.
+            mounts: ([.Mounts[]? | {type: .Type, destination: .Destination,
+                source: (if .Type == "volume" then .Name else .Source end)}]
+                + [.HostConfig.Tmpfs // {} | keys[]
+                    | {type: "tmpfs", destination: sub("(?<d>.)/+$"; "\(.d)"), source: ""}]),
             subpath: any(.HostConfig.Mounts[]?;
                 .Target == $dir and ((.VolumeOptions.Subpath // "") != ""))
         })' <<<"$inspected") ||
@@ -172,10 +177,10 @@ resolve_data_mount() {
     die "the application container of '$APP_SERVICE' has $VOLUME_TYPE $VOLUME_SOURCE at $DATA_DIR, but $COMPOSE_FILE declares $expected; select the compose file the container was created from, or recreate the container with the intended data"
 }
 
-# Every container that can write this deployment must be stopped: those of the
-# selected web service, every scheduler of the project, and any project
-# container holding the same attachment at the data directory. Other project
-# services may stay up. Only a created, exited or dead container is stopped;
+# Every container that can write this deployment must be stopped: those of any
+# web service, selected or not (they can share its database and secret files),
+# every scheduler of the project, and any project container holding the same
+# attachment at the data directory. Other project services may stay up. Only a created, exited or dead container is stopped;
 # paused, restarting and unknown states are not.
 require_stopped_writers() {
     local ids id row name service status relevant active=""
@@ -183,7 +188,7 @@ require_stopped_writers() {
     while IFS= read -r id; do
         [ -n "$id" ] || continue
         row=$(containers --arg id "$id" '.[] | select(.id == $id)
-            | [.name, .service, .status, (.service == $app or .scheduler)] | join("|")')
+            | [.name, .service, .status, (.service == $app or .writer_role)] | join("|")')
         IFS='|' read -r name service status relevant <<<"$row"
         if [ "$relevant" = true ] || shares_data_mount "$id"; then
             active+="${active:+, }service '$service' is $status (container $name)"
@@ -200,7 +205,7 @@ shares_data_mount() {
     pairs=$(containers --arg id "$1" '
         [.[] | select(.service == $app) | .mounts[] | select(.destination == $dir)] as $own
         | .[] | select(.id == $id) | .mounts[] | select(.destination == $dir) as $peer
-        | $own[] | select(.type == $peer.type) | [.type, .source, $peer.source] | @tsv') ||
+        | $own[] | select(.type == $peer.type and (.type == "volume" or .type == "bind")) | [.type, .source, $peer.source] | @tsv') ||
         die "could not compare the data mounts of compose project '$PROJECT_NAME'"
     while IFS=$'\t' read -r type own peer; do
         [ -n "$type" ] || continue

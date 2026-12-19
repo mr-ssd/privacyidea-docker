@@ -30,7 +30,6 @@ APP_SERVICE_OPTION=
 DB_SERVICE_OPTION=
 DB_SERVICE=
 DB_CONTAINER=
-DEFAULTS_STAGED=0
 
 usage() {
     cat <<'EOF'
@@ -47,7 +46,7 @@ Writes backups/privacyidea-backup-<UTC timestamp>.tar.gz holding:
     version, one SHA-256 per member)
 
 Every container that can write the deployment must be stopped and stay stopped
-until the run ends: the web service, every scheduler (PI_CRON_MODE=true) and any
+until the run ends: every web service, every scheduler (PI_CRON_MODE=true) and any
 project container sharing the data mount. An external database keeps running
 for the dump. The archive is only as safe as the host it is written on, so use
 --encrypt for any archive that leaves the host. Per-member SHA-256 proves
@@ -223,6 +222,7 @@ require_secret_file() {
     path=$(secret_host_file_for_id "$id")
     [ -n "$path" ] || die "secret '$id' is not a file-backed secret in $COMPOSE_FILE"
     [ -f "$path" ] || die "the secret file for '$id' ($path) is missing"
+    [ -r "$path" ] || die "the secret file for '$id' ($path) cannot be read"
     [ -s "$path" ] || die "the secret file for '$id' ($path) is empty"
     printf '%s' "$path"
 }
@@ -235,37 +235,39 @@ privacyidea_version() {
     printf '%s' "$version"
 }
 
-# The password reaches the database client through a defaults file inside the
-# database container (0600, outside the build context and outside the data
-# volume), never through argv, and is removed on every exit path.
-DEFAULTS_PATH=/tmp/privacyidea-backup-defaults
+# The password reaches the database client through a file in a directory this
+# run creates inside the client container (0700, outside the data volume),
+# never through argv, and the directory is removed on every exit path. mktemp
+# creates it atomically, so an existing path is never reused or removed.
+DEFAULTS_DIR=
 
 stage_db_defaults() {
-    local password="$1"
-    # Set first, so a partly written file is removed as well.
-    DEFAULTS_STAGED=1
+    local password="$1" directory
+    directory=$(docker exec "$DB_CONTAINER" sh -c 'umask 077; mktemp -d /tmp/privacyidea-backup.XXXXXXXX') ||
+        die "could not create a private directory for the database client file inside '$DB_SERVICE'"
+    [[ "$directory" =~ ^/tmp/privacyidea-backup\.[A-Za-z0-9]+$ ]] ||
+        die "could not create a private directory for the database client file inside '$DB_SERVICE'"
+    DEFAULTS_DIR=$directory
     case "$APP_VENDOR" in
         mariadb | mysql)
             printf '[client]\nuser=%s\nhost=%s\nport=%s\npassword=%s\n' \
-                "$DB_USER" "$DB_HOST" "$DB_PORT" "$password" |
-                docker exec -i "$DB_CONTAINER" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
-                die "could not stage the database client defaults file inside '$DB_SERVICE'"
+                "$DB_USER" "$DB_HOST" "$DB_PORT" "$password"
             ;;
         postgresql)
             # libpq matches the whole entry, so the database field is a
             # wildcard: the same file serves pg_dump, psql and createdb.
-            printf '%s:%s:*:%s:%s\n' "$DB_HOST" "$DB_PORT" "$DB_USER" "$password" |
-                docker exec -i "$DB_CONTAINER" sh -c "umask 077; cat > $DEFAULTS_PATH" ||
-                die "could not stage the database client defaults file inside '$DB_SERVICE'"
+            printf '%s:%s:*:%s:%s\n' "$DB_HOST" "$DB_PORT" "$DB_USER" "$password"
             ;;
         *) die "no database client path for vendor '$APP_VENDOR'" ;;
-    esac
+    esac | docker exec -i "$DB_CONTAINER" sh -c "umask 077; cat > $DEFAULTS_DIR/client" ||
+        die "could not stage the database client file inside '$DB_SERVICE'"
 }
 
 remove_defaults_file() {
-    if [ "$DEFAULTS_STAGED" = 1 ]; then
-        docker exec "$DB_CONTAINER" rm -f "$DEFAULTS_PATH" >/dev/null 2>&1 || true
-        DEFAULTS_STAGED=0
+    if [ -n "$DEFAULTS_DIR" ]; then
+        docker exec "$DB_CONTAINER" rm -rf "$DEFAULTS_DIR" >/dev/null 2>&1 ||
+            echo "[WARNING] could not remove $DEFAULTS_DIR, which holds the database password, from the container of '$DB_SERVICE'; remove it by hand" >&2
+        DEFAULTS_DIR=
     fi
 }
 
@@ -295,12 +297,12 @@ stage_database() {
                     # and the application user has no server-wide CREATE
                     # privilege to recreate it.
                     docker exec "$DB_CONTAINER" mysqldump \
-                        --defaults-extra-file="$DEFAULTS_PATH" --single-transaction --routines --triggers \
+                        --defaults-extra-file="$DEFAULTS_DIR/client" --single-transaction --routines --triggers \
                         --no-tablespaces "$DB_NAME" >"$STAGE_DIR/database.sql" ||
                         die "mysqldump of database '$DB_NAME' failed in service '$DB_SERVICE'"
                     ;;
                 postgresql)
-                    docker exec -e PGPASSFILE="$DEFAULTS_PATH" "$DB_CONTAINER" \
+                    docker exec -e PGPASSFILE="$DEFAULTS_DIR/client" "$DB_CONTAINER" \
                         pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" >"$STAGE_DIR/database.sql" ||
                         die "pg_dump of database '$DB_NAME' failed in service '$DB_SERVICE'"
                     ;;

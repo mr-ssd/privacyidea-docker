@@ -452,8 +452,8 @@ if [ "$VENDOR" = sqlite ]; then
     KEYSTONE="$WORKDIR/good/privacyidea.db"
 else
     KEYSTONE="$WORKDIR/good/database.sql"
-    compose exec -T pi-db test ! -e /tmp/privacyidea-backup-defaults ||
-        fail "the database client defaults file outlived the backup"
+    assert_equals "$(compose exec -T pi-db find /tmp -name 'privacyidea-backup*')" "" \
+        "the database client file outlived the backup"
 fi
 [ -s "$KEYSTONE" ] || fail "the archive holds an empty database member"
 
@@ -484,24 +484,28 @@ chmod 755 "$WORKDIR/shim/age"
     export AGE_RECIPIENT="age1qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0"
     expect_refusal "age encryption failed" bash scripts/backup.sh --encrypt
 )
-# A working shim shows where the encrypted run stages its plaintext inputs.
+# A working shim shows where the encrypted run stages its plaintext inputs. Its
+# output is not a readable archive until the shim decrypts it, so the restore
+# below proves decryption comes before verification. The real tool is SMIT-141's.
 cat >"$WORKDIR/shim/age" <<'SH'
 #!/bin/sh
-out=
+out= decrypt= file=
 while [ $# -gt 0 ]; do
     case "$1" in
+        -d) decrypt=1; shift ;;
         -o) out=$2; shift 2 ;;
-        -r) shift 2 ;;
-        *) shift ;;
+        -r | -i) shift 2 ;;
+        *) file=$1; shift ;;
     esac
 done
-if [ -n "$out" ]; then
-    cat >"$out"
-else
-    cat >/dev/null
+if [ -n "$decrypt" ]; then
+    [ "$(head -n 1 "$file" | tr -d '\000')" = AGE-SHIM ] || exit 1
+    exec tail -n +2 "$file"
 fi
+{ echo AGE-SHIM; cat; } >"$out"
 SH
 chmod 755 "$WORKDIR/shim/age"
+printf 'shim identity\n' >"$WORKDIR/identity"
 (
     export PATH="$WORKDIR/shim:$PATH"
     export AGE_RECIPIENT="age1qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0qa0"
@@ -510,7 +514,18 @@ chmod 755 "$WORKDIR/shim/age"
 assert_contains "$WORKDIR/encrypted.log" "memory-backed" \
     "an encrypted run did not stage in memory-backed storage"
 FAKE_ARCHIVE=$(tail -n 1 "$WORKDIR/encrypted.log")
-[ -f "$FAKE_ARCHIVE" ] && rm -f "$FAKE_ARCHIVE"
+[ -f "$FAKE_ARCHIVE" ] || fail "the encrypted backup reported no archive"
+if tar -tzf "$FAKE_ARCHIVE" >/dev/null 2>&1; then
+    fail "the encrypted archive is readable without decrypting it"
+fi
+DECRYPT_MODE=()
+[ "$VENDOR" = sqlite ] || DECRYPT_MODE=(--secrets-only)
+(
+    export PATH="$WORKDIR/shim:$PATH"
+    restore_run ${DECRYPT_MODE[@]+"${DECRYPT_MODE[@]}"} --identity "$WORKDIR/identity" "$FAKE_ARCHIVE" >/dev/null
+) || fail "an archive decrypted through the age shim did not restore"
+assert_contains "$WORKDIR/restore.log" "archive verified: format 1" "the decrypted archive was not verified"
+rm -f "$FAKE_ARCHIVE"
 COUNT_AFTER=$(archive_count)
 assert_equals "$COUNT_AFTER" "$COUNT_BEFORE" "a refused encrypted backup still wrote an archive"
 NEWER=$(find backups -maxdepth 1 -name '*.tar.gz' -newer "$ARCHIVE" 2>/dev/null || true)
@@ -553,6 +568,61 @@ tar -czf "$WORKDIR/hardlink.tar.gz" -C "$WORKDIR/hard" keys ||
     fail "could not build the test archive"
 expect_refusal "hard-link" restore_run "$WORKDIR/hardlink.tar.gz"
 assert_equals "$(volume_fingerprint)" "$FINGERPRINT_BEFORE" "a refused archive still wrote to the data volume"
+
+scenario "an archive with a duplicated member name is refused before extraction"
+tar -czf "$WORKDIR/duplicate.tar.gz" -C "$WORKDIR/good" MANIFEST MANIFEST ||
+    fail "could not build the test archive"
+expect_refusal "duplicated member name" restore_run "$WORKDIR/duplicate.tar.gz"
+assert_equals "$(volume_fingerprint)" "$FINGERPRINT_BEFORE" "a refused archive still wrote to the data volume"
+
+scenario "an archive with a special-file member is refused before extraction"
+mkdir -p "$WORKDIR/special/keys"
+mkfifo "$WORKDIR/special/keys/encfile"
+tar -czf "$WORKDIR/special.tar.gz" -C "$WORKDIR/special" keys ||
+    fail "could not build the test archive"
+expect_refusal "is not a regular file or directory" restore_run "$WORKDIR/special.tar.gz"
+assert_equals "$(volume_fingerprint)" "$FINGERPRINT_BEFORE" "a refused archive still wrote to the data volume"
+
+scenario "extraction runs as the invoking user before any container starts"
+mkdir "$WORKDIR/shim-extract"
+cat >"$WORKDIR/shim-extract/tar" <<SH
+#!/bin/bash
+"$(command -v tar)" "\$@"
+status=\$?
+dir=
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -xzf) extract=1 ;;
+        -C) dir=\$2 ;;
+    esac
+    shift
+done
+if [ "\${extract:-}" = 1 ]; then
+    echo "uid=\$(id -u) foreign=\$(find "\$dir" ! -user "\$(id -u)" | wc -l | tr -d ' ')" >>"$WORKDIR/extract.log"
+fi
+exit "\$status"
+SH
+cat >"$WORKDIR/shim-extract/docker" <<SH
+#!/bin/sh
+[ "\$1" != run ] || echo run >>"$WORKDIR/extract.log"
+exec "$(command -v docker)" "\$@"
+SH
+chmod 755 "$WORKDIR/shim-extract/tar" "$WORKDIR/shim-extract/docker"
+[ "$(id -u)" != 0 ] || fail "this check must run as an unprivileged user"
+cp -a "$WORKDIR/good" "$WORKDIR/unverified"
+printf 'tampered' >>"$WORKDIR/unverified/data/.privacyidea_initialized"
+rebuild_archive "$WORKDIR/unverified" "$WORKDIR/unverified.tar.gz"
+expect_refusal "does not match its manifest checksum" \
+    env PATH="$WORKDIR/shim-extract:$PATH" bash scripts/restore.sh "$WORKDIR/unverified.tar.gz"
+# One extraction, owned by this user, and no container before verification.
+assert_equals "$(cat "$WORKDIR/extract.log")" "uid=$(id -u) foreign=0" \
+    "the archive was not extracted by the invoking user alone"
+mkdir "$WORKDIR/shim-root"
+printf '#!/bin/sh\necho 0\n' >"$WORKDIR/shim-root/id"
+chmod 755 "$WORKDIR/shim-root/id"
+expect_refusal "must run as the unprivileged operator" \
+    env PATH="$WORKDIR/shim-root:$PATH" bash scripts/restore.sh "$ARCHIVE"
+assert_equals "$(volume_fingerprint)" "$FINGERPRINT_BEFORE" "a refused restore still wrote to the data volume"
 
 scenario "an ambiguous or missing application service is refused"
 cat >"$WORKDIR/ambiguous.yml" <<'YAML'
@@ -620,6 +690,43 @@ backup_accepted() {
     rm -f "$BACKUP_ARCHIVE"
 }
 
+scenario "a backup refuses when a required input is missing or unreadable"
+expect_no_archive() {
+    local pattern="$1" before
+    before=$(archive_count)
+    expect_refusal "$pattern" bash scripts/backup.sh
+    assert_equals "$(archive_count)" "$before" "a backup without a required input wrote an archive"
+}
+REQUIRED_SECRETS=(pi_secret_key pi_pepper)
+[ "$VENDOR" = sqlite ] || REQUIRED_SECRETS+=(pi_db_password)
+for id in "${REQUIRED_SECRETS[@]}"; do
+    mv "$SECRETS/$id" "$WORKDIR/held-secret"
+    expect_no_archive "the secret file for '$id'"
+    : >"$SECRETS/$id"
+    expect_no_archive "the secret file for '$id'"
+    rm -f "$SECRETS/$id"
+    mv "$WORKDIR/held-secret" "$SECRETS/$id"
+    chmod 000 "$SECRETS/$id"
+    expect_no_archive "cannot be read"
+    chmod 644 "$SECRETS/$id"
+done
+# Rename one entry of the data volume.
+volume_rename() {
+    dk run --rm --user 0 -v "$VOLUME_DATA:/data/privacyidea" --entrypoint mv "$IMAGE" \
+        "/data/privacyidea/$1" "/data/privacyidea/$2" || fail "could not rename $1 in the data volume"
+}
+volume_rename keys keys.held
+expect_no_archive "could not read the key directory"
+volume_rename keys.held keys
+for entry in keys/encfile keys/private.pem keys/public.pem; do
+    volume_rename "$entry" held
+    expect_no_archive "($entry) is missing"
+    volume_rename held "$entry"
+done
+printf 'services: [\n' >"$WORKDIR/unrenderable.yml"
+PI_COMPOSE_FILE="$WORKDIR/unrenderable.yml" expect_no_archive "could not render"
+PI_COMPOSE_FILE="$WORKDIR/absent.yml" expect_no_archive "does not exist"
+
 UNTOUCHED="$(archive_count) $(deployment_fingerprint)"
 
 scenario "the web service is inferred beside a scheduler and selected when ambiguous"
@@ -672,6 +779,62 @@ dk unpause "${PROJECT}-pi-cron-1" >/dev/null || fail "resuming the scheduler fai
 compose stop pi-app pi-cron >/dev/null 2>&1 || fail "draining web and cron failed"
 backup_accepted "$COMPOSE_FILE"
 
+scenario "a writer that starts while a restore verifies is refused before the first write"
+# The first checksum call comes after the opening writer check has passed.
+mkdir "$WORKDIR/shim-race"
+cat >"$WORKDIR/shim-race/sha256sum" <<SH
+#!/bin/sh
+if [ ! -e "$WORKDIR/raced" ]; then
+    : >"$WORKDIR/raced"
+    docker start "${PROJECT}-pi-cron-1" >/dev/null 2>&1
+fi
+exec "$(command -v sha256sum)" "\$@"
+SH
+chmod 755 "$WORKDIR/shim-race/sha256sum"
+for mode in --force --secrets-only; do
+    [ "$VENDOR" = sqlite ] || [ "$mode" = --secrets-only ] || continue
+    rm -f "$WORKDIR/raced"
+    expect_refusal "service 'pi-cron' is running" \
+        env PATH="$WORKDIR/shim-race:$PATH" bash scripts/restore.sh --force "$mode" "$ARCHIVE"
+    assert_contains "$LAST_LOG" "archive verified" "the writer was refused before verification, not after it"
+    assert_untouched "a writer that started during verification did not stop the restore"
+    compose stop pi-cron >/dev/null 2>&1 || fail "stopping the scheduler failed"
+done
+
+scenario "a restarting scheduler is refused"
+render_variant restarting '
+    .services.crasher = {image: .services["pi-app"].image, entrypoint: ["false"], restart: "always",
+        healthcheck: {disable: true}, environment: {PI_CRON_MODE: "true"}}'
+timeout "$HELPER_TIMEOUT" docker compose -f "$VARIANT" up -d --no-build --no-deps crasher >/dev/null 2>&1 ||
+    fail "starting the crash-looping scheduler failed"
+# The Engine doubles its delay per restart, so after eight it stays in the
+# restarting state for longer than the refusals take.
+for _ in $(seq 90); do
+    [ "$(dk inspect -f '{{.RestartCount}}' "${PROJECT}-crasher-1")" -lt 8 ] || break
+    sleep 1
+done
+expect_backup_refusal "service 'crasher' is restarting" "$COMPOSE_FILE"
+expect_restore_refusal "service 'crasher' is restarting" "$COMPOSE_FILE"
+expect_restore_refusal "service 'crasher' is restarting" "$COMPOSE_FILE" --secrets-only
+dk rm -fv "${PROJECT}-crasher-1" >/dev/null || fail "removing the crash-looping scheduler failed"
+
+scenario "another running web service blocks recovery of the selected one"
+# It has its own data mount, so only its role identifies it.
+render_variant other-web '
+    .services["pi-other"] = (.services["pi-app"] | del(.ports, .depends_on)) + {
+        entrypoint: ["sleep", "infinity"], init: true, healthcheck: {disable: true},
+        volumes: [{type: "volume", target: "/data/privacyidea"}]}'
+timeout "$HELPER_TIMEOUT" docker compose -f "$VARIANT" up -d --no-build --no-deps pi-other >/dev/null 2>&1 ||
+    fail "starting the other web service failed"
+for file in "$VARIANT" "$COMPOSE_FILE"; do
+    expect_backup_refusal "service 'pi-other' is running" "$file" --app-service pi-app
+    expect_restore_refusal "service 'pi-other' is running" "$file" --app-service pi-app
+    expect_restore_refusal "service 'pi-other' is running" "$file" --app-service pi-app --secrets-only
+done
+dk stop -t 2 "${PROJECT}-pi-other-1" >/dev/null || fail "stopping the other web service failed"
+backup_accepted "$VARIANT" --app-service pi-app
+dk rm -fv "${PROJECT}-pi-other-1" >/dev/null || fail "removing the other web service failed"
+
 scenario "writer state that cannot be read is refused"
 mkdir "$WORKDIR/shim-inspect"
 cat >"$WORKDIR/shim-inspect/docker" <<SH
@@ -690,8 +853,8 @@ scenario "a peer sharing the data mount blocks recovery and an unrelated service
 render_variant peers '
     .services["pi-app"] as $app
     | {image: $app.image, entrypoint: ["sleep", "infinity"], init: true, healthcheck: {disable: true}} as $idle
-    | .services.unrelated = $idle
-    | .services.peer = $idle + {volumes: $app.volumes}'
+    | .services.unrelated = $idle + {image: "mariadb:10.11"}
+    | .services.peer = $idle + {image: "mariadb:10.11", volumes: $app.volumes}'
 PEERS=$VARIANT
 timeout "$HELPER_TIMEOUT" docker compose -f "$PEERS" up -d --no-build --no-deps peer unrelated >/dev/null 2>&1 ||
     fail "starting the peer containers failed"
@@ -756,6 +919,8 @@ try_mount absent "has no mount at /data/privacyidea" \
     '.services["pi-app"].image = "mariadb:10.11" | .services["pi-app"].volumes = []'
 try_mount split "has several mounts for its data" \
     '.volumes.keys = {} | .services["pi-app"].volumes += [{type: "volume", source: "keys", target: "/data/privacyidea/keys"}]'
+try_mount shadowed "has several mounts for its data" \
+    '.services["pi-app"].tmpfs = ["/data/privacyidea/keys"]'
 try_mount tmpfs "unsupported type 'tmpfs'" \
     '.services["pi-app"].volumes = [{type: "tmpfs", target: "/data/privacyidea"}]'
 try_mount subpath "mounts a subpath" \
@@ -799,18 +964,58 @@ dk run --rm -v "$BIND_DIR:/bound:ro" --entrypoint test "$IMAGE" -s /bound/privac
     fail "the restore did not write the bind directory"
 assert_untouched "recovery of another project changed this deployment"
 
+scenario "an archive written by the pre-change helper restores and serves"
+# A verbatim copy of scripts/backup.sh at f9dd56e, run from a tree of its own.
+LEGACY_HELPER=tools/fixtures/backup-f9dd56e.txt
+assert_equals "$(sha256sum "$LEGACY_HELPER" | cut -d' ' -f1)" \
+    "88996b6a38b6a9e2313d23d0bff8b4dd2790a2e802968fc1af9393da722c54d7" "the pre-change helper is not the original"
+mkdir -p "$WORKDIR/legacy/scripts"
+cp "$LEGACY_HELPER" "$WORKDIR/legacy/scripts/backup.sh"
+PI_COMPOSE_FILE="$PWD/$COMPOSE_FILE" bash "$WORKDIR/legacy/scripts/backup.sh" >"$WORKDIR/legacy.log" 2>&1 || {
+    cat "$WORKDIR/legacy.log" >&2
+    fail "the pre-change helper wrote no archive"
+}
+LEGACY_ARCHIVE="$WORKDIR/legacy/$(tail -n 1 "$WORKDIR/legacy.log")"
+assert_members "$LEGACY_ARCHIVE" "$EXPECTED"
+extract_archive "$LEGACY_ARCHIVE" "$WORKDIR/legacy-tree"
+own_project prior
+export COMPOSE_PROJECT_NAME="$OWN_PROJECT"
+compose create pi-app >/dev/null 2>&1 || fail "creating the target container failed"
+restore_run "$LEGACY_ARCHIVE" >/dev/null || {
+    cat "$LAST_LOG" >&2
+    fail "the pre-change archive was not restored"
+}
+mkdir "$WORKDIR/legacy-installed"
+dk run --rm -v "${OWN_PROJECT}_backup_test_data:/data/privacyidea" --entrypoint tar "$IMAGE" \
+    -C /data/privacyidea -cf - privacyidea.db keys .privacyidea_initialized |
+    tar -C "$WORKDIR/legacy-installed" -xf - || fail "could not read the restored state"
+for member in privacyidea.db keys/encfile keys/private.pem keys/public.pem; do
+    cmp -s "$WORKDIR/legacy-installed/$member" "$WORKDIR/legacy-tree/$member" ||
+        fail "the restored $member differs from the pre-change archive"
+done
+cmp -s "$WORKDIR/legacy-installed/.privacyidea_initialized" "$WORKDIR/legacy-tree/data/.privacyidea_initialized" ||
+    fail "the restored marker differs from the pre-change archive"
+start_app
+wait_ready || fail "the deployment restored from the pre-change archive did not become ready"
+compose logs pi-app >"$WORKDIR/legacy-start.log" 2>&1 || true
+assert_contains "$WORKDIR/legacy-start.log" "__enckey_canary_v1 verified" \
+    "the restored start did not verify the pre-change archive's key"
+compose_down -v >/dev/null 2>&1 || fail "removing the target project failed"
+export COMPOSE_PROJECT_NAME="$PROJECT"
+echo "[legacy] format 1 archive of f9dd56e restored: 5 members identical, readiness and key check passed"
+
 scenario "a database service selection is refused for SQLite"
 expect_backup_refusal "uses SQLite" "$COMPOSE_FILE" --db-service pi-db
 else
 # ---------------------------------------------------------------------------
 # The client services run no server: they dump through the configured endpoint.
 render_variant clients '
-    .services["pi-app"].image as $app
-    | {image: "mariadb:10.11", entrypoint: ["sleep", "infinity"], init: true} as $idle
+    {image: "mariadb:10.11", entrypoint: ["sleep", "infinity"], init: true} as $idle
     | [{source: "pi_db_password", target: "/run/secrets/pi_db_password"}] as $grant
     | .services.granted = $idle + {secrets: $grant}
     | .services.ungranted = $idle + {secrets: [{source: "pi_db_root_password", target: "/run/secrets/pi_db_password"}]}
-    | .services.clientless = $idle + {image: $app, secrets: $grant, healthcheck: {disable: true}}'
+    | .services.clientless = $idle + {secrets: $grant,
+        entrypoint: ["sh", "-c", "rm -f /usr/bin/mysqldump; exec sleep infinity"]}'
 CLIENTS=$VARIANT
 timeout "$HELPER_TIMEOUT" docker compose -f "$CLIENTS" up -d --no-build --no-deps \
     --scale granted=2 granted ungranted clientless >/dev/null 2>&1 ||
@@ -852,8 +1057,47 @@ scenario "an explicitly selected authorized client dumps the configured endpoint
 dk rm -fv "${PROJECT}-granted-2" >/dev/null || fail "removing the second client failed"
 backup_accepted "$COMPOSE_FILE" --db-service pi-db
 backup_accepted "$CLIENTS" --db-service granted
-dk exec "${PROJECT}-granted-1" test ! -e /tmp/privacyidea-backup-defaults ||
-    fail "the credential file outlived the backup in the selected client"
+
+scenario "the credential is private to the run inside the dump client"
+# Entries with the earlier fixed name and with this run's prefix must survive,
+# and a wrapper around the client records the modes it is given.
+CLIENT="${PROJECT}-granted-1"
+dk exec "$CLIENT" sh -c '
+    set -eu
+    echo unrelated >/tmp/privacyidea-backup-defaults
+    chmod 644 /tmp/privacyidea-backup-defaults
+    mkdir /tmp/privacyidea-backup.unrelated
+    echo unrelated >/tmp/privacyidea-backup.unrelated/client
+    rm /usr/bin/mysqldump
+    cat >/usr/bin/mysqldump <<"SH"
+#!/bin/sh
+file=${1#--defaults-extra-file=}
+stat -c %a "$(dirname "$file")" "$file" >/var/client-modes
+[ ! -e /var/fail-dump ] || exit 1
+exec mariadb-dump "$@"
+SH
+    chmod 755 /usr/bin/mysqldump
+' || fail "could not prepare the dump client"
+assert_client_clean() {
+    assert_equals "$(dk exec "$CLIENT" sh -c 'cd /tmp && find . -path "./privacyidea-backup*" | sort | tr "\n" " "')" \
+        "./privacyidea-backup-defaults ./privacyidea-backup.unrelated ./privacyidea-backup.unrelated/client " \
+        "$1 left its credential directory behind or removed an unrelated entry"
+    assert_equals "$(dk exec "$CLIENT" cat /tmp/privacyidea-backup-defaults /tmp/privacyidea-backup.unrelated/client | sort -u)" \
+        "unrelated" "$1 wrote to an unrelated file"
+}
+backup_accepted "$CLIENTS" --db-service granted
+assert_equals "$(dk exec "$CLIENT" cat /var/client-modes | tr '\n' ' ')" "700 600 " \
+    "the credential is accessible to other users of the client container"
+assert_client_clean "a successful dump"
+dk exec "$CLIENT" touch /var/fail-dump
+expect_backup_refusal "mysqldump of database" "$CLIENTS" --db-service granted
+assert_client_clean "a failed dump"
+dk exec "$CLIENT" sh -c 'printf "#!/bin/sh\nexit 1\n" >/usr/local/bin/mktemp && chmod 755 /usr/local/bin/mktemp && rm /var/client-modes'
+expect_backup_refusal "could not create a private directory" "$CLIENTS" --db-service granted
+assert_client_clean "a refused credential transfer"
+if dk exec "$CLIENT" test -e /var/client-modes; then
+    fail "the dump client ran without a private credential directory"
+fi
 
 scenario "a stopped or missing database container is refused"
 dk stop -t 2 "${PROJECT}-granted-1" >/dev/null || fail "stopping the client failed"

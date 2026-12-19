@@ -58,7 +58,7 @@ restore belongs to a separate change; its secret members can still be installed
 with --secrets-only.
 
 Every container that can write the deployment must be stopped and stay stopped
-until the run ends, with --secrets-only too: the web service, every scheduler
+until the run ends, with --secrets-only too: every web service, every scheduler
 (PI_CRON_MODE=true) and any project container sharing the data mount. --force
 never clears that. A differing key file or secret file is refused unless
 --force is given. Restore is destructive: take a backup first,
@@ -632,6 +632,13 @@ verify_recovered_volume() {
 # ---------------------------------------------------------------------------
 # Commit.
 
+# Verifying an archive takes long enough for a writer to be started, so the
+# containers are read and checked again right before the first write.
+recheck_writers() {
+    load_project_containers
+    require_stopped_writers
+}
+
 write_secret_files() {
     local member id hostpath dir mode
     WROTE_SECRETS=1
@@ -763,6 +770,7 @@ main() {
         # INT/TERM exit rolls back instead of skipping it), then restore only
         # what reached a write.
         snapshot_current_state
+        recheck_writers
         COMMIT_STARTED=1
         if ! write_secret_files; then
             COMMIT_STARTED=0
@@ -797,6 +805,7 @@ main() {
 
     validate_archived_pair
     snapshot_current_state
+    recheck_writers
 
     if ! commit; then
         COMMIT_STARTED=0
