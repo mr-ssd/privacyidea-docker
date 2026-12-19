@@ -492,10 +492,13 @@ The key folders above have subfolders that are designated for specific actions. 
 
 The tooling runs on the host and needs `docker` with the compose plugin, `jq`, `tar` and `sha256sum`. `age` is needed only for `--encrypt` and for restoring a `.age` archive; it is not installed in the image.
 
+Follow the [backup and restore procedure](docs/backup-restore.md) for the step-by-step drain, target selection and recovery instructions.
+
 ### Prerequisites
 
-- The application service is **stopped**. On the shipped stack that is `docker compose stop pi`; `PI_COMPOSE_FILE` selects another compose file, for example `PI_COMPOSE_FILE=example/docker-compose-posgresql.yml`.
-- An external database service is running **for a backup**; the script refuses and names the `docker compose up -d` command when it is not.
+- Every writer is **stopped and stays stopped** until the run ends: every web service, the scheduler and any project container sharing the data mount. With several web services, stop all of them, not only the selected one. On the shipped stack that is `docker compose stop pi pi-cron`. This also applies to `--secrets-only`, and `--force` does not bypass it. Unrelated services can stay up.
+- The right deployment is selected. `PI_COMPOSE_FILE` selects another compose file, for example `PI_COMPOSE_FILE=example/docker-compose-posgresql.yml`, and `--app-service` selects the web service when a stack defines several.
+- An external database service is running **for a backup** and is granted the application's database password secret. It is the service named like `PI_DB_HOST`, or the one given with `--db-service`.
 - The data volume is fresh or operator-owned. A volume owned by another UID fails startup, so restore refuses to write one that the application user cannot write.
 - `secrets/` is populated by `make secrets` (or the equivalent) before the first backup, because the archive reads the host secret files.
 - `backups/` is owned by the invoking user and readable by none else; a directory group or others can read is refused.
@@ -511,9 +514,10 @@ make restore FILE=backups/privacyidea-backup-20260101T000000Z.tar.gz
 make restore FILE=backups/<archive>.age ARGS="--identity /path/to/age.key"
 make restore FILE=backups/<archive> ARGS="--force"   # replace a differing key or secret file
 make restore FILE=backups/<archive> ARGS="--secrets-only"   # install only the verified archived secrets
+make backup ARGS="--app-service pi --db-service pi-db"      # name the services when they cannot be inferred
 ```
 
-`--secrets-only` verifies the whole archive and installs only `pi_secret_key`, `pi_pepper` and, when the archive carries one, `pi_db_password`, without needing an application container or a database. It works for any archive vendor, so a rebuilt external-database host can seed the archived credential before a fresh database initializes — even though this change does not restore that database.
+`--secrets-only` verifies the whole archive and installs only `pi_secret_key`, `pi_pepper` and, when the archive carries one, `pi_db_password`, without needing an application container or a database; writers that do exist must be stopped. It works for any archive vendor, so a rebuilt external-database host can seed the archived credential before a fresh database initializes — even though this change does not restore that database.
 
 `AGE_RECIPIENT` is an `age` recipient (`age1...`) and `AGE_IDENTITY` (or `--identity`) the matching identity file; both are operator values and never repository credentials. `make backup` prints the archive it wrote.
 
@@ -525,7 +529,7 @@ Restore does **not** upgrade the schema. The image defaults `PI_AUTO_UPDATE` to 
 
 ### Supported databases
 
-**Backup:** `sqlite`, `mariadb`, `mysql` and `postgresql`. **Restore:** `sqlite` only. The vendor, the database service and the password file are read from the rendered stack, so `PI_COMPOSE_FILE` makes the PostgreSQL example usable for backups without editing it. The dump runs through the database server's own client inside the database container, so no client is added to the image and the password never reaches a command line. Nothing here loads a dump.
+**Backup:** `sqlite`, `mariadb`, `mysql` and `postgresql`. **Restore:** `sqlite` only. The vendor, endpoint and password file are read from the rendered stack, so `PI_COMPOSE_FILE` makes the PostgreSQL example usable for backups without editing it. The dump runs with the client of one running service: the one named like `PI_DB_HOST`, or the one given with `--db-service`, which need not be the database server itself. Before the password is sent, that service must be granted the web service's exact database password secret and have it mounted. The password is kept in a private directory created for the run, removed afterwards, and never reaches a command line. Nothing here loads a dump.
 
 ### Refusals
 
@@ -533,10 +537,19 @@ Every one of these writes nothing and exits non-zero, naming what to do:
 
 | Refusal | What it means |
 | :-- | :-- |
-| `service ... is running; stop it first` | Stop the application service before backing up or restoring. |
+| `service ... is running` (or `paused`, `restarting`) `...; stop it first` | A web, scheduler or same-mount container can still write the deployment. Stop every service it names, for example `docker compose stop pi pi-cron`. |
+| `writers cannot be established` | A project container could not be inspected. Retry once no other compose command is running. |
 | `no application container exists` | The stack has no container, so the data volume cannot be named. Create one without bootstrap: `docker compose create <app>`. |
-| `several services ... define PI_DB_VENDOR` / `no service ... defines PI_DB_VENDOR` | The rendered stack does not identify exactly one application service. |
-| `the external database service ... is not running` | Start the database service. |
+| `several application containers` | The web service has more than one container. Keep only the one that holds the data. |
+| `several web services ... define PI_DB_VENDOR` / `no service ... defines PI_DB_VENDOR` | The rendered stack does not identify exactly one web service. Select one with `--app-service`. |
+| `is not a service` / `is a scheduler` | The service given with `--app-service` or `--db-service` does not exist in the stack or has the wrong role. |
+| `has no mount at /data/privacyidea` / `several mounts for its data` / `unsupported type` / `mounts a subpath` | The web container does not have exactly one volume or bind mount for its data. |
+| `... but <file> declares ...` | The web container's data mount differs from the compose file. Select the file the container was created from, or recreate it with the intended data. |
+| `no service ... is named like PI_DB_HOST` | Select the service that runs the dump client with `--db-service`. |
+| `the external database service ... is not running` / `has no container` / `several running containers` / `has no usable ...` | The dump needs exactly one running container that has the dump client. |
+| `is not authorized for the database credential` | The database service does not hold the application's database password secret, so the password is not sent to it. Grant the secret and recreate the container. |
+| `could not create a private directory for the database client file` | The client container cannot create a private directory under `/tmp`, so the password is not sent. Make `/tmp` writable there. |
+| `--db-service does not apply` | The deployment uses SQLite, which is read from the data mount. |
 | `archive verification failed` / `is missing its required member` / `format version ... is not supported` | The archive is corrupt, incomplete or from a newer format. |
 | `absolute path` / `parent-directory segment` / `symbolic-link` / `hard-link` | The archive is crafted or damaged; it is refused before anything is extracted. |
 | `differing key file` | The target deployment uses a different encryption key. `--force` replaces it only when you intend to; a differing key means the archived tokens and the installed one disagree. |
@@ -552,7 +565,7 @@ Every one of these writes nothing and exits non-zero, naming what to do:
 
 ### Recovering a rebuilt host
 
-When both the data volume and the host's secret files are gone, recover a **SQLite** deployment in this order. It needs no `--force`, because nothing conflicting exists yet:
+When both the data volume and the host's secret files are gone, recover a **SQLite** deployment in this order. It needs no `--force`, because nothing conflicting exists yet. If the project still has web or scheduler containers, stop them first with `docker compose stop pi pi-cron`; start the scheduler only after step 5 reports ready:
 
 ```bash
 make restore FILE=backups/<archive> ARGS="--secrets-only"   # 1. seed the archived credential

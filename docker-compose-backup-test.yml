@@ -36,6 +36,20 @@ services:
       pi-db:
         condition: service_healthy
 
+  # Scheduler role, off by default. The check starts it alone to prove that a
+  # running scheduler blocks recovery even when the caller omits the profile.
+  # Its data mount is the image's own anonymous volume, as on a legacy stack.
+  pi-cron:
+    profiles: ["cron"]
+    image: ${PRIVACYIDEA_IMAGE:-privacyidea:test}
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    environment:
+      - PI_CRON_MODE=true
+      - PI_DB_VENDOR=${BACKUP_RESTORE_DB_VENDOR:-sqlite}
+    healthcheck:
+      disable: true
+
   pi-db:
     image: mariadb:10.11
     environment:

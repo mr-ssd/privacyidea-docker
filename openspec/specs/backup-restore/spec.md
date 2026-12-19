@@ -7,7 +7,7 @@ Captures a deployment's database — the SQLite file or a logical dump for an ex
 ## Requirements
 
 ### Requirement: A backup archive holds the database, the keys and the required secret files
-A backup SHALL produce one archive that contains the deployment's database (the SQLite file, or a logical dump for an external database), the encryption key, the audit keypair, the bootstrap marker and the secret files a restore needs, accompanied by a manifest recording a format version, the database vendor and a checksum for every member, so that a database is never recoverable apart from the keys that decrypt it.
+A backup SHALL produce one archive that contains the deployment's database (the SQLite file, or a logical dump for an external database), the encryption key, the audit keypair, the bootstrap marker and the secret files a restore needs, accompanied by a manifest recording format version 1, the database vendor and a checksum for every member, so that a database is never recoverable apart from the keys that decrypt it.
 
 #### Scenario: SQLite deployment is backed up
 - **WHEN** the operator runs the backup against a stopped SQLite deployment
@@ -20,7 +20,7 @@ A backup SHALL produce one archive that contains the deployment's database (the 
 - **AND** the manifest names the database vendor the dump came from
 
 #### Scenario: Backup refuses while the application runs
-- **WHEN** the backup is invoked while the stack's application service is running
+- **WHEN** the backup is invoked while the selected deployment has an active writer
 - **THEN** it writes no archive and exits non-zero, naming the service that must be stopped first
 
 #### Scenario: Backup refuses when a required input is missing
@@ -28,7 +28,7 @@ A backup SHALL produce one archive that contains the deployment's database (the 
 - **THEN** the backup writes no archive and exits non-zero, naming the missing input
 
 #### Scenario: Backup refuses when the data volume cannot be determined
-- **WHEN** no application container exists for the stack, or no service or more than one service identifies itself as the application
+- **WHEN** the helper cannot resolve the application container or verify its actual data mount
 - **THEN** the backup writes no archive and exits non-zero, naming what it could not resolve and how to make it resolvable
 
 ### Requirement: Backups can be encrypted for unattended use
@@ -54,8 +54,12 @@ A backup SHALL encrypt its archive with `age` when encryption is requested, and 
 A restore SHALL extract the archive on the host into a staging location as the unprivileged invoking user, verify the manifest format version and the checksum of every member, and write nothing into the deployment or the stack's secret files until that verification succeeds. Extraction SHALL run before any privileged step, and only verified members are installed afterwards.
 
 #### Scenario: Archive verifies
-- **WHEN** a restore runs against an archive whose format version is known and whose member checksums all match
+- **WHEN** a restore runs against an archive whose format version is 1 and whose member checksums all match
 - **THEN** it proceeds to install the archived state
+
+#### Scenario: Pre-change format-1 archive verifies
+- **WHEN** the operator provides a valid format-1 archive made before recovery target and writer guards were introduced
+- **THEN** it is accepted without conversion and the requested supported restore mode proceeds once its target and writer checks pass
 
 #### Scenario: Archive fails verification
 - **WHEN** a member's checksum does not match the manifest, a required member is missing, or a required secret file is absent
@@ -111,12 +115,12 @@ A restore SHALL install the archived keys, SQLite database and bootstrap marker 
 - **THEN** the archived key file is installed and the outcome is reported
 
 #### Scenario: Restore refuses while the application runs
-- **WHEN** the restore is invoked while the stack's application service is running
+- **WHEN** the restore is invoked while the selected deployment has an active writer
 - **THEN** it writes nothing and exits non-zero, naming the service that must be stopped first
 
 #### Scenario: Restore refuses when the data volume cannot be determined
-- **WHEN** no application container exists for the stack, so the volume the running deployment would use cannot be named
-- **THEN** the restore writes nothing and exits non-zero, naming the missing container and the command that recreates it
+- **WHEN** the helper cannot resolve the application container or verify its actual data mount
+- **THEN** the restore writes nothing and exits non-zero, naming the unresolved container or attachment and the action that makes it resolvable
 
 #### Scenario: Archive was built for another database vendor
 - **WHEN** the archive's manifest names a database vendor other than SQLite
@@ -208,3 +212,94 @@ The repository SHALL declare a check that performs a backup and restore round tr
 #### Scenario: External-database backup is checked in CI
 - **WHEN** a pull request runs CI
 - **THEN** a backup-only scenario runs against an external database on amd64 and asserts that the archive carries a logical dump, the keys, the marker, the secret files and a manifest naming that vendor
+
+### Requirement: Recovery resolves the intended application
+Backup and restore SHALL accept an explicit web service in the selected deployment. Without a selection, each helper SHALL require one eligible web service with a supported database vendor. Backup and full restore SHALL require exactly one corresponding application container.
+
+#### Scenario: One eligible web service resolves without an override
+- **WHEN** the selected deployment has one web service with a supported database vendor and also declares a scheduler
+- **THEN** the web service is selected without an override, regardless of the scheduler profile
+
+#### Scenario: Explicit selection resolves multiple roles
+- **WHEN** more than one eligible web service is declared and the operator selects one
+- **THEN** the helper resolves that web service and continues checking relevant writers in the deployment
+
+#### Scenario: Application selection is absent or invalid
+- **WHEN** no unique eligible web service can be inferred, or the explicit service is unknown, is a scheduler, or lacks a supported database vendor
+- **THEN** the helper exits non-zero before staging or modifying deployment state and identifies the selection problem
+
+#### Scenario: Application container is missing or ambiguous
+- **WHEN** backup or full restore finds zero or multiple application containers for the selected service in the project
+- **THEN** the helper exits non-zero before staging or modifying deployment state and identifies the missing or ambiguous container
+
+### Requirement: Recovery verifies the actual application data mount
+Backup and full restore SHALL require exactly one identifiable, supported app-data attachment on the selected web container, consistent with any explicit app-data mount declaration for that web service.
+
+#### Scenario: Legacy anonymous, named or bind data mount is verified
+- **WHEN** the stopped deployment has a single actual app-data attachment supported as an anonymous volume, a named volume or a bind mount and the attachment agrees with any explicit mount declaration for that service
+- **THEN** recovery uses that attachment as its source or target
+- **AND** a stopped scheduler's separate image-provided anonymous mount does not alone invalidate a legacy web attachment
+
+#### Scenario: Application mount is unresolved or conflicts with the stack
+- **WHEN** the application attachment is absent, multiple, unsupported, unidentifiable or differs from an explicit declaration
+- **THEN** the helper exits non-zero before staging or modifying deployment state and names the attachment problem
+
+### Requirement: External database backup resolves the intended dump service
+External database backup SHALL use the app's configured endpoint and exactly one running client container, from the explicitly selected service or a service name matching the database host. Before transferring the credential, backup SHALL verify a Compose grant for the app's exact database password secret on that container. Unknown or unauthorized targets SHALL be refused without fallback. The credential SHALL be staged there only in private storage created for the run.
+
+#### Scenario: A drained deployment has a running database service
+- **WHEN** the app writes to an external database, all application writers have drained, and the inferred or explicitly selected dump service has exactly one running container with a verified grant for the app's database secret
+- **THEN** backup runs the logical dump using the selected app's configured database endpoint and retains the dump in the archive
+
+#### Scenario: The credential is staged privately in the client container
+- **WHEN** backup transfers the credential to the dump client
+- **THEN** it uses a newly created location that only the client's user can access, refuses when that location cannot be created, and removes only what this run created after success or failure
+
+#### Scenario: The running dump client lacks a verified credential grant
+- **WHEN** the inferred or explicitly selected service has a running dump client but lacks the matching secret grant, or its grant cannot be verified on the running container
+- **THEN** backup exits non-zero before transferring the credential, writes no archive, and identifies the authorization failure without disclosing the secret or choosing another target
+
+#### Scenario: The dump service is ambiguous, invalid or unavailable
+- **WHEN** the host matches no unique service name and no override is provided, or the selected service is unknown or has a missing, stopped, ambiguous or uninspectable container or lacks a usable dump client
+- **THEN** backup exits non-zero before staging or publishing an archive and identifies the cause and corrective action
+
+#### Scenario: SQLite has no separate dump service
+- **WHEN** the operator supplies a database service selection for SQLite backup
+- **THEN** the helper exits non-zero and explains that SQLite is read from the app-data attachment
+
+### Requirement: Recovery requires quiescent application writers
+Backup and restore SHALL establish that every relevant container of the selected Compose project is stopped, before staging app data and, for restore, again immediately before the first write to deployment state. Across profiles, relevant containers are those of any web service, schedulers, and those holding the selected web container's actual app-data attachment. Uncertain relevance or state SHALL cause refusal.
+
+#### Scenario: Only the scheduler is active
+- **WHEN** web is stopped and a container with `PI_CRON_MODE=true` is active in the selected deployment, even if the caller omitted the cron profile or cron has a distinct legacy mount
+- **THEN** backup, full restore and secrets-only restore exit non-zero before staging or writing deployment state, identifying the writer to drain
+
+#### Scenario: Another web service is active
+- **WHEN** the operator selects one web service and a container of a different web service in the project, configured with an application database vendor, is active, even on its own app-data attachment
+- **THEN** backup, full restore and secrets-only restore exit non-zero before staging or writing deployment state, identifying that service
+
+#### Scenario: A writer starts while a restore is being verified
+- **WHEN** every relevant writer is stopped when full or secrets-only restore begins and one becomes active before its first write to deployment state
+- **THEN** the restore exits non-zero with keys, database and secret files unchanged and identifies that writer
+
+#### Scenario: A project peer using the same attachment is active
+- **WHEN** another project container is active with the selected web container's actual volume identity or bind source at the app-data destination
+- **THEN** backup and restore refuse before staging or writing deployment state and name that container
+
+#### Scenario: Unrelated project workloads stay up
+- **WHEN** an unrelated project container such as a demo WordPress or proxy container remains active without a web service role, scheduler role or shared app-data attachment, and all relevant writers are stopped
+- **THEN** the guard permits recovery to proceed when its other prerequisites pass
+
+#### Scenario: Another applicable writer is active or uninspectable
+- **WHEN** a relevant writer is active, including paused or restarting, or its state cannot be established
+- **THEN** recovery refuses before staging or modifying deployment state and identifies the active writer or the failed observation
+- **AND** forcing replacement of differing content does not bypass the refusal
+
+#### Scenario: Recovery proceeds after the writers drain
+- **WHEN** the applicable web, cron and peer writers are stopped and the selected inputs are verified
+- **THEN** recovery proceeds using the existing backup or restore behavior
+- **AND** secrets-only restore checks for peers using any actual app-data attachment identifiable from the selected web containers if they exist
+
+#### Scenario: Secrets-only restore on a rebuilt host
+- **WHEN** no selected web container exists, the application configuration resolves and the project has no active web service or scheduler
+- **THEN** secrets-only restore can proceed without an application mount or database container
