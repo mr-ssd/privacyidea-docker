@@ -83,11 +83,7 @@ services:
       retries: 3
       start_period: 30s
   # Scheduler role of the same image, opt-in behind the `cron` profile.
-  # It mounts the web role's pi_app_data volume. Compose starts pi-cron after
-  # the `pi` container is running (service_started) and NOT after the web bootstrap,
-  # so the first start is two steps: bring `pi` up, wait for its bootstrap to
-  # finish, then `docker compose --profile cron up -d pi-cron`. A scheduler
-  # started too early exits 1 with "refused: web bootstrap incomplete".
+  # It shares pi_app_data with web and starts after web reports ready.
   pi-cron:
     profiles: ["cron"]
     build: .
@@ -122,7 +118,7 @@ services:
     stop_grace_period: 2m
     depends_on:
       pi:
-        condition: service_started
+        condition: service_healthy
       pi-db:
         condition: service_healthy
     cap_drop:

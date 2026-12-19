@@ -58,7 +58,7 @@ PI_CRON_AUDIT_ROTATE=false make run
 
 `make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the privacyIDEA stack with Compose. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
 
-`make run` starts only the web role. The maintenance scheduler is the same image behind an opt-in `cron` profile and is started separately, after the web role has bootstrapped (see [Maintenance scheduler](#maintenance-scheduler-pi-cron)).
+`make run` starts only the web role. The maintenance scheduler is the same image behind an opt-in `cron` profile and can be started with its dependencies in one Compose command (see [Maintenance scheduler](#maintenance-scheduler-pi-cron)).
 
 `pi` publishes its plain-HTTP port on the host loopback only (`127.0.0.1:8080`), so the stack serves <http://localhost:8080> on the host and no interface on the network. The login is unchanged. Remote access goes through the optional [TLS reverse proxy](#tls-reverse-proxy-tls-profile); publishing plain HTTP on the network is the deliberate override described under [Publishing privacyIDEA beyond loopback](#publishing-privacyidea-beyond-loopback).
 
@@ -293,14 +293,14 @@ The published image provides a second role: when `PI_CRON_MODE=true` the contain
 
 **Before the first web start or upgrade**, including `make run` and standalone starts, stop legacy cron, set `PI_CRON_AUDIT_ROTATE=false` on `pi`, and verify a restorable backup. Move all audit settings and explicit opt-outs to the web role before first start, including any file-backed SQLite destination override keys. Review retention before enabling rotation: file-backed SQLite web deployments delete audit rows by default. External audit destinations, including the shipped MariaDB stack, receive the refusal pair, delete nothing, keep their audit rows and need audit backups until SMIT-123. Keep rotation disabled until the destination (file-backed SQLite only) and retention policy have been reviewed. Drain all web owners before changing destination or writer; outside a shared local inode enable only one web replica per destination.
 
-Start it only after the web role has bootstrapped, because it refuses to run any task without the web role's bootstrap marker:
+Start the scheduler and its dependencies together after building or selecting the matching image:
 
 ```console
-PI_CRON_AUDIT_ROTATE=false make run                         # web role only, wait until it is ready
-docker compose --profile cron up -d pi-cron                  # scheduler, after bootstrap
+make secrets
+PI_CRON_AUDIT_ROTATE=false docker compose --profile cron up -d --no-build pi-cron
 ```
 
-`docker compose up -d pi-cron` also starts `pi` and `pi-db` as dependencies. The service depends on the `pi` **container** having started (`service_started`), not on its bootstrap, and on a healthy database. A scheduler started before the bootstrap completes exits 1 with `refused: web bootstrap incomplete`; start it again after `pi` is ready. Both services mount the same `pi_app_data` volume at `/data/privacyidea`, so the scheduler uses the web role's state and encryption keys; a Compose override of that mount must name both services. The scheduler has its own `hostname` and `PI_NODE_UUID`, so the web node and the `pi-cron` node stay separately registered and selectable in the UI; starting one role does not rename the other. The service disables the image's HTTP `HEALTHCHECK` (the scheduler serves no HTTP); a standalone scheduler container needs `--no-healthcheck` for the same reason.
+Compose waits for a healthy `pi-db` and for `pi` to pass its readiness probe before starting `pi-cron`. If web initialization fails or health checks exhaust their retries, inspect `docker compose logs pi`, resolve the startup problem, then rerun the command. Use `up` to apply dependency ordering when starting the stopped stack. For a standalone scheduler, wait for web readiness before starting it. The scheduler still checks database and schema readiness and the web bootstrap marker as described below. Both services mount the same `pi_app_data` volume at `/data/privacyidea`, so the scheduler uses the web role's state and encryption keys; a Compose override of that mount must name both services. The scheduler has its own `hostname` and `PI_NODE_UUID`, so the web node and the `pi-cron` node stay separately registered and selectable in the UI; starting one role does not rename the other. The service disables the image's HTTP `HEALTHCHECK` (the scheduler serves no HTTP); a standalone scheduler container needs `--no-healthcheck` for the same reason.
 
 `make cleanup` stops `pi-cron` with `pi` and `pi-db`. The service has a two-minute `stop_grace_period`: on `docker stop` no new task starts, a running task may finish, and the scheduler exits after it. A task still running when the two minutes end is killed with the container (exit status 137) and is reported unfinished, so only a task that finishes inside two minutes completes.
 
@@ -446,7 +446,7 @@ After you create a container in an environment, the container entry point execut
 
 The image declares a `HEALTHCHECK` and the `pi` service mirrors it in Compose. `/usr/local/bin/privacyidea_healthcheck.sh` requests `/healthz/readyz` on the listener the entrypoint serves: HTTPS on `PI_SSLPORT` (default 8443) when both `/etc/privacyidea/server.key` and `server.crt` exist, otherwise HTTP on `GUNICORN_PORT` (default 8080), with a nonempty `GUNICORN_BIND` overriding either port. It issues one loopback GET with a 4 second client timeout and exits 0 only on HTTP 200.
 
-It observes readiness only: it does not gate startup, restart the container or change the gunicorn handoff. A slow first bootstrap costs health status, not the container. An unsupported listener — a Unix socket, or a host outside `0.0.0.0`/`127.0.0.1` — is refused rather than guessed, and the operator supplies a matching probe.
+The probe observes web readiness without changing the Gunicorn handoff. Compose uses that status to gate scheduler and proxy startup. An unsupported listener — a Unix socket, or a host outside `0.0.0.0`/`127.0.0.1` — is refused rather than guessed, and the operator supplies a matching probe.
 
 ### Encryption key verification
 
