@@ -131,26 +131,30 @@ Backup and restore SHALL accept an explicit web service in the selected deployme
 - **THEN** the helper exits non-zero before staging or modifying deployment state and identifies the missing or ambiguous container
 
 ### Requirement: Recovery verifies the actual application data mount
-Backup and full restore SHALL require exactly one identifiable, supported app-data attachment on the selected web container, consistent with any explicit app-data mount declaration. When the stack declares a shared app-data mount, the observed attachments of existing services declared to share it SHALL agree.
+Backup and full restore SHALL require exactly one identifiable, supported app-data attachment on the selected web container, consistent with any explicit app-data mount declaration for that web service.
 
 #### Scenario: Legacy anonymous, named or bind data mount is verified
-- **WHEN** the stopped deployment has a single actual app-data attachment supported as an anonymous volume, a named volume or a bind mount and the attachment agrees with the stack's declarations
+- **WHEN** the stopped deployment has a single actual app-data attachment supported as an anonymous volume, a named volume or a bind mount and the attachment agrees with any explicit mount declaration for that service
 - **THEN** recovery uses that attachment as its source or target
 - **AND** a stopped scheduler's separate image-provided anonymous mount does not alone invalidate a legacy web attachment
 
 #### Scenario: Application mount is unresolved or conflicts with the stack
-- **WHEN** the application attachment is absent, multiple, unsupported, unidentifiable or differs from an explicit declaration, or a declared shared attachment differs between existing containers
+- **WHEN** the application attachment is absent, multiple, unsupported, unidentifiable or differs from an explicit declaration
 - **THEN** the helper exits non-zero before staging or modifying deployment state and names the attachment problem
 
 ### Requirement: External database backup resolves the intended dump service
-For an external database, backup SHALL use the selected app's configured endpoint and a unique running database client container in the selected stack. The service SHALL be selected explicitly or inferred from a unique service name matching the configured database host. The helper SHALL refuse an unverified selection before staging.
+External database backup SHALL use the app's configured endpoint and exactly one running client container from the explicitly selected service or a service name matching the database host. Before transferring credentials, backup SHALL verify a Compose grant for the app's exact database password secret on the actual client container. Unknown or unauthorized targets SHALL be refused without fallback.
 
 #### Scenario: A drained deployment has a running database service
-- **WHEN** the app writes to an external database, all application writers have drained, and a unique inferred or valid explicitly selected dump service is running
+- **WHEN** the app writes to an external database, all application writers have drained, and the inferred or explicitly selected dump service has exactly one running container with a verified grant for the app's database secret
 - **THEN** backup runs the logical dump using the selected app's configured database endpoint and retains the dump in the archive
 
+#### Scenario: The running dump client lacks a verified credential grant
+- **WHEN** the inferred or explicitly selected service has a running dump client but lacks the matching secret grant, or its grant cannot be verified on the running container
+- **THEN** backup exits non-zero before transferring the credential, writes no archive, and identifies the authorization failure without disclosing the secret or choosing another target
+
 #### Scenario: The dump service is ambiguous, invalid or unavailable
-- **WHEN** the host matches no unique service name and no override is provided, or the selected service is unsuitable, unknown, missing, stopped, duplicated or uninspectable
+- **WHEN** the host matches no unique service name and no override is provided, or the selected service is unknown or has a missing, stopped, ambiguous or uninspectable container or lacks a usable dump client
 - **THEN** backup exits non-zero before staging or publishing an archive and identifies the cause and corrective action
 
 #### Scenario: SQLite has no separate dump service
@@ -158,11 +162,19 @@ For an external database, backup SHALL use the selected app's configured endpoin
 - **THEN** the helper exits non-zero and explains that SQLite is read from the app-data attachment
 
 ### Requirement: Recovery requires quiescent application writers
-Backup and restore SHALL verify that all relevant writers in the selected deployment are stopped before staging app data or changing deployment state. Relevant writers include web, scheduler and in-project workloads that write the same app state or database. The check SHALL cover actual containers regardless of profile selection and SHALL refuse when writer state cannot be established.
+Before staging app data or writing deployment state, backup and restore SHALL establish that relevant containers in the selected Compose project are stopped. Across profiles, this includes containers of the selected web service, containers with `PI_CRON_MODE=true`, and containers holding the same actual app-data attachment at the app-data destination. Uncertain writer relevance or state SHALL cause refusal.
 
 #### Scenario: Only the scheduler is active
 - **WHEN** web is stopped and cron is active in the selected deployment, even if the caller omitted the cron profile or cron has a distinct legacy mount
 - **THEN** backup, full restore and secrets-only restore exit non-zero before staging or writing deployment state, identifying the writer to drain
+
+#### Scenario: A project peer using the same attachment is active
+- **WHEN** another project container is active with the selected web container's actual volume identity or bind source at the app-data destination
+- **THEN** backup and restore refuse before staging or writing deployment state and name that container
+
+#### Scenario: Unrelated project workloads stay up
+- **WHEN** an unrelated project container such as a demo WordPress or proxy container remains active without the selected web service identity, scheduler role or shared app-data attachment, and all relevant writers are stopped
+- **THEN** the guard permits recovery to proceed when its other prerequisites pass
 
 #### Scenario: Another applicable writer is active or uninspectable
 - **WHEN** a relevant writer is active, including paused or restarting, or its state cannot be established
@@ -172,4 +184,8 @@ Backup and restore SHALL verify that all relevant writers in the selected deploy
 #### Scenario: Recovery proceeds after the writers drain
 - **WHEN** the applicable web, cron and peer writers are stopped and the selected inputs are verified
 - **THEN** recovery proceeds using the existing backup or restore behavior
-- **AND** secrets-only restore can proceed on a rebuilt host with no application containers when the service configuration resolves
+- **AND** secrets-only restore checks for peers using any actual app-data attachment identifiable from the selected web containers if they exist
+
+#### Scenario: Secrets-only restore on a rebuilt host
+- **WHEN** no selected web container exists, the application configuration resolves and the project has no active scheduler
+- **THEN** secrets-only restore can proceed without an application mount or database container
