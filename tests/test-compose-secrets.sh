@@ -1311,6 +1311,92 @@ SHIM
   fi
 }
 
+# Print the effective source of a service's /data/privacyidea mount: the bind
+# path, or the Engine volume name a Compose volume key resolves to.
+app_state_source() {
+  jq -r --arg service "$2" '
+    .volumes as $volumes
+    | [.services[$service].volumes[]? | select(.target == "/data/privacyidea")]
+    | if length == 1 then .[0] else empty end
+    | if .type == "volume" then "volume:" + ($volumes[.source].name // "")
+      else .type + ":" + .source end
+  ' "$1"
+}
+
+# Succeeds only when web and the scheduler both mount the same effective source.
+app_state_shared() {
+  local web cron
+  web="$(app_state_source "$1" pi)"
+  cron="$(app_state_source "$1" pi-cron)"
+  [ -n "$web" ] && [ "$web" != "volume:" ] && [ "$web" = "$cron" ]
+}
+
+# Project, services and the resolved database and proxy volume names.
+deployment_identity() {
+  jq -cS '{name, services: (.services | keys), volumes: (.volumes
+    | {pi_db_data, wp_db_data, caddy_data, caddy_config} | map_values(.name))}' "$1"
+}
+
+# The app-state mount contract: one source for both roles in the default render
+# and under a bind or recorded-volume override, a detectable mismatch when an
+# override names one role only, and unchanged identities throughout.
+check_app_state_mount() {
+  local dir="$1"
+  local name source expected role roles base
+
+  for name in default bind legacy web-only; do
+    roles="pi pi-cron"
+    source=""
+    case "$name" in
+      bind) source="$dir/state"; expected="bind:$dir/state" ;;
+      legacy) source=recorded_app_state; expected="volume:recorded-legacy-volume" ;;
+      web-only) source=recorded_app_state; expected="volume:recorded-legacy-volume"; roles="pi" ;;
+      default) expected="volume:app-state-check_pi_app_data" ;;
+    esac
+    {
+      printf 'services:\n'
+      if [ -z "$source" ]; then
+        printf '  pi: {}\n'
+      else
+        for role in $roles; do
+          printf '  %s:\n    volumes:\n      - "%s:/data/privacyidea"\n' "$role" "$source"
+        done
+      fi
+      if [ "$source" = recorded_app_state ]; then
+        printf 'volumes:\n  recorded_app_state:\n    external: true\n    name: recorded-legacy-volume\n'
+      fi
+    } >"$dir/$name.yml"
+    if ! (cd "$repo_root" && env -i PATH="$PATH" docker compose --env-file /dev/null -p app-state-check \
+      -f docker-compose.yml -f "$dir/$name.yml" --profile cron --profile tls config --format json) \
+      >"$dir/$name.json" 2>/dev/null; then
+      fail "docker-compose.yml: the $name app-state render failed"
+      continue
+    fi
+    if [ "$(app_state_source "$dir/$name.json" pi)" != "$expected" ]; then
+      fail "docker-compose.yml: the $name app-state render does not mount the expected source on pi"
+    else
+      pass
+    fi
+    if [ "$name" = web-only ]; then
+      if app_state_shared "$dir/$name.json"; then
+        fail "docker-compose.yml: a web-only app-state override was not detected as a mismatch"
+      else
+        pass
+      fi
+    elif ! app_state_shared "$dir/$name.json"; then
+      fail "docker-compose.yml: pi and pi-cron do not mount the same app-state source in the $name render"
+    else
+      pass
+    fi
+    base='{"name":"app-state-check","services":["caddy","pi","pi-cron","pi-db","wp","wp-db"],"volumes":{"caddy_config":"app-state-check_caddy_config","caddy_data":"app-state-check_caddy_data","pi_db_data":"app-state-check_pi_db_data","wp_db_data":"app-state-check_wp_db_data"}}'
+    if [ "$(deployment_identity "$dir/$name.json")" != "$base" ]; then
+      fail "docker-compose.yml: the $name app-state render changes a project, service, database or proxy volume identity"
+    else
+      pass
+    fi
+  done
+}
+
 main() {
   local compose_version workflow
 
@@ -1374,14 +1460,14 @@ main() {
       "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-cron:PI_CRON_MODE=true pi-cron:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-cron:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-cron:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-cron:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
     expect_names "docker-compose.yml" "scheduler image" "$(jq -r '.services["pi-cron"].image // empty' "$tmp/cron.json")" "privacyidea:dev"
     # The scheduler service itself is part of the contract: presence, opt-in
-    # profile, inherited web volume, stop grace period and database ordering.
+    # profile, shared app-state volume, stop grace period and database ordering.
     if [ "$(jq -r '[.services["pi-cron"].profiles[]?] | join(",")' "$tmp/cron.json")" != "cron" ]; then
       fail "docker-compose.yml: the pi-cron service is missing or its 'cron' profile is not exactly ['cron']"
     else
       pass
     fi
-    if [ "$(jq -r '[.services["pi-cron"].volumes_from[]?] | join(",")' "$tmp/cron.json")" != "pi" ]; then
-      fail "docker-compose.yml: the pi-cron service does not inherit exactly the web service volume (volumes_from: [pi])"
+    if [ "$(jq -r '.services["pi-cron"].depends_on.pi.condition // empty' "$tmp/cron.json")" != "service_started" ]; then
+      fail "docker-compose.yml: the pi-cron service does not start after the web container has started"
     else
       pass
     fi
@@ -1412,6 +1498,9 @@ main() {
       pass
     fi
   fi
+
+  mkdir -p "$tmp/app-state"
+  check_app_state_mount "$tmp/app-state"
 
   if render "example/docker-compose-posgresql.yml" "$tmp/example.json"; then
     check_stack "example/docker-compose-posgresql.yml" "$tmp/example.json" \

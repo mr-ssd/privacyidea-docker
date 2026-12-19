@@ -53,6 +53,11 @@ services:
       - PI_CRON_AUDIT_HIGHWATERMARK
       - PI_CRON_AUDIT_LOWWATERMARK
       - PI_CRON_AUDIT_CHUNKSIZE
+    # Keys, bootstrap marker, locks and the SQLite database. pi-cron mounts the
+    # same volume: an override of /data/privacyidea must name both services.
+    # Deployments that predate this volume: see docs/app-state-migration.md.
+    volumes:
+      - pi_app_data:/data/privacyidea
     stop_grace_period: 3m
     secrets:
       - pi_db_password
@@ -78,9 +83,8 @@ services:
       retries: 3
       start_period: 30s
   # Scheduler role of the same image, opt-in behind the `cron` profile.
-  # volumes_from counts as a startup dependency only: Compose starts pi-cron
-  # after the `pi` container is running (rendered as
-  # depends_on.pi.condition: service_started) and NOT after the web bootstrap,
+  # It mounts the web role's pi_app_data volume. Compose starts pi-cron after
+  # the `pi` container is running (service_started) and NOT after the web bootstrap,
   # so the first start is two steps: bring `pi` up, wait for its bootstrap to
   # finish, then `docker compose --profile cron up -d pi-cron`. A scheduler
   # started too early exits 1 with "refused: web bootstrap incomplete".
@@ -113,10 +117,12 @@ services:
       - pi_secret_key
       - pi_pepper
       - pi_admin_password
-    volumes_from:
-      - pi
+    volumes:
+      - pi_app_data:/data/privacyidea
     stop_grace_period: 2m
     depends_on:
+      pi:
+        condition: service_started
       pi-db:
         condition: service_healthy
     cap_drop:
@@ -228,6 +234,7 @@ secrets:
     file: ./secrets/wp_db_password
 
 volumes:
+  pi_app_data:
   pi_db_data:
   wp_db_data:
   caddy_data:
