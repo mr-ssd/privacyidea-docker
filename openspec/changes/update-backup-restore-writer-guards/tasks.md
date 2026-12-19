@@ -20,4 +20,4 @@ The feasibility observations below come from disposable projects at source revis
 
 ## 3. Apply evidence
 
-- [ ] 3.1 Record scenario excerpts from `bash tests/test-backup-restore.sh` and `env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh`, including the new refusals and the preserved recovery cases. Run the repository-declared checks and record results on the implementation head. Feasibility observations: “sqlite backup and restore round trip passed” and “mariadb backup-only scenario passed”.
+- [x] 3.1 Record scenario excerpts from `bash tests/test-backup-restore.sh` and `env BACKUP_RESTORE_VENDOR=mariadb bash tests/test-backup-restore.sh`, including the new refusals and the preserved recovery cases. Run the repository-declared checks and record results on the implementation head. Feasibility observations: “sqlite backup and restore round trip passed” and “mariadb backup-only scenario passed”.
