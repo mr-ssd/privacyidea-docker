@@ -24,11 +24,19 @@ The deployment documentation SHALL provide a migration and rollback procedure fo
 
 #### Scenario: Operator identifies and transfers the actual legacy mount
 - **WHEN** an operator prepares to replace a legacy root deployment using an anonymous volume or a bind mount
-- **THEN** the procedure identifies the actual source before container removal, drains both roles before offline copying, maps the recorded source or an ownership-preserving copy to both roles and verifies the mount and state before resuming normal operation
+- **THEN** the procedure identifies the actual source before container removal, drains both roles before switching mounts, maps the recorded source or a verified offline copy to both roles, and verifies the effective sources match and the expected state is present before resuming normal operation
 
-#### Scenario: Operator stops when the source cannot be established
-- **WHEN** the operator cannot identify the prior app-state source and its matching database, or finds an inaccessible or inconsistent target
-- **THEN** the procedure directs the operator to stop the cutover without bootstrapping replacement state or discarding the original
+#### Scenario: Operator reattaches a legacy source directly
+- **WHEN** the operator chooses direct reattachment of a verified legacy source
+- **THEN** the procedure attaches that source to both roles without copying data
+
+#### Scenario: Operator copies to an empty destination offline
+- **WHEN** the operator chooses to copy app state offline
+- **THEN** before copying the procedure verifies that the destination is distinct from the source, empty and under the operator's exclusive control, and mounts the source read-only for the copy
+
+#### Scenario: Operator stops when the source or copy destination cannot be verified
+- **WHEN** the source or its matching database is uncertain, or the destination for an offline copy is populated, inaccessible or cannot be verified as distinct, empty and exclusively controlled
+- **THEN** the procedure directs the operator to stop before copying or starting either writer, leaving both trees intact without clearing or merging files
 
 #### Scenario: Operator retains the original state through verification
 - **WHEN** the operator validates the migrated SQLite or MariaDB deployment or needs to reverse a failed cutover
