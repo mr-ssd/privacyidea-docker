@@ -160,6 +160,29 @@ def verifier_model(model, service, network=None):
     return result
 
 
+INSTALLED_HEAD = """
+from importlib.util import find_spec
+from pathlib import Path
+
+from alembic.script import ScriptDirectory
+
+migrations = Path(find_spec("privacyidea").origin).parent / "migrations"
+head = ScriptDirectory(str(migrations)).get_current_head()
+if not head:
+    raise SystemExit(1)
+print(head)
+"""
+
+
+def installed_head(image):
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "expected an immutable application image ID")
+    output = command("docker", "run", "--rm", "--pull", "never", "--network", "none",
+                     "--read-only", "--entrypoint", "python", image, "-c", INSTALLED_HEAD,
+                     stage="inspect installed migration head").decode().strip()
+    require(re.fullmatch(r"[A-Za-z0-9_]+", output), "installed migration head is missing or ambiguous")
+    return output
+
+
 ADMIN_LOGIN = """
 import json
 import ssl
