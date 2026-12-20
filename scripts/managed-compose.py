@@ -3,6 +3,7 @@
 import argparse
 from copy import deepcopy
 import hashlib
+from getpass import getpass, GetPassWarning
 import fcntl
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import warnings
 
 
 ROLES = {"pi-init": "init", "pi": "web", "pi-cron": "cron"}
@@ -316,6 +318,18 @@ def verifier_endpoint(container):
     ready = re.fullmatch(r"\[healthcheck\] (https?://127\.0\.0\.1:(\d+))/healthz/readyz is ready", output)
     require(ready and 1 <= int(ready[2]) <= 65535, "could not identify the isolated readiness endpoint")
     return ready[1]
+
+
+def read_verifier_login(username):
+    require(isinstance(username, str) and username.strip(), "existing administrator account is required")
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as terminal, warnings.catch_warnings():
+            warnings.simplefilter("error", GetPassWarning)
+            password = getpass("Existing administrator password: ", stream=terminal)
+    except (OSError, EOFError, GetPassWarning):
+        raise Refusal("private administrator credential input is unavailable") from None
+    require(password, "existing administrator password is required")
+    return username, password
 
 
 def verify_admin(container, username, password):
