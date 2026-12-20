@@ -217,3 +217,67 @@ with tempfile.TemporaryDirectory() as scratch:
 PY
   assert_success
 }
+
+@test "isolated verifier strips legacy bootstrap grants and refuses a retained alias" {
+  require_tool python3
+
+  run python3 - "$ROOT/scripts/managed-compose.py" "$BATS_TEST_TMPDIR" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+
+api = runpy.run_path(sys.argv[1])
+derive = api["verifier_model"]
+root = Path(sys.argv[2])
+admin = root / "bootstrap-admin"
+admin.write_text("disposable")
+alias = root / "retained-credential"
+alias.hardlink_to(admin)
+
+
+def source_identity(path):
+    info = path.stat()
+    return {path: (info.st_dev, info.st_ino)}
+
+
+# The Bats temporary directory may have a shared ancestor such as /tmp.
+# Test the inode comparison independently of the host ownership policy.
+derive.__globals__["source_snapshot"] = source_identity
+model = {
+    "name": "isolated-fixture",
+    "services": {
+        "legacy": {
+            "image": "legacy:test",
+            "environment": {
+                "PI_ADMIN_USER": "fixture-admin",
+                "PI_ADMIN_PASSWORD_FILE": "/run/secrets/bootstrap",
+            },
+            "secrets": [{"source": "bootstrap", "target": "bootstrap"}],
+            "ports": [{"target": 8080, "published": "8080"}],
+            "networks": {"default": None, "tls_proxy": None},
+        },
+    },
+    "secrets": {"bootstrap": {"file": str(admin)}},
+}
+sqlite = derive(model, "legacy")["services"]["legacy"]
+assert sqlite["network_mode"] == "none"
+assert sqlite["environment"] == {} and sqlite["secrets"] == []
+assert "ports" not in sqlite and "networks" not in sqlite
+assert model["services"]["legacy"]["environment"]["PI_ADMIN_USER"] == "fixture-admin"
+assert model["services"]["legacy"]["secrets"] == [{"source": "bootstrap", "target": "bootstrap"}]
+
+mariadb = derive(model, "legacy", "private-db")
+assert mariadb["services"]["legacy"]["networks"] == {"verification": None}
+assert mariadb["networks"] == {"verification": {"name": "private-db", "external": True}}
+
+model["secrets"]["runtime"] = {"file": str(alias)}
+model["services"]["legacy"]["secrets"].append({"source": "runtime"})
+try:
+    derive(model, "legacy")
+except api["Refusal"] as error:
+    assert "aliased" in str(error)
+else:
+    raise AssertionError("retained hard-link alias was accepted")
+PY
+  assert_success
+}
