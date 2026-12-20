@@ -84,14 +84,53 @@ Ordinary managed startup SHALL refuse pending schema migrations and direct the o
 - **AND** failed login, unexpected reachability or uncertain isolation blocks release and requires verifier and temporary network cleanup
 
 #### Scenario: Upgrade prerequisites cannot be established
-- **WHEN** the operator cannot verify writer drain, the paired recovery point or the selected image and target
+- **WHEN** the operator cannot verify writer drain, the selected image and target, or the matching recovery pair and mandatory verifier inputs using the isolated restored copy
 - **THEN** the procedure stops before schema mutation and identifies what must be resolved
 
 #### Scenario: Failed upgrade keeps traffic closed
 - **WHEN** explicit init fails or post-upgrade checks cannot verify the expected result
 - **THEN** the procedure keeps traffic closed and requires paired restoration after possible writes
 - **AND** the verified full app tree is restored into a distinct empty destination, with the corresponding database restored as required for the engine
-- **AND** the recovered sources are attached to the saved prior Compose definition using its original image, configuration and grants, and validated before normal service resumes
+- **AND** the stripped verifier validates the recovered sources against the prior image and saved configuration before normal replay with the original grants
+
+### Requirement: Upgrade and rollback use a recorded verification plan
+Before schema writes, the operator SHALL verify the matching recovery pair and required verifier inputs using an isolated restored copy. Both release paths SHALL require the respective pinned image's expected revision, applicable existing key and canary checks, isolated readiness and existing-admin login. Selected optional checks SHALL be confirmed before migration and retained on rollback.
+
+#### Scenario: Mandatory evidence is verified on both paths
+- **WHEN** the operator prepares an upgrade and later verifies either release path
+- **THEN** preflight proves the prior revision, key pairing, readiness and existing-admin login on the isolated restored copy without modifying the saved recovery point
+- **AND** upgrade verification requires the selected image's head, and rollback verification requires the prior image's head against restored state, with applicable key and canary checks, isolated readiness and existing-admin login on both paths
+
+#### Scenario: Optional evidence is classified before login
+- **WHEN** preflight prepares the verification plan
+- **THEN** read-only inspection of the drained state and effective configuration for both paths records each check as selected, available but unselected, or not applicable with the specific reason
+- **AND** zero case-insensitive HOTP enrollments or no pre-migration entry with a nonempty signature in the configured audit store makes the respective check not applicable; disabled signing makes new signatures not applicable on that path
+- **AND** failed inspection records unknown and unselected unless the check was requested, never establishes absence, and blocks migration if the inspection is required
+
+#### Scenario: Selected checks require usable inputs on both paths
+- **WHEN** the operator selects next-HOTP authentication, historical signature verification or new signature verification
+- **THEN** preflight confirms the usable enrollment and account, valid code and any PIN including after restoration of the earlier counter; or the specific retained entry, verification key and working verification; or enabled signing, usable keys and a distinguishable auditable action without requiring historical rows, respectively
+- **AND** preflight consumes no HOTP code, stores no codes, PINs or seeds, and does not enroll a token, enable signing or manufacture history to qualify production
+- **AND** missing evidence, inputs or a reliable check on either path blocks migration
+
+#### Scenario: Selected verification failure keeps traffic closed
+- **WHEN** a selected check fails, becomes unavailable or yields an indeterminate outcome after upgrade or rollback
+- **THEN** traffic remains closed and rollback retains the same selections
+- **AND** a new audit entry never substitutes for missing historical evidence, and a nonempty signature alone never establishes validity
+
+#### Scenario: Unselected checks do not gate release
+- **WHEN** an optional check is unselected, including due to absent enrollment, absent signed history or disabled signing
+- **THEN** its status and any specific absence reason are recorded, and release can proceed once mandatory and any selected checks pass
+
+#### Scenario: Seeded integration proves retained and new evidence
+- **WHEN** disposable SQLite and MariaDB integration fixtures exercise upgrade and rollback
+- **THEN** each fixture requires a pre-backup enrolled test HOTP with controlled counter state, retained signing keys and an identified signed audit entry
+- **AND** after each path, the next valid HOTP authenticates, the identified historical signature verifies and a distinct new entry is generated and its signature verifies
+- **AND** missing seed evidence fails the fixture
+
+#### Scenario: Unseeded integration verifies both release paths
+- **WHEN** disposable SQLite and MariaDB fixtures with no enrollment, no signed history and signing disabled exercise upgrade and rollback
+- **THEN** the mandatory checks pass and each absent optional check is explicitly recorded as not applicable
 
 ## MODIFIED Requirements
 
@@ -183,7 +222,8 @@ The root operator stack SHALL attach init, web and the opt-in scheduler to one e
 
 #### Scenario: Container replacement preserves existing app state
 - **WHEN** an operator stops and starts, brings down and back up without requesting volume removal, or forcibly recreates an initialized root deployment on SQLite or MariaDB
-- **THEN** the services reuse the selected app-state source with the original marker and keys, the existing admin can log in, the same enrolled HOTP token accepts the next valid code, and the original and newly signed audit entries verify against the retained signing state
+- **THEN** the services reuse the selected app-state source with the original marker and keys and the existing admin can log in
+- **AND** in fixtures seeded with token and signing evidence, the same enrolled HOTP token accepts the next valid code and historical and new audit signatures verify against the retained signing state
 
 ### Requirement: Legacy application state migration is documented
 The deployment documentation SHALL provide a migration and rollback procedure for legacy anonymous mounts and operator bind mounts. The procedure SHALL preserve the source and matching database recovery point through verification and preserve the runtime ownership and permissions of the migrated state.
