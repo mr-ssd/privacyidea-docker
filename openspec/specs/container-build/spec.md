@@ -33,7 +33,7 @@ The runtime image SHALL run as the user `nobody` with `/opt/privacyidea` as work
 - **THEN** `/data/privacyidea`, `/etc/privacyidea` and `/var/log/privacyidea` are owned by `nobody`
 
 ### Requirement: The runtime image declares a readiness healthcheck
-The runtime image SHALL ship `/usr/local/bin/privacyidea_healthcheck.sh` executable and SHALL declare a `HEALTHCHECK` that runs it with an interval of 30 seconds, a timeout of 5 seconds, 3 retries and a start period of 30 seconds. The probe SHALL observe readiness only: it SHALL NOT replace the entrypoint, gate startup, restart the container or alter the `exec` handoff to gunicorn.
+The runtime image SHALL ship `/usr/local/bin/privacyidea_healthcheck.sh` executable and SHALL declare a `HEALTHCHECK` that runs it with an interval of 30 seconds, a timeout of 5 seconds, 3 retries and a start period of 30 seconds. The probe SHALL report web readiness without replacing the entrypoint, controlling the web container's own startup or restart, or altering the `exec` handoff to Gunicorn. Dependent-service ordering follows the Compose deployment contract.
 
 #### Scenario: Image metadata declares the probe
 - **WHEN** an image built from this repository is inspected
