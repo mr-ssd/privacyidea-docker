@@ -680,26 +680,55 @@ class Launcher:
                 and drained_database[0]["State"].get("Health", {}).get("Status") == "healthy",
                 "selected database is not healthy")
         self.verify_recovery_record(record)
+        self.mark_migration_pending(pending, record)
+        try:
+            command(*compose, "run", "--rm", "--no-deps", "pi-init", "upgrade",
+                    stage="explicit managed schema upgrade")
+            self.complete_regular_init(compose)
+            verify()
+            self.release_managed_services(compose, enabled_profiles)
+            pending.unlink()
+            self.sync_store()
+        except BaseException:
+            self.drain()
+            raise
+
+    def sync_store(self):
+        descriptor = os.open(self.store, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def mark_migration_pending(self, pending, record):
         with pending.open("x", encoding="utf-8") as handle:
             json.dump({"record": record.name}, handle)
             handle.flush()
             os.fsync(handle.fileno())
-        descriptor = os.open(self.store, os.O_RDONLY | os.O_DIRECTORY)
+        self.sync_store()
+
+    def apply_preflighted_rollback(self, record, restore, verify, replay):
+        """Keep services drained until the staged prior state passes its verifier."""
+        pending = self.store / "migration-pending.json"
+        if pending.exists() or pending.is_symlink():
+            info = owned_path(pending)
+            require(info.st_uid == os.getuid() and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600
+                    and decode(pending.read_bytes()) == {"record": record.name},
+                    "rollback record does not match the pending migration")
+        self.verify_recovery_record(record)
+        self.drain()
+        if not pending.exists():
+            self.mark_migration_pending(pending, record)
         try:
-            os.fsync(descriptor)
-            try:
-                command(*compose, "run", "--rm", "--no-deps", "pi-init", "upgrade",
-                        stage="explicit managed schema upgrade")
-                self.complete_regular_init(compose)
-                verify()
-                self.release_managed_services(compose, enabled_profiles)
-                pending.unlink()
-                os.fsync(descriptor)
-            except BaseException:
-                self.drain()
-                raise
-        finally:
-            os.close(descriptor)
+            restore()
+            verify()
+            replay()
+            pending.unlink()
+            self.sync_store()
+        except BaseException:
+            self.drain()
+            raise
 
     def complete_regular_init(self, compose):
         command(*compose, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "pi-init",

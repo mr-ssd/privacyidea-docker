@@ -440,6 +440,24 @@ for attempt in (launcher.up, lambda: launcher.apply_preflighted_upgrade(("compos
     else:
         raise AssertionError("an incomplete migration allowed startup or retry")
 assert "release" not in events
+
+launcher.apply_preflighted_rollback.__globals__["owned_path"] = lambda path: path.stat()
+pending.chmod(0o600)
+events.clear()
+try:
+    launcher.apply_preflighted_rollback(record, lambda: events.append("restore"),
+                                       refuse, lambda: events.append("replay"))
+except api["Refusal"] as error:
+    assert str(error) == "failed readiness"
+else:
+    raise AssertionError("failed rollback verifier was accepted")
+assert events == ["drain", "restore", "verify", "drain"]
+assert pending.is_file()
+events.clear()
+launcher.apply_preflighted_rollback(record, lambda: events.append("restore"),
+                                   lambda: events.append("verify"), lambda: events.append("replay"))
+assert events == ["drain", "restore", "verify", "replay"]
+assert not pending.exists()
 PY
   assert_success
 }
