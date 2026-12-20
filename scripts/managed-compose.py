@@ -7,11 +7,13 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import signal
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -438,7 +440,7 @@ class Launcher:
             with tempfile.TemporaryDirectory(prefix="legacy-", dir=self.store) as temporary:
                 frozen = Path(temporary) / "compose.json"
                 self.freeze_legacy_recovery(model, service, web[0], frozen)
-                self.run_recovery_helper(frozen, service)
+                self.run_recovery_helper(frozen, service, web[0])
             return
         require(len(references) == 1 and references[0]["Type"] == "bind" and not references[0]["RW"],
                 "deployed web has no retained read-only reference")
@@ -462,7 +464,7 @@ class Launcher:
         require(len(actual_mounts) == 1 and actual_mounts[0]["Type"] == "volume"
                 and actual_mounts[0]["Name"] == saved["volumes"][app_mount["source"]]["name"],
                 "deployed app-state differs from the saved model")
-        self.run_recovery_helper(frozen, service)
+        self.run_recovery_helper(frozen, service, web[0])
 
     def freeze_legacy_recovery(self, model, service, container, frozen):
         require(model.get("name") == self.options.project, "legacy project selection differs")
@@ -525,16 +527,71 @@ class Launcher:
         definition.pop("build", None)
         frozen.write_text(json.dumps(model), encoding="utf-8")
 
-    def run_recovery_helper(self, frozen, service):
+    def stage_recovery_pair(self, frozen, service, web, archive, options):
+        pair = Path(archive).parent
+        private_directory(pair)
+        require(Path(archive).name == "format-1.tar.gz", "paired staging requires the pair's format-1 archive")
+        require(options.app_volume and not (options.force or options.secrets_only or options.identity),
+                "paired staging requires a new application volume and no in-place restore flags")
+        canonical = decode(frozen.read_bytes())
+        env = canonical["services"][service]["environment"]
+        vendor = env["PI_DB_VENDOR"]
+        mounts = [entry for entry in web["Mounts"] if entry["Destination"] == "/data/privacyidea"]
+        require(len(mounts) == 1 and mounts[0]["Type"] == "volume", "paired staging requires a named source volume")
+        database = None
+        active = [item for item in self.containers() if item["State"]["Status"] not in ("created", "exited", "dead")]
+        for item in active:
+            label = item["Config"]["Labels"].get("com.docker.compose.service")
+            require(label not in STOP_ORDER and label != service and not any(
+                item_env.startswith(("PI_DB_VENDOR=", "PI_MANAGED_ROLE=", "PI_CRON_MODE=true"))
+                for item_env in item["Config"]["Env"]
+            ), "a writer is still active")
+        users = command("docker", "ps", "-q", "--filter", f"volume={mounts[0]['Name']}",
+                        stage="paired staging writer inspection")
+        require(not users.strip(), "the source volume still has an active container")
+        if vendor == "mariadb":
+            db_service = env.get("PI_DB_HOST")
+            require(db_service == "pi-db" and options.database_volume,
+                    "MariaDB staging requires the bundled database and a new database volume")
+            matches = [item for item in active if item["Config"]["Labels"].get("com.docker.compose.service") == db_service]
+            require(len(matches) == 1, "could not identify a running bundled MariaDB")
+            db_mounts = [entry for entry in matches[0]["Mounts"] if entry["Destination"] == "/var/lib/mysql"]
+            require(len(db_mounts) == 1 and db_mounts[0]["Type"] == "volume",
+                    "bundled database volume is unavailable")
+            database = {"image": matches[0]["Image"], "user": env["PI_DB_USER"], "name": env["PI_DB_NAME"],
+                        "original": db_mounts[0]["Name"], "destination": options.database_volume}
+        else:
+            require(vendor == "sqlite" and not options.database_volume, "unsupported paired staging backend")
+
+        module = runpy.run_path(str(Path(__file__).resolve().with_name("managed-pair.py")))
+        try:
+            revision = module["stage_pair"](pair, self.options.project, service, mounts[0]["Name"],
+                                            vendor, web["Image"], options.app_volume, database)
+        except module["PairError"] as error:
+            raise Refusal(str(error)) from None
+        except (OSError, ValueError, tarfile.TarError):
+            raise Refusal("paired archive could not be verified or staged") from None
+        print(f"Staged and verified application volume: {options.app_volume}")
+        if options.database_volume:
+            print(f"Staged MariaDB volume: {options.database_volume}")
+        print(f"Verified prior schema revision: {revision}")
+        print("Source retained. The staged volumes have not been attached to the deployment.")
+
+    def run_recovery_helper(self, frozen, service, web):
         env = dict(os.environ, COMPOSE_PROJECT_NAME=self.options.project,
                    COMPOSE_PROFILES=",".join(self.options.profile), PI_COMPOSE_FILE=str(frozen))
         helper = Path(__file__).resolve().with_name(f"{self.options.action}.sh")
         args = list(self.options.helper_args)
         if self.options.action == "restore":
             require(args and not args[0].startswith("-"), "restore requires an archive path")
-            archive = str(Path(args.pop(0)).resolve())
-            parsed = restore_arguments(args)
-            args = [archive, *parsed]
+            archive_input = Path(args.pop(0)).absolute()
+            archive = str(archive_input.resolve())
+            options = restore_arguments(args)
+            if options.app_volume or options.database_volume:
+                require(archive_input == Path(archive), "paired archive path must be canonical")
+                self.stage_recovery_pair(frozen, service, web, archive, options)
+                return
+            args = [archive, *legacy_restore_flags(options)]
         else:
             args = backup_arguments(args)
         output = command("bash", str(helper), *args, "--app-service", service,
@@ -571,7 +628,12 @@ def restore_arguments(values):
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--secrets-only", action="store_true")
     parser.add_argument("--identity", type=Path)
-    result = parser.parse_args(values)
+    parser.add_argument("--app-volume")
+    parser.add_argument("--database-volume")
+    return parser.parse_args(values)
+
+
+def legacy_restore_flags(result):
     flags = []
     if result.force:
         flags.append("--force")

@@ -153,3 +153,44 @@ teardown() {
   run docker exec "$name" /usr/local/bin/privacyidea_healthcheck.sh
   assert_success
 }
+
+@test "paired app state rejects archive entries that escape or shadow the destination" {
+  require_tool python3
+
+  run python3 - "$ROOT/scripts/managed-pair.py" <<'PY'
+import runpy
+import sys
+import tarfile
+
+pair = runpy.run_path(sys.argv[1])
+index = pair["members_by_path"]
+refusal = pair["PairError"]
+
+
+def directory(name):
+    member = tarfile.TarInfo(name)
+    member.type = tarfile.DIRTYPE
+    return member
+
+
+root = directory(".")
+nested = directory("./keys")
+regular = tarfile.TarInfo("./keys/encfile")
+assert set(index([root, nested, regular])) == {".", "keys", "keys/encfile"}
+
+link = tarfile.TarInfo("./keys")
+link.type = tarfile.SYMTYPE
+link.linkname = "other"
+for invalid in (
+    [root, tarfile.TarInfo("../outside")],
+    [root, link, regular],
+    [root, nested, regular, tarfile.TarInfo("keys/encfile")],
+):
+    try:
+        index(invalid)
+    except refusal:
+        continue
+    raise AssertionError("unsafe app tree accepted")
+PY
+  assert_success
+}
