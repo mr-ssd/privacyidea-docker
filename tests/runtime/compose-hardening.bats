@@ -281,3 +281,141 @@ else:
 PY
   assert_success
 }
+
+@test "upgrade evidence refuses selected checks missing on either path" {
+  require_tool python3
+
+  run python3 - "$ROOT/scripts/managed-compose.py" "$BATS_TEST_TMPDIR" <<'PY'
+from argparse import Namespace
+import json
+from pathlib import Path
+import runpy
+import sys
+
+api = runpy.run_path(sys.argv[1])
+classify = api["classify_verification_evidence"]
+prior = {"hotp": "absent", "historical_audit": "unknown", "new_audit": "absent"}
+target = {"hotp": "available", "historical_audit": "unknown", "new_audit": "available"}
+unselected = classify(prior, target, set())
+assert unselected["hotp"]["rollback"]["status"] == "not-applicable"
+assert unselected["historical_audit"]["upgrade"]["status"] == "unknown-unselected"
+assert unselected["new_audit"]["upgrade"]["status"] == "available-unselected"
+for check in prior:
+    for paths in ((prior, target), (target, prior)):
+        try:
+            classify(*paths, {check})
+        except api["Refusal"] as error:
+            assert f"selected {check}" in str(error)
+        else:
+            raise AssertionError(f"selected {check} unexpectedly accepted")
+
+record = Path(sys.argv[2])
+save = api["save_verification_plan"]
+save.__globals__["private_directory"] = lambda _path: None
+revisions = {"upgrade": "target", "rollback": "prior"}
+state = dict(target, revision="prior", canary_present=True)
+recorded = save(record, "a"*64, revisions, state, state, {"hotp"})
+destination = record / "verification.json"
+assert json.loads(destination.read_bytes()) == recorded
+assert destination.stat().st_mode & 0o777 == 0o600
+try:
+    save(record, "a"*64, revisions, state, state, set())
+except api["Refusal"] as error:
+    assert "already recorded" in str(error)
+else:
+    raise AssertionError("recorded selections could be replaced")
+assert json.loads(destination.read_bytes()) == recorded
+
+
+launcher = api["Launcher"](Namespace(project="fixture", file=[], profile=[]), Path("."))
+launcher.verify_isolated = lambda _model, _service, _database, action: action("verifier")
+globals_ = launcher.verify_migration_path.__globals__
+events = []
+globals_["verify_upgrade_state"] = lambda *_args, **_kwargs: target
+globals_["verify_admin"] = lambda *_args: events.append("login")
+plan = {
+    "revision": {"upgrade": "target", "rollback": "prior"},
+    "prior_without_canary": False,
+    "checks": classify(target, target, {"hotp"}),
+}
+
+
+def credentials():
+    events.append("credential")
+    return "admin", "disposable"
+
+
+def hotp(_container):
+    events.append("hotp")
+    return False
+
+
+for phase in ("upgrade", "rollback"):
+    try:
+        launcher.verify_migration_path({}, "pi", None, "/fixture/config", plan, phase,
+                                       credentials, {"hotp": hotp})
+    except api["Refusal"] as error:
+        assert "selected hotp check failed" in str(error)
+    else:
+        raise AssertionError("failed selected check permitted release")
+    assert events == ["credential", "login", "hotp"]
+    events.clear()
+PY
+  assert_success
+}
+
+@test "a migration attempt keeps startup blocked after a failed verifier" {
+  require_tool python3
+
+  run python3 - "$ROOT/scripts/managed-compose.py" "$BATS_TEST_TMPDIR" <<'PY'
+from argparse import Namespace
+from pathlib import Path
+import runpy
+import sys
+
+api = runpy.run_path(sys.argv[1])
+store = Path(sys.argv[2])
+record = store / "recovery"
+record.mkdir(mode=0o700)
+launcher = api["Launcher"](Namespace(project="fixture", file=[], profile=[]), store)
+events = []
+launcher.drain = lambda: events.append("drain")
+launcher.containers = lambda: [{"Id": "db", "State": {"Health": {"Status": "healthy"}}}]
+launcher.complete_regular_init = lambda _: events.append("regular-init")
+launcher.release_managed_services = lambda *_: events.append("release")
+globals_ = launcher.apply_preflighted_upgrade.__globals__
+globals_["private_directory"] = lambda _path: None
+pending = store / "migration-pending.json"
+
+
+def command(*args, **kwargs):
+    assert args[-5:] == ("run", "--rm", "--no-deps", "pi-init", "upgrade")
+    assert pending.is_file()
+    events.append("migration")
+
+
+def refuse():
+    events.append("verify")
+    raise api["Refusal"]("failed readiness")
+
+
+globals_["command"] = command
+try:
+    launcher.apply_preflighted_upgrade(("compose",), "db", record, refuse, [])
+except api["Refusal"] as error:
+    assert str(error) == "failed readiness"
+else:
+    raise AssertionError("failed verifier was accepted")
+assert events == ["drain", "migration", "regular-init", "verify", "drain"]
+assert pending.is_file()
+for attempt in (launcher.up, lambda: launcher.apply_preflighted_upgrade(("compose",), "db", record, refuse, [])):
+    try:
+        attempt()
+    except api["Refusal"] as error:
+        assert "requires verified paired recovery" in str(error)
+    else:
+        raise AssertionError("an incomplete migration allowed startup or retry")
+assert "release" not in events
+PY
+  assert_success
+}

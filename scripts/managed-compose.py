@@ -183,6 +183,77 @@ def installed_head(image):
     return output
 
 
+EVIDENCE_REASONS = {
+    "hotp": "no enrolled HOTP token",
+    "historical_audit": "no retained nonempty audit signature",
+    "new_audit": "audit signing disabled",
+}
+
+
+def inspect_upgrade_evidence(container, config):
+    probe = Path(__file__).resolve().with_name("managed-evidence.py")
+    output = command("docker", "exec", "-i", container, "python", "-", config,
+                     input_bytes=probe.read_bytes(), stage="read-only upgrade evidence")
+    result = decode(output)
+    require(set(result) == {"revision", "canary_present", *EVIDENCE_REASONS}
+            and re.fullmatch(r"[A-Za-z0-9_]+", result["revision"])
+            and isinstance(result["canary_present"], bool)
+            and all(result[name] in ("available", "absent", "unknown") for name in EVIDENCE_REASONS),
+            "unexpected upgrade evidence")
+    return result
+
+
+def classify_verification_evidence(prior, target, selected):
+    require(set(selected) <= EVIDENCE_REASONS.keys(), "unknown deployment verification check")
+    result = {}
+    for name, reason in EVIDENCE_REASONS.items():
+        paths = {}
+        for phase, evidence in (("rollback", prior), ("upgrade", target)):
+            status = evidence[name]
+            if name in selected:
+                require(status == "available", f"selected {name} check unavailable on {phase}")
+                paths[phase] = {"status": "selected"}
+            elif status == "absent":
+                paths[phase] = {"status": "not-applicable", "reason": reason}
+            else:
+                paths[phase] = {"status": f"{status}-unselected"}
+        result[name] = paths
+    return result
+
+
+def save_verification_plan(record, pair_checksum, revisions, prior, target, selected):
+    """Save choices and observed prerequisites beside the immutable recovery pair."""
+    private_directory(record)
+    require(re.fullmatch(r"[0-9a-f]{64}", pair_checksum), "invalid recovery pair checksum")
+    require(set(revisions) == {"upgrade", "rollback"}
+            and all(re.fullmatch(r"[A-Za-z0-9_]+", revision) for revision in revisions.values()),
+            "invalid pinned migration heads")
+    require(prior["revision"] == target["revision"] == revisions["rollback"],
+            "preflight state does not match the prior package head")
+    require(prior["canary_present"] is True and target["canary_present"] is True,
+            "controlled upgrade requires a retained canary")
+    checks = classify_verification_evidence(prior, target, selected)
+    plan = {
+        "pair_checksum": pair_checksum,
+        "revision": revisions,
+        "prior_without_canary": False,
+        "checks": checks,
+    }
+    destination = record / "verification.json"
+    require(not destination.exists() and not destination.is_symlink(), "verification plan already recorded")
+    with tempfile.NamedTemporaryFile(mode="w", dir=record, encoding="utf-8") as staging:
+        json.dump(plan, staging, allow_nan=False)
+        staging.flush()
+        os.fsync(staging.fileno())
+        os.link(staging.name, destination, follow_symlinks=False)
+    descriptor = os.open(record, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return plan
+
+
 ADMIN_LOGIN = """
 import json
 import ssl
@@ -252,6 +323,26 @@ def verify_admin(container, username, password):
     payload = json.dumps({"username": username, "password": password}).encode()
     command("docker", "exec", "-i", container, "python", "-c", ADMIN_LOGIN, verifier_endpoint(container),
             stage="existing administrator login", input_bytes=payload)
+
+
+def verify_upgrade_state(container, config, expected_revision, *, prior_without_canary=False):
+    evidence = inspect_upgrade_evidence(container, config)
+    require(evidence["revision"] == expected_revision, "verifier schema does not match the selected image")
+    if evidence["canary_present"]:
+        probe = Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin/enckey-canary.py"
+        evidence_source = Path(__file__).resolve().with_name("managed-evidence.py").read_bytes()
+        program = (
+            'evidence = {"__name__": "upgrade_evidence"}\n'
+            f'exec(compile({evidence_source!r}, "managed-evidence.py", "exec"), evidence)\n'
+            'import sys\n'
+            'evidence["inherit_web_environment"](sys.argv.pop(1))\n'
+            f'exec(compile({probe.read_bytes()!r}, "enckey-canary.py", "exec"))\n'
+        )
+        command("docker", "exec", "-i", container, "python", "-", config, "verify",
+                input_bytes=program.encode(), stage="verify retained encryption canary")
+    else:
+        require(prior_without_canary, "required encryption canary is absent")
+    return evidence
 
 
 def roles(model):
@@ -480,7 +571,7 @@ class Launcher:
                 continue
             shutil.rmtree(generation)
 
-    def up(self):
+    def prepare_managed_launch(self):
         self.verify_store(self.containers())
         model = self.model()
         snapshots = validate_model(model, self.options.project)
@@ -540,25 +631,72 @@ class Launcher:
             require(len(expected) == 2 and expected[0] == "pi-db" and actual == expected[1],
                     "running database configuration differs from the selected deployment")
 
+        return model, compose
+
+    def up(self):
+        pending = self.store / "migration-pending.json"
+        require(not pending.exists() and not pending.is_symlink(),
+                "a prior migration requires verified paired recovery")
+        _model, compose = self.prepare_managed_launch()
         self.drain()
         command(*compose, "up", "-d", "--no-deps", "--no-recreate", "pi-db", stage="start database")
         self.wait_service("pi-db", "healthy", 120)
         try:
-            command(*compose, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "pi-init",
-                    stage="start ordinary init")
-            self.wait_service("pi-init", "completed", 180)
-            command(*compose, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "pi",
-                    stage="start web")
-            self.wait_service("pi", "healthy", 120)
-            if "cron" in self.options.profile:
-                command(*compose, *self.profiles, "up", "-d", "--no-deps", "--no-build",
-                        "--force-recreate", "pi-cron", stage="start scheduler")
-            if "tls" in self.options.profile:
-                command(*compose, *self.profiles, "up", "-d", "--no-deps", "--no-build",
-                        "--force-recreate", "caddy", stage="start proxy")
+            self.complete_regular_init(compose)
+            self.release_managed_services(compose, self.options.profile)
         except BaseException:
             self.drain()
             raise
+
+    def apply_preflighted_upgrade(self, compose, database, record, verify, enabled_profiles):
+        """Run the write interval after the caller has verified the drained recovery pair."""
+        pending = self.store / "migration-pending.json"
+        require(not pending.exists() and not pending.is_symlink(),
+                "a prior migration requires verified paired recovery")
+        require(database is not None, "selected database container is unavailable")
+        self.drain()
+        drained_database = [item for item in self.containers() if item["Id"] == database]
+        require(len(drained_database) == 1
+                and drained_database[0]["State"].get("Health", {}).get("Status") == "healthy",
+                "selected database is not healthy")
+        private_directory(record)
+        require(record.parent == self.store, "recovery record is outside the project store")
+        with pending.open("x", encoding="utf-8") as handle:
+            json.dump({"record": record.name}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        descriptor = os.open(self.store, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+            try:
+                command(*compose, "run", "--rm", "--no-deps", "pi-init", "upgrade",
+                        stage="explicit managed schema upgrade")
+                self.complete_regular_init(compose)
+                verify()
+                self.release_managed_services(compose, enabled_profiles)
+                pending.unlink()
+                os.fsync(descriptor)
+            except BaseException:
+                self.drain()
+                raise
+        finally:
+            os.close(descriptor)
+
+    def complete_regular_init(self, compose):
+        command(*compose, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "pi-init",
+                stage="start ordinary init")
+        self.wait_service("pi-init", "completed", 180)
+
+    def release_managed_services(self, compose, enabled_profiles):
+        command(*compose, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "pi",
+                stage="start web")
+        self.wait_service("pi", "healthy", 120)
+        if "cron" in enabled_profiles:
+            command(*compose, "--profile", "cron", "up", "-d", "--no-deps", "--no-build",
+                    "--force-recreate", "pi-cron", stage="start scheduler")
+        if "tls" in enabled_profiles:
+            command(*compose, "--profile", "tls", "up", "-d", "--no-deps", "--no-build",
+                    "--force-recreate", "caddy", stage="start proxy")
 
     def selection(self, model):
         payload = json.dumps(model, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -869,6 +1007,32 @@ class Launcher:
                                         stage="detach verifier database")
                         finally:
                             command("docker", "network", "rm", created_network, stage="remove verifier network")
+
+    def verify_migration_path(self, model, service, database, config, plan, phase,
+                              credential_input, selected_checks):
+        require(phase in ("upgrade", "rollback"), "invalid verification phase")
+        expected = plan["revision"][phase]
+        checks = plan["checks"]
+        require(set(checks) == EVIDENCE_REASONS.keys(), "incomplete recorded verification checks")
+        requested = {name for name, entry in checks.items() if entry[phase]["status"] == "selected"}
+        require(set(selected_checks) == requested, "selected deployment check inputs are incomplete")
+
+        def verify(container):
+            evidence = verify_upgrade_state(
+                container, config, expected,
+                prior_without_canary=phase == "rollback" and plan["prior_without_canary"] is True,
+            )
+            for name in requested:
+                require(evidence[name] == "available", f"selected {name} check became unavailable")
+            username, password = credential_input()
+            try:
+                verify_admin(container, username, password)
+            finally:
+                del password
+            for name in sorted(requested):
+                require(selected_checks[name](container) is True, f"selected {name} check failed")
+
+        self.verify_isolated(model, service, database, verify)
 
     def wait_verifier(self, verifier):
         deadline = time.monotonic() + 120
