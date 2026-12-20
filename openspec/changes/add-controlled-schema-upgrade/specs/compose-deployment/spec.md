@@ -1,0 +1,160 @@
+## ADDED Requirements
+
+### Requirement: Managed startup waits for successful initialization
+The root operator stack SHALL run one-shot init with the selected application image and the effective application target. Init SHALL wait for the bundled database to report healthy when the deployment uses it. Web and cron SHALL require successful init for the selected image and target. Cron SHALL retain its web and database health gates where applicable and Caddy SHALL retain its web health gate.
+
+#### Scenario: Cold managed deployment starts in order
+- **WHEN** the operator starts an empty managed target on SQLite or MariaDB with optional profiles enabled
+- **THEN** the bundled database, where used, is healthy before init begins, init completes before web or cron starts, and cron and Caddy wait for healthy web
+- **AND** cron and Caddy remain opt-in
+
+#### Scenario: Failed init blocks application roles
+- **WHEN** initialization fails or cannot establish readiness for the selected image and target
+- **THEN** managed web and cron remain unstarted, Caddy is not admitted, and diagnostics direct the operator to the failed prerequisite
+
+#### Scenario: Stale init completion is insufficient
+- **WHEN** the selected image or effective application target changes since the last successful init
+- **THEN** managed startup establishes successful initialization for the current image and target before admitting services
+
+### Requirement: Managed bootstrap credentials belong to init
+The operator stack SHALL grant the bootstrap admin credential only to init. Web and cron SHALL receive the runtime credentials needed for their roles.
+
+#### Scenario: Managed secret ownership is rendered
+- **WHEN** the root stack is rendered with or without optional profiles
+- **THEN** only init has the bootstrap admin password grant and corresponding credential input, and app runtime secrets retain valid file grants without plaintext values in Compose
+
+### Requirement: Managed schema upgrades use a controlled operator path
+Ordinary managed startup SHALL refuse pending schema migrations and direct the operator to an explicit upgrade. The documented path SHALL cover draining writers, verifying the matching backup, running init explicitly for the selected image, checking readiness and recovering the prior deployment if verification fails.
+
+#### Scenario: Ordinary startup sees an older schema
+- **WHEN** a selected application image requires migration of an existing managed database
+- **THEN** ordinary startup does not migrate that database or admit the application roles and identifies the controlled upgrade path
+
+#### Scenario: Explicit upgrade succeeds
+- **WHEN** the operator drains writers, verifies a backup of the database and matching application state, and invokes explicit init for the selected image against an older schema
+- **THEN** init applies the required migrations using that image's installed migration directory
+- **AND** the operator can verify database and app readiness, existing admin access and preserved application state before resuming traffic
+
+#### Scenario: Upgrade prerequisites cannot be established
+- **WHEN** the operator cannot verify writer drain, the paired recovery point or the selected image and target
+- **THEN** the procedure stops before schema mutation and identifies what must be resolved
+
+#### Scenario: Failed upgrade keeps traffic closed
+- **WHEN** explicit init fails or post-upgrade checks cannot verify the expected result
+- **THEN** the procedure keeps application traffic closed and directs the operator to either a verified safe retry or restoration of the paired recovery point and prior image
+- **AND** the documented SQLite and MariaDB recovery paths require validation of the recovered deployment before normal service resumes
+
+## MODIFIED Requirements
+
+### Requirement: The scheduler service is part of the operator stack
+The operator Compose stack SHALL offer an opt-in scheduler using the web image, app-state mount, keys, DB settings and secret files. Compose SHALL wait for healthy web and database services before starting cron. Initialization follows "Managed startup waits for successful initialization". Cron SHALL have a stable node identity, a two-minute stop grace, no audit rotation settings and no HTTP probe.
+
+#### Scenario: The cron profile is opt-in
+- **WHEN** an operator starts the operator compose stack without the cron profile
+- **THEN** init runs and the web and database services start and no scheduler container is created
+
+#### Scenario: Scheduler service is defined
+- **WHEN** an operator starts the stack with the cron profile
+- **THEN** a scheduler service from the same image starts with the web role's database settings and secret files
+
+#### Scenario: The scheduler inherits the web role's data and keys
+- **WHEN** the scheduler service starts in the operator stack
+- **THEN** it sees the same app-state content and encryption keys as the web service, including a mount that already holds the web role's data
+
+#### Scenario: The scheduler has a stable node identity and no HTTP probe
+- **WHEN** the operator stack is rendered with the cron profile
+- **THEN** the scheduler has a stable node name a periodic task can target, a node identity distinct from the web role, and the image's HTTP health probe disabled
+
+#### Scenario: The scheduler carries no audit rotation settings
+- **WHEN** the operator stack is rendered with the cron profile
+- **THEN** none of the seven audit rotation environment settings appears on the scheduler service
+
+#### Scenario: Stop grace period
+- **WHEN** the scheduler service stops
+- **THEN** it is given two minutes before the container runtime terminates it
+
+#### Scenario: Database ordering
+- **WHEN** web reports healthy but the database has yet to report healthy
+- **THEN** Compose waits for the database to report healthy before starting the scheduler
+
+#### Scenario: The inherited volume orders container start, not bootstrap
+This legacy scenario title refers to the previous start-order gate.
+- **WHEN** the shared mount is available while initialization or web readiness is pending
+- **THEN** Compose keeps cron stopped until init succeeds and web reports healthy, even when the shared mount is available.
+
+#### Scenario: Cold startup waits for healthy dependencies
+- **WHEN** an operator starts the cron service and its dependencies from an uninitialized operator stack
+- **THEN** Compose starts the scheduler only after both the database and the initialized web service report healthy, and the scheduler passes its own preflight before running tasks
+
+#### Scenario: Warm startup reapplies dependency ordering
+- **WHEN** an operator stops the initialized operator stack, keeps its data, and brings the cron service and its dependencies back up
+- **THEN** Compose waits for both services to report healthy again before starting the scheduler, which can use the retained app state
+
+#### Scenario: Slow initialization can be retried
+- **WHEN** initialization has completed but web exhausts its health retry budget before reporting ready
+- **THEN** Compose reports an unhealthy dependency and leaves the scheduler unstarted
+- **AND** once web reports healthy, rerunning the same startup invocation starts the scheduler if both dependencies are healthy
+- **AND** the operator instructions explain how to check health, wait and retry
+
+#### Scenario: Failed initialization holds the scheduler
+- **WHEN** managed init fails or web fails to become healthy
+- **THEN** the scheduler does not start or run tasks
+- **AND** the operator instructions direct the operator to init logs for initialization errors and to web logs for web errors and to Docker health state for probe output before retrying
+
+#### Scenario: The gate follows the supported web listener
+- **WHEN** the operator starts the cron profile with a supported default or custom HTTP bind or native TLS bind
+- **THEN** Compose waits for a healthy status from the actual web listener before starting cron
+
+#### Scenario: The documented cleanup stops the scheduler
+- **WHEN** an operator runs the repository's documented cleanup target
+- **THEN** the scheduler service is stopped with the web and database services and no scheduler process keeps the data directory locked
+
+#### Scenario: Local run target stays single-service
+- **WHEN** an operator runs the repository's local run target
+- **THEN** only web starts as a long-lived application role after its prerequisites, and the README documents how to start the scheduler service separately
+
+#### Scenario: The documented local scheduler start selects a built image
+- **WHEN** an operator follows the documented local build and scheduler startup sequence from a clean checkout
+- **THEN** Compose uses the image produced by the documented build for init, web and cron and starts cron after init succeeds and the healthy dependencies report ready
+
+### Requirement: The operator stack persists shared application state
+The root operator stack SHALL attach init, web and the opt-in scheduler to one explicitly declared persistent app-state mount. The default SHALL be project-scoped. The deployment SHALL preserve its existing project, service, database and proxy identities.
+
+#### Scenario: Both roles resolve the same actual mount
+- **WHEN** an operator enables the scheduler with the default volume or a deployment override for app state
+- **THEN** init, web and the scheduler have the same effective mount destination and source and each sees the same application state and keys
+
+#### Scenario: Existing deployment identities are preserved
+- **WHEN** an operator renders the root stack with the existing project selection and enables or disables its optional profiles
+- **THEN** the existing project and service identities and database and proxy volume names are preserved
+
+#### Scenario: Fresh deployment initializes persistent state
+- **WHEN** an operator starts a fresh root deployment on SQLite or MariaDB
+- **THEN** web becomes ready with the configured admin, and the new persistent mount holds its bootstrap marker and keys and, on SQLite, its database
+
+#### Scenario: Container replacement preserves existing app state
+- **WHEN** an operator stops and starts, brings down and back up without requesting volume removal, or forcibly recreates an initialized root deployment on SQLite or MariaDB
+- **THEN** the services reuse the selected app-state source with the original marker and keys, the existing admin can log in, the same enrolled HOTP token accepts the next valid code, and the original and newly signed audit entries verify against the retained signing state
+
+### Requirement: Legacy application state migration is documented
+The deployment documentation SHALL provide a migration and rollback procedure for legacy anonymous mounts and operator bind mounts. The procedure SHALL preserve the source and matching database recovery point through verification and preserve the runtime ownership and permissions of the migrated state.
+
+#### Scenario: Operator identifies and transfers the actual legacy mount
+- **WHEN** an operator prepares to replace a legacy root deployment using an anonymous volume or a bind mount
+- **THEN** the procedure identifies the actual source before container removal, drains all application writers before switching mounts, maps the recorded source or a verified offline copy to init, web and any scheduler, and verifies the effective sources match and the expected state is present before resuming normal operation
+
+#### Scenario: Operator reattaches a legacy source directly
+- **WHEN** the operator chooses direct reattachment of a verified legacy source
+- **THEN** the procedure attaches that source to init, web and any scheduler without copying data
+
+#### Scenario: Operator copies to an empty destination offline
+- **WHEN** the operator chooses to copy app state offline
+- **THEN** before copying the procedure verifies that the destination is distinct from the source, empty and under the operator's exclusive control, and mounts the source read-only for the copy
+
+#### Scenario: Operator stops when the source or copy destination cannot be verified
+- **WHEN** the source or its matching database is uncertain, or the destination for an offline copy is populated, inaccessible or cannot be verified as distinct, empty and exclusively controlled
+- **THEN** the procedure directs the operator to stop before copying or starting any application writer, leaving both trees intact without clearing or merging files
+
+#### Scenario: Operator retains the original state through verification
+- **WHEN** the operator validates the migrated SQLite or MariaDB deployment or needs to reverse a failed cutover
+- **THEN** the procedure retains the old app mount and matching database recovery point, checks the keys, marker, admin, an enrolled token and signed audit history on the migrated deployment, and describes how to reconnect the recorded source and matching database with the previous deployment configuration
