@@ -9,6 +9,37 @@ Commands use the shipped stack: web service `pi`, scheduler `pi-cron`, database
 
 ## 1. Select the deployment
 
+Managed deployments use the launcher with the same project, ordered files and
+profiles as startup. The launcher verifies the retained Compose selection and
+passes its canonical file to the helpers. Drain the project first. The stop
+action covers proxy, scheduler, web and regular init, leaving the database
+available for a dump. An active one-off initializer must finish or be stopped
+by its exact container ID.
+
+```bash
+scripts/managed-compose.sh -p privacyidea -f docker-compose.yml --profile cron stop
+scripts/managed-compose.sh -p privacyidea -f docker-compose.yml --profile cron backup
+```
+
+For a paired capture, add `--capture-pair /private/recovery/point` to backup.
+The parent must already be operator-owned with mode `0700`, and the point must
+be new. Stage an existing pair into new volumes as follows:
+
+```bash
+scripts/managed-compose.sh -p privacyidea -f docker-compose.yml --profile cron \
+  restore /private/recovery/point/format-1.tar.gz --app-volume privacyidea_recovered
+```
+
+On MariaDB, also supply `--database-volume privacyidea_recovered_db` to import
+the dump on an isolated server. Staging checks the exact tree and the expected
+schema revision. It leaves the original volumes intact and does not attach the
+new volumes or release traffic.
+
+### Standalone helper selection
+
+The following settings apply when invoking `scripts/backup.sh` and
+`scripts/restore.sh` directly for a standalone deployment.
+
 | Setting | Use |
 | :-- | :-- |
 | `PI_COMPOSE_FILE` | The compose file the containers were created from. Default `docker-compose.yml`. |
@@ -16,7 +47,7 @@ Commands use the shipped stack: web service `pi`, scheduler `pi-cron`, database
 | `--app-service <service>` | Backup and restore. The web service, when the stack defines several. A scheduler is never accepted. |
 | `--db-service <service>` | Backup of an external database only. The service that runs the dump client, when no service is named like `PI_DB_HOST`. |
 
-Pass selectors through `ARGS`, for example `make backup ARGS="--app-service pi"`.
+Pass selectors directly, for example `bash scripts/backup.sh --app-service pi`.
 
 The helpers read one compose file and do not pick up `compose.override.yaml`. If
 an override changes the data mount, the secrets or the services, merge the files
@@ -24,7 +55,7 @@ first and select the result:
 
 ```bash
 docker compose -f docker-compose.yml -f compose.override.yaml config > /private/path/merged.yml
-PI_COMPOSE_FILE=/private/path/merged.yml make backup
+PI_COMPOSE_FILE=/private/path/merged.yml bash scripts/backup.sh
 ```
 
 The merged file contains every interpolated value, so keep it private and outside

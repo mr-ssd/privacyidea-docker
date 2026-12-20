@@ -683,7 +683,7 @@ def main():
         signal.signal(signal.SIGINT, interrupted)
         require(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", options.project), "invalid project name")
         require(not any(os.environ.get(key) for key in
-                        ("COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES")),
+                        ("COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES", "PI_COMPOSE_FILE")),
                 "implicit Compose selection is unsupported")
         options.file = [str(Path(file).absolute()) for file in options.file]
         for file in options.file:
