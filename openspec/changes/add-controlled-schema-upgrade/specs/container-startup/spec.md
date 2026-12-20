@@ -33,6 +33,11 @@ Managed init SHALL distinguish empty, current, older, unreachable and incomplete
 - **THEN** it starts its runtime role without creating tables, generating keys, creating the bootstrap admin, migrating the schema or writing the canary
 - **AND** web keeps its readiness, hook and direct Tini process handoff contracts
 
+#### Scenario: Managed init accepts only its supported invocation
+- **WHEN** the container is selected with `PI_MANAGED_ROLE=init`
+- **THEN** no argument selects ordinary init and the sole argument `upgrade` selects explicit upgrade
+- **AND** unknown or conflicting roles, other arguments to init, and upgrade on another role are refused before setup
+
 ## MODIFIED Requirements
 
 ### Requirement: Bootstrap runs once per data directory
@@ -132,6 +137,10 @@ On every start of the web role the entrypoint SHALL select the mount directory, 
 #### Scenario: A failing hook aborts startup
 - **WHEN** a hook returns a non-zero status or calls `exit`
 - **THEN** container startup stops instead of serving privacyIDEA
+
+#### Scenario: A managed init hook exits before returning
+- **WHEN** either managed init hook phase exits before returning normally, including with `exit 0`
+- **THEN** init exits nonzero before setup, leaves persistent state unchanged and keeps dependent services blocked
 
 #### Scenario: Mount directory selection
 - **WHEN** `/etc/privacyidea/mount` exists

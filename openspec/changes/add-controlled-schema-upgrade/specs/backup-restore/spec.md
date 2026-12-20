@@ -1,7 +1,24 @@
+## ADDED Requirements
+
+### Requirement: Controlled upgrade recovery restores an exact offline app tree
+The upgrade recovery path SHALL capture a verified full app tree in the same drained interval as its paired database recovery point. It SHALL restore the tree into a distinct empty destination and verify exact contents and metadata before attachment. Legacy format-1 archives SHALL remain supported.
+
+#### Scenario: Paired capture includes optional files and sidecars
+- **WHEN** the drained deployment is backed up for a controlled SQLite or MariaDB upgrade
+- **THEN** the recovery point binds the complete app tree, including hidden entries and any SQLite sidecars, to the correct database and prior deployment
+
+#### Scenario: Clean destination restores the exact recorded tree
+- **WHEN** paired recovery restores into a distinct empty volume or directory
+- **THEN** the result matches the saved inventory, contents, ownership, permissions and link targets before attachment, including absence of files missing from the saved tree
+
+#### Scenario: Destination is nonempty or cannot be established as distinct
+- **WHEN** the destination is nonempty, its identity is ambiguous, or it is the failed source
+- **THEN** recovery refuses before copying and preserves both sources
+
 ## MODIFIED Requirements
 
 ### Requirement: Recovery resolves the intended application
-Backup and restore SHALL accept an explicit web service in the selected deployment. Init and scheduler services SHALL be ineligible for web selection. Without a selection, each helper SHALL require one eligible web service with a supported database vendor. Backup and full restore SHALL require exactly one corresponding application container.
+Backup and restore SHALL accept an explicit web service in the selected deployment. Init identified by `PI_MANAGED_ROLE=init` and scheduler services SHALL be ineligible for web selection. Without a selection, each helper SHALL require one eligible web service with a supported database vendor. Backup and full restore SHALL require exactly one corresponding application container.
 
 #### Scenario: One eligible web service resolves without an override
 - **WHEN** the selected deployment has one web service with a supported database vendor and also declares init, a scheduler or both

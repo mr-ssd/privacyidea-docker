@@ -1,15 +1,24 @@
 ## ADDED Requirements
 
 ### Requirement: All application roles use consistent effective configuration
-Managed init, web and scheduler SHALL use the same effective database selection, key paths and runtime secret resolution rules. The web and scheduler SHALL use only the runtime secrets applicable to their roles.
+The host launcher SHALL validate one deployment-wide reference for managed init, web and cron before invoking a writer. Each role SHALL receive the reference read-only and check its effective configuration against it before use. The web and scheduler SHALL use only the runtime secrets applicable to their roles.
 
 #### Scenario: Managed roles agree on the database and key identity
 - **WHEN** managed startup uses a configured database URI, component variables, mounted configuration or key-path overrides
 - **THEN** init, web and any enabled scheduler resolve the same effective database and key identity, or startup refuses the inconsistent inputs before the wrong target is used
 
+#### Scenario: One role diverges from the shared deployment
+- **WHEN** a role differs in database identity, runtime secret source, immutable image, app-state attachment or effective mounted configuration, including after hooks
+- **THEN** the launcher refuses before writes even if individual roles would accept their own inputs
+
+#### Scenario: Bare managed startup lacks a validated reference
+- **WHEN** a managed role starts without the launcher's validated reference
+- **THEN** startup refuses before writes and directs the operator to managed startup
+
 #### Scenario: File secrets retain precedence and refusal rules
 - **WHEN** a runtime credential is supplied through its file companion
 - **THEN** each consuming role applies the existing file-resolution rules, including conflicts and missing required inputs, without exposing the credential in diagnostics
+- **AND** raw operator-visible diagnostics exclude credentials and connection strings from configuration and child-command failures
 
 ## MODIFIED Requirements
 

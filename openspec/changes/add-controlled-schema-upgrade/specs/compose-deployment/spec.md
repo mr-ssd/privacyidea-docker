@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Managed startup waits for successful initialization
-The root operator stack SHALL run one-shot init with the selected application image and the effective application target. Init SHALL wait for the bundled database to report healthy when the deployment uses it. Web and cron SHALL require successful init for the selected image and target. Cron SHALL retain its web and database health gates where applicable and Caddy SHALL retain its web health gate.
+The root operator stack SHALL require successful regular init for the validated image and target before admitting web and cron. Init SHALL wait for a healthy bundled database when used. Cron SHALL retain its applicable web and database health gates. Caddy SHALL retain its web health gate. Init SHALL use `restart: "no"`, `healthcheck: {disable: true}`, and `stop_grace_period: 2m`.
 
 #### Scenario: Cold managed deployment starts in order
 - **WHEN** the operator starts an empty managed target on SQLite or MariaDB with optional profiles enabled
@@ -15,6 +15,11 @@ The root operator stack SHALL run one-shot init with the selected application im
 #### Scenario: Stale init completion is insufficient
 - **WHEN** the selected image or effective application target changes since the last successful init
 - **THEN** managed startup establishes successful initialization for the current image and target before admitting services
+- **AND** a successful one-off upgrade cannot stand in for regular init completion
+
+#### Scenario: Init is stopped while a child is active
+- **WHEN** init receives SIGTERM during a managed child operation
+- **THEN** it stops dispatch, signals and reaps the active child group before releasing its exclusions, exits nonzero and publishes no completion
 
 ### Requirement: Managed bootstrap credentials belong to init
 The operator stack SHALL grant the bootstrap admin credential only to init. Web and cron SHALL receive the runtime credentials needed for their roles.
@@ -32,8 +37,8 @@ Ordinary managed startup SHALL refuse pending schema migrations and direct the o
 
 #### Scenario: Explicit upgrade succeeds
 - **WHEN** the operator drains writers, verifies a backup of the database and matching application state, and invokes explicit init for the selected image against an older schema
-- **THEN** init applies the required migrations using that image's installed migration directory
-- **AND** the operator can verify database and app readiness, existing admin access and preserved application state before resuming traffic
+- **THEN** `docker compose run --rm --no-deps pi-init upgrade` applies required migrations from that image's installed migration directory within the validated procedure
+- **AND** regular init for the same reference must succeed before a named one-off verifier checks readiness and retained state without published ports or reachable ingress
 
 #### Scenario: Upgrade prerequisites cannot be established
 - **WHEN** the operator cannot verify writer drain, the paired recovery point or the selected image and target
@@ -41,8 +46,9 @@ Ordinary managed startup SHALL refuse pending schema migrations and direct the o
 
 #### Scenario: Failed upgrade keeps traffic closed
 - **WHEN** explicit init fails or post-upgrade checks cannot verify the expected result
-- **THEN** the procedure keeps application traffic closed and directs the operator to either a verified safe retry or restoration of the paired recovery point and prior image
-- **AND** the documented SQLite and MariaDB recovery paths require validation of the recovered deployment before normal service resumes
+- **THEN** the procedure keeps traffic closed and requires paired restoration after possible writes
+- **AND** the verified full app tree is restored into a distinct empty destination, with the corresponding database restored as required for the engine
+- **AND** the recovered sources are attached to the saved prior Compose definition using its original image, configuration and grants, and validated before normal service resumes
 
 ## MODIFIED Requirements
 
@@ -107,7 +113,7 @@ This legacy scenario title refers to the previous start-order gate.
 
 #### Scenario: The documented cleanup stops the scheduler
 - **WHEN** an operator runs the repository's documented cleanup target
-- **THEN** the scheduler service is stopped with the web and database services and no scheduler process keeps the data directory locked
+- **THEN** web, cron and regular init are stopped along with any active proxy, and the operator is directed to detect and drain surviving one-offs by container ID
 
 #### Scenario: Local run target stays single-service
 - **WHEN** an operator runs the repository's local run target
