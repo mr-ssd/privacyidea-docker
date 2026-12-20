@@ -239,8 +239,9 @@ for host in sys.argv[3:]:
 
 
 def verifier_endpoint(container):
-    output = command("docker", "exec", container, "/usr/local/bin/privacyidea_healthcheck.sh",
-                     stage="isolated web readiness").decode().strip()
+    probe = Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin/privacyidea_healthcheck.sh"
+    output = command("docker", "exec", "-i", container, "/bin/bash", "-s",
+                     input_bytes=probe.read_bytes(), stage="isolated web readiness").decode().strip()
     ready = re.fullmatch(r"\[healthcheck\] (https?://127\.0\.0\.1:(\d+))/healthz/readyz is ready", output)
     require(ready and 1 <= int(ready[2]) <= 65535, "could not identify the isolated readiness endpoint")
     return ready[1]
@@ -875,9 +876,10 @@ class Launcher:
             state = decode(command("docker", "inspect", "--format", "{{json .State}}", verifier,
                                    stage="inspect verifier readiness"))
             require(state["Running"], "isolated verifier stopped before readiness")
-            if state.get("Health", {}).get("Status") == "healthy":
+            try:
                 return verifier_endpoint(verifier)
-            time.sleep(1)
+            except Refusal:
+                time.sleep(1)
         raise Refusal("isolated verifier did not become ready before the deadline")
 
     def wait_service(self, service, expected, seconds):
