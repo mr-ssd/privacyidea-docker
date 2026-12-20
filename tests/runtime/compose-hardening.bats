@@ -158,9 +158,12 @@ teardown() {
   require_tool python3
 
   run python3 - "$ROOT/scripts/managed-pair.py" <<'PY'
+import hashlib
+from pathlib import Path
 import runpy
 import sys
 import tarfile
+import tempfile
 
 pair = runpy.run_path(sys.argv[1])
 index = pair["members_by_path"]
@@ -191,6 +194,26 @@ for invalid in (
     except refusal:
         continue
     raise AssertionError("unsafe app tree accepted")
+
+with tempfile.TemporaryDirectory() as scratch:
+    source = Path(scratch) / "pair"
+    target = Path(scratch) / "snapshot"
+    source.mkdir()
+    target.mkdir()
+    lines = []
+    for name in sorted(pair["PAIR_FILES"]):
+        payload = b"{}" if name == "deployment.json" else name.encode()
+        (source / name).write_bytes(payload)
+        lines.append(hashlib.sha256(payload).hexdigest() + "  " + name)
+    (source / "PAIR.SHA256").write_text("\n".join(lines) + "\n", encoding="ascii")
+    assert pair["snapshot"](source, target) == {}
+    (source / "app-tree.tar").write_bytes(b"changed")
+    try:
+        pair["snapshot"](source, target)
+    except refusal as error:
+        assert "checksum mismatch" in str(error)
+    else:
+        raise AssertionError("changed app tree accepted")
 PY
   assert_success
 }
