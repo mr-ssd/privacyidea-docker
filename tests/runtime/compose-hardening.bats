@@ -456,8 +456,13 @@ else:
 assert events == ["drain", "restore", "verify", "drain"]
 assert pending.is_file()
 events.clear()
+def approve(plan):
+    assert plan is recorded_plan
+    events.append("verify")
+
+
 launcher.apply_preflighted_rollback(record, lambda: events.append("restore"),
-                                   lambda plan: events.append("verify") if plan is recorded_plan else sys.exit(1), lambda: events.append("replay"))
+                                   approve, lambda: events.append("replay"))
 assert events == ["drain", "restore", "verify", "replay"]
 assert not pending.exists()
 PY
