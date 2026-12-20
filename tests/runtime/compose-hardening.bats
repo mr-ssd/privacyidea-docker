@@ -320,9 +320,11 @@ files = {"app-tree.tar": b"tree", "format-1.tar.gz": b"archive",
 lines = []
 for name, content in files.items():
     (pair / name).write_bytes(content)
+    (pair / name).chmod(0o600)
     lines.append(f"{hashlib.sha256(content).hexdigest()}  {name}\n")
 inventory = "".join(lines).encode()
 (pair / "PAIR.SHA256").write_bytes(inventory)
+(pair / "PAIR.SHA256").chmod(0o600)
 checksum = hashlib.sha256(inventory).hexdigest()
 save = api["save_verification_plan"]
 save.__globals__["private_directory"] = lambda _path: None

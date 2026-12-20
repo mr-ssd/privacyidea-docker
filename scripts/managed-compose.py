@@ -673,6 +673,10 @@ class Launcher:
         pair = record / "pair"
         private_directory(pair)
         module = runpy.run_path(str(Path(__file__).resolve().with_name("managed-pair.py")))
+        for name in module["PAIR_FILES"] | {"PAIR.SHA256"}:
+            info = owned_path(pair / name)
+            require(info.st_uid == os.getuid() and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600, "recovery pair member is not private")
         try:
             metadata = module["verified_inventory"](pair)
             require(metadata["project"] == self.options.project
