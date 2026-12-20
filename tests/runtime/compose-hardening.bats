@@ -98,3 +98,58 @@ run_image_bundle() {
   assert_failure 1
   assert_output --partial "docker compose is not available"
 }
+
+teardown() {
+  if [ -n "${managed_fixture_name:-}" ]; then
+    docker rm -f "$managed_fixture_name" >/dev/null 2>&1 || true
+    docker volume rm "$managed_fixture_name" >/dev/null 2>&1 || true
+  fi
+}
+
+@test "managed SQLite init publishes a reusable generation and admits web" {
+  require_tool docker
+  require_tool jq
+  require_image "$IMAGE_REF"
+
+  local name="pi-managed-test-${BASHPID}-$BATS_TEST_NUMBER"
+  local reference="$BATS_TEST_TMPDIR/reference.json"
+  docker volume create "$name" >/dev/null
+  managed_fixture_name="$name"
+  local config=(
+    -e PI_DB_VENDOR=sqlite -e PI_SECRET_KEY=fixture -e PI_PEPPER=fixture
+    -e GUNICORN_WEB_CONCURRENCY=1
+  )
+  docker run --rm --read-only --network none --tmpfs /tmp:mode=1777 \
+    "${config[@]}" -e PI_MANAGED_ROLE=init -v "$name:/data/privacyidea:ro" \
+    "$IMAGE_REF" --resolve-only init |
+    jq -e '{generation:"fixture", identity}' > "$reference"
+  chmod 0444 "$reference"
+
+  local runtime=(
+    "${config[@]}" -e PI_MANAGED_GENERATION=fixture
+    -v "$name:/data/privacyidea"
+    -v "$reference:/run/pi-managed/reference.json:ro"
+  )
+  local attempt
+  for attempt in first repeat; do
+    run docker run --rm "${runtime[@]}" -e PI_MANAGED_ROLE=init \
+      -e PI_ADMIN_USER=admin -e PI_ADMIN_PASSWORD=disposable-admin "$IMAGE_REF"
+    assert_success
+  done
+
+  run docker run --rm "${runtime[@]}" -e PI_MANAGED_ROLE=web \
+    -e PI_MANAGED_GENERATION=stale "$IMAGE_REF"
+  assert_failure 1
+  assert_output --partial "validated deployment reference required"
+
+  docker run -d --name "$name" "${runtime[@]}" -e PI_MANAGED_ROLE=web "$IMAGE_REF" >/dev/null
+  local tick
+  for tick in {1..30}; do
+    if docker exec "$name" /usr/local/bin/privacyidea_healthcheck.sh >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+  run docker exec "$name" /usr/local/bin/privacyidea_healthcheck.sh
+  assert_success
+}

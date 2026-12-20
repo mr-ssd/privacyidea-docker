@@ -1,3 +1,15 @@
+x-pi-runtime-environment: &pi-runtime-environment
+  PI_DB_VENDOR: mariadb
+  PI_DB_NAME: privacyidea
+  PI_DB_HOST: pi-db
+  PI_DB_USER: privacyidea
+  PI_DB_PASSWORD_FILE: /run/secrets/pi_db_password
+  PI_SECRET_KEY_FILE: /run/secrets/pi_secret_key
+  PI_PEPPER_FILE: /run/secrets/pi_pepper
+  PI_PAGE_TITLE: pivacyIDEA
+  PI_SUPERUSER_REALM: administrator,api
+  PI_BASE_URL: ${PI_BASE_URL:-http://localhost:8080}
+
 services:
   pi-db:
     image: mariadb:10.11
@@ -25,6 +37,32 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+  pi-init:
+    build: .
+    image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
+    environment:
+      <<: *pi-runtime-environment
+      PI_MANAGED_ROLE: init
+      PI_ADMIN_USER: admin
+      PI_ADMIN_PASSWORD_FILE: /run/secrets/pi_admin_password
+    volumes:
+      - pi_app_data:/data/privacyidea
+    secrets:
+      - pi_db_password
+      - pi_secret_key
+      - pi_pepper
+      - pi_admin_password
+    depends_on:
+      pi-db:
+        condition: service_healthy
+    cap_drop:
+      - "ALL"
+    security_opt:
+      - "no-new-privileges:true"
+    restart: "no"
+    healthcheck:
+      disable: true
+    stop_grace_period: 2m
   pi:
     build: .
     image: ${PRIVACYIDEA_IMAGE:-privacyidea:dev}
@@ -34,27 +72,17 @@ services:
       - default
       - tls_proxy
     environment:
-      - PI_DB_VENDOR=mariadb
-      - PI_DB_NAME=privacyidea
-      - PI_DB_HOST=pi-db
-      - PI_DB_USER=privacyidea
-      - PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password
-      - PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key
-      - PI_PEPPER_FILE=/run/secrets/pi_pepper
-      - PI_ADMIN_USER=admin
-      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
-      - PI_PAGE_TITLE=pivacyIDEA
-      - PI_SUPERUSER_REALM=administrator,api
-      - PI_BASE_URL=${PI_BASE_URL:-http://localhost:8080}
-      - PI_CRON_AUDIT_ROTATE
-      - PI_CRON_AUDIT_HOUR
-      - PI_CRON_AUDIT_INTERVAL
-      - PI_CRON_AUDIT_AGE
-      - PI_CRON_AUDIT_HIGHWATERMARK
-      - PI_CRON_AUDIT_LOWWATERMARK
-      - PI_CRON_AUDIT_CHUNKSIZE
+      <<: *pi-runtime-environment
+      PI_MANAGED_ROLE: web
+      PI_CRON_AUDIT_ROTATE:
+      PI_CRON_AUDIT_HOUR:
+      PI_CRON_AUDIT_INTERVAL:
+      PI_CRON_AUDIT_AGE:
+      PI_CRON_AUDIT_HIGHWATERMARK:
+      PI_CRON_AUDIT_LOWWATERMARK:
+      PI_CRON_AUDIT_CHUNKSIZE:
     # Keys, bootstrap marker, locks and the SQLite database. pi-cron mounts the
-    # same volume: an override of /data/privacyidea must name both services.
+    # same volume: an override of /data/privacyidea must name all three roles.
     # Deployments that predate this volume: see docs/app-state-migration.md.
     volumes:
       - pi_app_data:/data/privacyidea
@@ -63,8 +91,9 @@ services:
       - pi_db_password
       - pi_secret_key
       - pi_pepper
-      - pi_admin_password
     depends_on:
+      pi-init:
+        condition: service_completed_successfully
       pi-db:
         condition: service_healthy
     cap_drop:
@@ -94,29 +123,20 @@ services:
     # "pi-cron" in the web UI runs here.
     hostname: pi-cron
     environment:
-      - PI_CRON_MODE=true
-      - PI_NODE_UUID=c2b7a0e4-6f1d-4a6e-9f0b-2f3c4d5e6a7b
-      - PI_DB_VENDOR=mariadb
-      - PI_DB_NAME=privacyidea
-      - PI_DB_HOST=pi-db
-      - PI_DB_USER=privacyidea
-      - PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password
-      - PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key
-      - PI_PEPPER_FILE=/run/secrets/pi_pepper
-      - PI_ADMIN_USER=admin
-      - PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password
-      - PI_PAGE_TITLE=pivacyIDEA
-      - PI_SUPERUSER_REALM=administrator,api
-      - PI_BASE_URL=${PI_BASE_URL:-http://localhost:8080}
+      <<: *pi-runtime-environment
+      PI_MANAGED_ROLE: cron
+      PI_CRON_MODE: "true"
+      PI_NODE_UUID: c2b7a0e4-6f1d-4a6e-9f0b-2f3c4d5e6a7b
     secrets:
       - pi_db_password
       - pi_secret_key
       - pi_pepper
-      - pi_admin_password
     volumes:
       - pi_app_data:/data/privacyidea
     stop_grace_period: 2m
     depends_on:
+      pi-init:
+        condition: service_completed_successfully
       pi:
         condition: service_healthy
       pi-db:

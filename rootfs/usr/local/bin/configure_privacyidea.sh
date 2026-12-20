@@ -86,7 +86,7 @@ function generate_pi_config {
                     echo "[ERROR] PI_DATA_DIR ($PI_DATA_DIR) does not exist or is not a directory."
                     exit 1
                 fi
-                if [ ! -w "$PI_DATA_DIR" ]; then
+                if [ "${1:-}" != "probe" ] && [ ! -w "$PI_DATA_DIR" ]; then
                     echo "[ERROR] PI_DATA_DIR ($PI_DATA_DIR) is not writable."
                     exit 1
                 fi
@@ -117,6 +117,9 @@ function generate_pi_config {
         mv "${PI_CFG_DIR}/${PI_CFG_FILE}.tmp" "${PI_CFG_DIR}/${PI_CFG_FILE}"
     fi
     
+}
+
+function configure_privacyidea_logging {
     # Normalize PI_LOGLEVEL to a valid logging level name before editing the
     # YAML; an unset or arbitrary value would corrupt the sed replacement.
     case "${PI_LOGLEVEL:-INFO}" in
@@ -324,7 +327,10 @@ function render_privacyidea_config {
     require_secret_value PI_SECRET_KEY
     require_secret_value PI_PEPPER
 
-    generate_pi_config
+    generate_pi_config "${1:-}"
+    if [ "${1:-}" != "probe" ]; then
+        configure_privacyidea_logging
+    fi
 }
 
 function configure_privacyidea {
@@ -335,7 +341,9 @@ function configure_privacyidea {
 # The scheduler role sources this file with the internal render-only switch, so
 # it gets the same secret resolution and template render without the bootstrap
 # steps above. Every other caller keeps the web role's behaviour unchanged.
-if [ "${_PRIVACYIDEA_RENDER_ONLY:-}" = "true" ] && [ "${PI_CRON_MODE:-}" = "true" ]; then
+if [ "${1:-}" = "--managed-render-functions" ]; then
+    return
+elif [ "${_PRIVACYIDEA_RENDER_ONLY:-}" = "true" ] && [ "${PI_CRON_MODE:-}" = "true" ]; then
     render_privacyidea_config
 else
     configure_privacyidea

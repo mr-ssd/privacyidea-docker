@@ -39,7 +39,104 @@ function run_cron_role {
     exec /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py
 }
 
+# Managed configuration probes run separately from the long-lived roles.
+managed_refuse() {
+    printf '%s\n' "[privacyIDEA] Managed startup refused: $1" >&2
+    exit 1
+}
+
+managed_role_valid() {
+    case "${PI_MANAGED_ROLE:-}:${PI_CRON_MODE:-}" in
+        init:|init:false|web:|web:false|cron:true) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+managed_probe_context() {
+    local interface
+    awk '$5 == "/" && $6 ~ /(^|,)ro(,|$)/ { found = 1 } END { exit !found }' /proc/self/mountinfo ||
+        return 1
+    for interface in /sys/class/net/*; do
+        [ "${interface##*/}" = lo ] || return 1
+    done
+}
+
+managed_render() {
+    local mode="$1" scratch child_status
+    umask 077
+    scratch=$(mktemp -d /tmp/pi-managed-config.XXXXXX) ||
+        managed_refuse "could not allocate private configuration scratch"
+
+    # Keep errexit active inside the child. An early hook exit, including
+    # exit 0, cannot publish the completed result.
+    set +e
+    (
+        set -e
+        if [ -d /etc/privacyidea/mount ]; then
+            export PI_MOUNT_DIR=/etc/privacyidea/mount
+        else
+            export PI_MOUNT_DIR=/mnt/privacyidea
+        fi
+        if [ "$PI_MANAGED_ROLE" != cron ]; then
+            execute_scripts /usr/local/privacyidea/scripts/pre-configure
+            execute_scripts /usr/local/privacyidea/scripts/pre-startup
+            execute_scripts "$PI_MOUNT_DIR/scripts"
+        fi
+        export PI_CFG_DIR="$scratch" PI_CFG_FILE=pi.cfg
+        source /usr/local/bin/configure_privacyidea.sh --managed-render-functions
+        render_privacyidea_config probe
+        export PRIVACYIDEA_CONFIGFILE="${PRIVACYIDEA_CONFIGFILE:-$scratch/pi.cfg}"
+        /opt/privacyidea/bin/python -B /usr/local/bin/privacyidea-managed-config.py \
+            "$mode" "$PRIVACYIDEA_CONFIGFILE" > "$scratch/result.tmp"
+        if [ "$mode" = admit ]; then
+            while IFS= read -r name; do
+                printf 'export %s=%q\n' "$name" "${!name}"
+            done < <(compgen -e) > "$scratch/result.tmp"
+        fi
+        mv "$scratch/result.tmp" "$scratch/result"
+    ) > /dev/null 2>&1
+    child_status=$?
+    set -e
+    if [ "$child_status" -ne 0 ] || [ ! -s "$scratch/result" ]; then
+        rm -rf -- "$scratch"
+        managed_refuse "configuration resolution or deployment admission did not complete"
+    fi
+
+    if [ "$mode" = probe ]; then
+        cat "$scratch/result"
+        rm -rf -- "$scratch"
+    else
+        # Bash generated this private file with quoted exports. It contains the
+        # environment of the same render that passed admission.
+        source "$scratch/result"
+        rm -f -- "$scratch/result"
+    fi
+}
+
 function main {
+    if [ "${1:-}" = --resolve-only ]; then
+        managed_role_valid && [ "$#" -eq 2 ] && [ "$2" = "$PI_MANAGED_ROLE" ] ||
+            managed_refuse "invalid configuration probe role or arguments"
+        managed_probe_context ||
+            managed_refuse "configuration probe requires a read-only, isolated container"
+        managed_render probe
+        return
+    fi
+    if [ "${PI_MANAGED_ROLE+x}" ]; then
+        managed_role_valid || managed_refuse "invalid role or cron flag"
+        case "$PI_MANAGED_ROLE:$#:${1:-}" in
+            init:0:|init:1:upgrade|web:0:|cron:0:) ;;
+            *) managed_refuse "invalid arguments for role" ;;
+        esac
+        /opt/privacyidea/bin/python -B /usr/local/bin/privacyidea-managed-config.py reference >/dev/null 2>&1 ||
+            managed_refuse "validated deployment reference required"
+        managed_render admit
+        case "$PI_MANAGED_ROLE" in
+            init) exec /opt/privacyidea/bin/python /usr/local/bin/privacyidea-init.py "$@" ;;
+            cron) exec /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py ;;
+            web) run_web_server ;;
+        esac
+    fi
     # Role selection happens before the mount directory and the hooks: only the
     # exact string "true" selects the scheduler; unset or any other value keeps
     # the existing web path below.
@@ -70,7 +167,7 @@ function main {
 
     # Configure and start PrivacyIDEA.
     # Source configure_privacyidea.sh which sets up config, DB, keys, and admin.
-    . configure_privacyidea.sh
+    . configure_privacyidea.sh standalone
 
     # Record the encryption-key canary when it is absent, then verify that the
     # configured key still matches the database. Both statuses are captured
@@ -100,6 +197,19 @@ function main {
     echo "[PrivacyIDEA] Starting privacyIDEA. To stop the container with CTRL-C, run this container with the option \"-it\"."
     echo ""
 
+    export PRIVACYIDEA_CONFIGFILE="$PI_CFG_DIR/$PI_CFG_FILE"
+    run_web_server
+}
+
+run_web_server() {
+    local factory
+    factory=$(/opt/privacyidea/bin/python - <<'PYFACTORY'
+import os
+
+path = repr(os.environ["PRIVACYIDEA_CONFIGFILE"])
+print(f"privacyidea.app:create_app(config_name='production', config_file={path})")
+PYFACTORY
+    )
     # After configure_privacyidea.sh returns, we exec into gunicorn.
     # This replaces the shell with gunicorn as a direct child of tini (PID 1),
     # so Docker's SIGTERM is received directly by gunicorn, enabling graceful shutdown.
@@ -110,13 +220,13 @@ function main {
             --keyfile=/etc/privacyidea/server.key \
             --bind "${TLS_BIND}" \
             -c /opt/privacyidea/gunicorn_conf.py \
-            "privacyidea.app:create_app(config_name='production', config_file='$PI_CFG_DIR/$PI_CFG_FILE')"
+            "$factory"
     else
         exec /opt/privacyidea/bin/gunicorn \
             -c /opt/privacyidea/gunicorn_conf.py \
-            "privacyidea.app:create_app(config_name='production', config_file='$PI_CFG_DIR/$PI_CFG_FILE')"
+            "$factory"
     fi
 }
 
 # Call the main function.
-main
+main "$@"
