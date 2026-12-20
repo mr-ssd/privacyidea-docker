@@ -208,7 +208,7 @@ require_stopped_writers() {
     done <<<"$ids"
     [ -n "$active" ] || return 0
     if [ "$regular" = 1 ]; then
-        active+="; stop regular writers first: docker compose -f $COMPOSE_FILE stop <service>"
+        active+="; stop it first: docker compose -f $COMPOSE_FILE stop <service>"
     fi
     die "$active; keep writers stopped until this run ends"
 }

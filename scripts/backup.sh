@@ -22,6 +22,9 @@ LOCK_DIR="$BACKUP_DIR/.lock"
 backups_mode=
 
 ENCRYPT=0
+PAIR_DIRECTORY=
+PAIR_STAGING=
+PUBLISHED_ARCHIVE=
 STAGING=
 STAGE_DIR=
 TMP_OUTPUT=
@@ -86,6 +89,9 @@ cleanup() {
     fi
     if [ -n "$TMP_OUTPUT" ] && [ -e "$TMP_OUTPUT" ]; then
         rm -f "$TMP_OUTPUT"
+    fi
+    if [ -n "$PAIR_STAGING" ] && [ -d "$PAIR_STAGING" ]; then
+        rm -rf -- "$PAIR_STAGING"
     fi
     remove_defaults_file
     release_lock
@@ -407,13 +413,85 @@ write_archive() {
     fi
     info "wrote $target"
     info "members: $(( ${#MEMBERS[@]} + 1 )) (MANIFEST + ${#MEMBERS[@]})"
-    printf '%s\n' "$target"
+    PUBLISHED_ARCHIVE=$target
+}
+
+prepare_pair_directory() {
+    local parent mode
+    [ -n "$PAIR_DIRECTORY" ] || return 0
+    [ "$ENCRYPT" = 0 ] || die "a paired capture requires private local storage"
+    [[ "$PAIR_DIRECTORY" = /* ]] && [ ! -e "$PAIR_DIRECTORY" ] && [ ! -L "$PAIR_DIRECTORY" ] ||
+        die "the paired capture destination must be a new absolute path"
+    parent=$(dirname -- "$PAIR_DIRECTORY")
+    [ "$(realpath -e -- "$parent")" = "$parent" ] && [ -d "$parent" ] && [ -O "$parent" ] ||
+        die "the paired capture parent must be a canonical operator-owned directory"
+    mode=$(stat -c '%a' "$parent")
+    [ "$mode" = 700 ] || die "the paired capture parent must have mode 0700"
+    PAIR_STAGING=$(mktemp -d "$parent/.capture.XXXXXX") ||
+        die "could not create private paired capture staging"
+}
+
+capture_app_tree() {
+    local member source attached_image attached_source attached_id
+    attached_image=$APP_IMAGE
+    attached_source=$VOLUME_SOURCE
+    attached_id=$APP_CONTAINER
+    load_project_containers
+    resolve_app_container
+    resolve_data_mount
+    require_stopped_writers
+    [ "$APP_IMAGE" = "$attached_image" ] && [ "$VOLUME_SOURCE" = "$attached_source" ] &&
+        [ "$APP_CONTAINER" = "$attached_id" ] ||
+        die "the deployed image or app state changed during paired capture"
+    docker run --rm --network none --read-only --user 0 \
+        -v "$VOLUME_SOURCE:/data/privacyidea:ro" --entrypoint tar "$APP_IMAGE" \
+        --sort=name --numeric-owner -C /data/privacyidea -cf - . >"$PAIR_STAGING/app-tree.tar" ||
+        die "failed to capture complete app state"
+    for member in keys/encfile keys/private.pem keys/public.pem .privacyidea_initialized privacyidea.db; do
+        case "$member:$APP_VENDOR" in
+            .privacyidea_initialized:*) source=data/.privacyidea_initialized ;;
+            privacyidea.db:sqlite) source=privacyidea.db ;;
+            privacyidea.db:*) continue ;;
+            *) source=$member ;;
+        esac
+        tar -xOf "$PAIR_STAGING/app-tree.tar" "./$member" |
+            cmp -s "$STAGE_DIR/$source" - ||
+            die "app tree disagrees with the staged format-1 member '$source'"
+    done
+    load_project_containers
+    resolve_app_container
+    resolve_data_mount
+    require_stopped_writers
+    [ "$APP_IMAGE" = "$attached_image" ] && [ "$VOLUME_SOURCE" = "$attached_source" ] &&
+        [ "$APP_CONTAINER" = "$attached_id" ] ||
+        die "the deployed container or app state changed during paired capture"
+}
+
+publish_pair() {
+    cp -- "$PUBLISHED_ARCHIVE" "$PAIR_STAGING/format-1.tar.gz"
+    jq -n --arg project "$PROJECT_NAME" --arg service "$APP_SERVICE" --arg vendor "$APP_VENDOR" \
+        --arg image "$APP_IMAGE" --arg source "$VOLUME_SOURCE" --arg type "$VOLUME_TYPE" \
+        --argjson format 1 '{ $format, $project, $service, $vendor, $image, $source, $type }' \
+        >"$PAIR_STAGING/deployment.json"
+    (
+        cd "$PAIR_STAGING"
+        sha256sum app-tree.tar format-1.tar.gz deployment.json >PAIR.SHA256
+        sha256sum --check --status PAIR.SHA256
+    ) || die "paired recovery checksum verification failed"
+    mv -T --no-clobber -- "$PAIR_STAGING" "$PAIR_DIRECTORY" && [ ! -e "$PAIR_STAGING" ] || die "could not publish the paired capture"
+    PAIR_STAGING=
+    info "wrote paired app-state capture to $PAIR_DIRECTORY"
 }
 
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --encrypt) ENCRYPT=1 ;;
+            --capture-pair)
+                [ -n "${2:-}" ] || die "$1 requires a destination directory"
+                PAIR_DIRECTORY=$2
+                shift
+                ;;
             --app-service | --db-service)
                 [ -n "${2:-}" ] || die "$1 requires a service name"
                 if [ "$1" = --app-service ]; then APP_SERVICE_OPTION=$2; else DB_SERVICE_OPTION=$2; fi
@@ -502,9 +580,17 @@ main() {
     stage_keys_and_marker
     MEMBERS+=(keys/encfile keys/private.pem keys/public.pem data/.privacyidea_initialized)
     stage_secret_files
+    prepare_pair_directory
     stage_database
+    if [ -n "$PAIR_DIRECTORY" ]; then
+        capture_app_tree
+    fi
     write_manifest
     write_archive
+    if [ -n "$PAIR_DIRECTORY" ]; then
+        publish_pair
+    fi
+    printf '%s\n' "$PUBLISHED_ARCHIVE"
 }
 
 main "$@"

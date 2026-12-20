@@ -305,12 +305,15 @@ class Launcher:
                     require(Path(entry["Source"]).parent.parent == self.store, "deployed reference uses another store")
 
     def prune_generations(self):
+        generations = list(self.store.glob("generation-*"))
+        if not generations:
+            return
         # Include stopped containers and containers outside this project: a
         # surviving bind is enough to retain the reference.
         ids = command("docker", "ps", "-aq", stage="generation census").decode().split()
         inspected = decode(command("docker", "inspect", *ids, stage="generation reference census")) if ids else []
         mounts = [entry for item in inspected for entry in item["Mounts"]]
-        for generation in self.store.glob("generation-*"):
+        for generation in generations:
             private_directory(generation)
             if {entry.name for entry in generation.iterdir()} != {"compose.json", "reference.json", "selection.json"}:
                 continue
@@ -410,13 +413,33 @@ class Launcher:
     def recovery(self):
         containers = self.containers()
         self.verify_store(containers)
+        model = self.model()
+        managed = "pi-init" in model["services"]
+        candidates = [
+            name for name, service in model["services"].items()
+            if service.get("environment", {}).get("PI_DB_VENDOR") in ("sqlite", "mariadb", "mysql", "postgresql")
+            and service.get("environment", {}).get("PI_CRON_MODE") != "true"
+            and service.get("environment", {}).get("PI_MANAGED_ROLE") not in ("init", "cron")
+        ]
+        require(len(candidates) == 1 and (not managed or candidates == ["pi"]),
+                "web service selection is ambiguous")
+        service = candidates[0]
         web = [
             item for item in containers
-            if item["Config"]["Labels"].get("com.docker.compose.service") == "pi"
+            if item["Config"]["Labels"].get("com.docker.compose.service") == service
             and item["Config"]["Labels"].get("com.docker.compose.oneoff", "").lower() == "false"
         ]
-        require(len(web) == 1, "a verified managed web container is required for recovery")
+        require(len(web) == 1, "one verified web container is required for recovery")
         references = [item for item in web[0]["Mounts"] if item["Destination"] == REFERENCE]
+        if not managed:
+            require(not references and not any(
+                value.startswith("PI_MANAGED_ROLE=") for value in web[0]["Config"]["Env"]
+            ), "legacy model cannot identify a managed deployment")
+            with tempfile.TemporaryDirectory(prefix="legacy-", dir=self.store) as temporary:
+                frozen = Path(temporary) / "compose.json"
+                self.freeze_legacy_recovery(model, service, web[0], frozen)
+                self.run_recovery_helper(frozen, service)
+            return
         require(len(references) == 1 and references[0]["Type"] == "bind" and not references[0]["RW"],
                 "deployed web has no retained read-only reference")
         generation = Path(references[0]["Source"]).parent
@@ -427,7 +450,6 @@ class Launcher:
             metadata = owned_path(path)
             require(metadata.st_uid == os.getuid() and stat.S_IMODE(metadata.st_mode) == 0o600,
                     "retained recovery model is not private")
-        model = self.model()
         validate_model(model, self.options.project)
         require(self.selection(model) == decode(selection_path.read_bytes()),
                 "requested files, profiles or model differ from the saved deployment")
@@ -440,6 +462,70 @@ class Launcher:
         require(len(actual_mounts) == 1 and actual_mounts[0]["Type"] == "volume"
                 and actual_mounts[0]["Name"] == saved["volumes"][app_mount["source"]]["name"],
                 "deployed app-state differs from the saved model")
+        self.run_recovery_helper(frozen, service)
+
+    def freeze_legacy_recovery(self, model, service, container, frozen):
+        require(model.get("name") == self.options.project, "legacy project selection differs")
+        for definition in model["services"].values():
+            require(not any(
+                value and re.search(r"(?:PASSWORD|SECRET_KEY|PEPPER)$", key)
+                for key, value in definition.get("environment", {}).items()
+            ), "legacy model contains an embedded credential")
+
+        # Compose labels describe the service definition used at creation.
+        # Also inspect image, attachments and grants: neither the hash nor
+        # the current tag alone proves what the running container used.
+        frozen.write_text(json.dumps(model), encoding="utf-8")
+        expected_hash = command(*self.prefix, "-f", str(frozen), *self.profiles,
+                                "config", "--hash", service,
+                                stage="legacy service definition verification").decode().split()
+        actual_hash = container["Config"]["Labels"].get("com.docker.compose.config-hash")
+        require(len(expected_hash) == 2 and expected_hash == [service, actual_hash],
+                "legacy service definition differs from the deployed container")
+
+        definition = model["services"][service]
+        expected_image = command("docker", "image", "inspect", "--format", "{{.Id}}",
+                                 definition["image"], stage="legacy image verification").decode().strip()
+        require(expected_image == container["Image"], "legacy deployed image differs")
+        actual = {entry["Destination"]: entry for entry in container["Mounts"]}
+        require(len(actual) == len(container["Mounts"]), "legacy mount destinations are ambiguous")
+        expected_mounts = {"/data/privacyidea"}
+        for grant in definition.get("secrets", []):
+            secret = model["secrets"][grant["source"]]
+            target = grant.get("target") or grant["source"]
+            if not target.startswith("/"):
+                target = "/run/secrets/" + target
+            require(set(secret) <= {"name", "file"}, "unsupported legacy secret source")
+            expected_mounts.add(target)
+            source = Path(secret["file"])
+            owned_path(source)
+            entry = actual.get(target, {})
+            require(entry.get("Type") == "bind" and entry.get("Source") == str(source)
+                    and entry.get("RW") is False, "legacy deployed secret grant differs")
+
+        for entry in definition.get("volumes", []):
+            expected_mounts.add(entry["target"])
+            mount = actual.get(entry["target"], {})
+            if entry["type"] == "volume":
+                source = model["volumes"][entry["source"]]["name"]
+                matches = mount.get("Name") == source
+            elif entry["type"] == "bind":
+                matches = mount.get("Source") == entry["source"]
+            else:
+                matches = False
+            require(matches and mount.get("Type") == entry["type"]
+                    and mount.get("RW") == (not entry.get("read_only", False)),
+                    "legacy deployed mount differs")
+
+        require(set(actual) == expected_mounts, "legacy deployed attachment set differs")
+        require(actual["/data/privacyidea"]["Type"] in ("bind", "volume"),
+                "legacy app-state attachment is unsupported")
+        definition["image"] = expected_image
+        definition["pull_policy"] = "never"
+        definition.pop("build", None)
+        frozen.write_text(json.dumps(model), encoding="utf-8")
+
+    def run_recovery_helper(self, frozen, service):
         env = dict(os.environ, COMPOSE_PROJECT_NAME=self.options.project,
                    COMPOSE_PROFILES=",".join(self.options.profile), PI_COMPOSE_FILE=str(frozen))
         helper = Path(__file__).resolve().with_name(f"{self.options.action}.sh")
@@ -451,7 +537,8 @@ class Launcher:
             args = [archive, *parsed]
         else:
             args = backup_arguments(args)
-        output = command("bash", str(helper), *args, stage=f"managed {self.options.action}", env=env)
+        output = command("bash", str(helper), *args, "--app-service", service,
+                         stage=f"managed {self.options.action}", env=env)
         sys.stdout.buffer.write(output)
 
     def wait_service(self, service, expected, seconds):
@@ -499,10 +586,13 @@ def backup_arguments(values):
     parser = argparse.ArgumentParser(prog="managed-compose backup")
     parser.add_argument("--encrypt", action="store_true")
     parser.add_argument("--db-service")
+    parser.add_argument("--capture-pair", type=Path)
     result = parser.parse_args(values)
     flags = ["--encrypt"] if result.encrypt else []
     if result.db_service:
         flags.extend(("--db-service", result.db_service))
+    if result.capture_pair:
+        flags.extend(("--capture-pair", str(result.capture_pair.absolute())))
     return flags
 
 
