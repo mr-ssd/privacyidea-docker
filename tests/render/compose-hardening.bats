@@ -145,7 +145,7 @@ expect_refusal() {
     fail "compose-baseline status=$status"
   fi
   run grep -c '^\[PASS\]' "$BASELINE"
-  assert_output "84"
+  assert_output "92"
   run grep -F '[FAIL]' "$BASELINE"
   assert_failure
 }
@@ -189,7 +189,7 @@ PYTEST
 
 @test "every expected service is present in the rendered files" {
   local service
-  for service in pi pi-cron pi-db wp wp-db; do
+  for service in pi pi-cron pi-db pi-init wp wp-db; do
     assert_rule_line "service-present" "docker-compose.yml" "$service" "docker-compose.yml: expected service '$service' is present"
   done
   for service in privacyidea postgresql; do

@@ -41,7 +41,7 @@ run_image_bundle() {
   assert_success
   local passes
   passes="$(printf '%s\n' "$output" | grep -c '^\[PASS\]')"
-  assert_equal "$passes" 86
+  assert_equal "$passes" 94
   assert_output --partial "[PASS] image '$IMAGE_REF' is available"
   assert_output --partial "[PASS] image '$IMAGE_REF': HEALTHCHECK metadata matches the rendered compose probe"
   refute_output --partial "[FAIL]"
