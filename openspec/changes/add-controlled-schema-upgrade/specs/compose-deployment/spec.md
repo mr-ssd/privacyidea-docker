@@ -24,6 +24,25 @@ The root operator stack SHALL require successful regular init for the validated 
 ### Requirement: Managed operations use a validated deployment generation
 The launcher SHALL accept only supported project-scoped startup, lifecycle, upgrade and recovery operations. It SHALL validate the ordered files and profiles, refuse conflicting implicit inputs and arbitrary passthrough, and use the saved canonical model.
 
+#### Scenario: Model validation requires all managed roles
+- **WHEN** the launcher renders the managed project, including inactive optional services for validation
+- **THEN** it verifies distinct selectors for init, web and cron and rejects inconsistent scheduler flags before hooks or writes
+
+#### Scenario: Unsupported host or store is refused
+- **WHEN** the operator cannot establish a local rootful daemon on the same filesystem with a verified read-only bind, or cannot establish a private, safe, operator-owned persistent store
+- **THEN** the launcher refuses before deployment actions without repairing permissions, escalating privileges or switching stores
+
+#### Scenario: Concurrent actions on a project are refused
+- **WHEN** another launcher holds the exclusive project lock, even with different files or profiles
+- **THEN** the contender fails immediately without deployment changes
+- **AND** the lock is retained across the whole action and cleanup, its file and project directory survive container removal, and reacquisition after interruption requires a fresh writer census
+
+#### Scenario: Managed actions preserve unrelated services and recovery state
+- **WHEN** an operator starts or recreates a selected managed deployment with only the supported optional scheduler and proxy profiles
+- **THEN** startup targets web with its managed init and bundled database dependencies and enables only the selected optional services, without starting unrelated workloads or recreating a running database
+- **AND** stop drains proxy, cron, web and regular init in that order without starting missing containers; removal affects only those stopped regular containers and retains the database, volumes, networks and unrelated services
+- **AND** active one-offs are identified individually, and upgrade and rollback release only the recorded application set after verification
+
 #### Scenario: Supported Compose versions replay the selected deployment
 - **WHEN** the launcher runs on the minimum supported Compose version or the current verification version with ordered overrides and selected profiles
 - **THEN** the canonical model preserves that selection for validation, one-off operations, startup, recreation and stop
@@ -60,7 +79,8 @@ Ordinary managed startup SHALL refuse pending schema migrations and direct the o
 - **WHEN** upgrade or rollback verifies the selected web service before resuming traffic
 - **THEN** the verifier publishes no ports and uses no network for SQLite or a fresh internal network shared only with the intended MariaDB database
 - **AND** it proves internal readiness and denies default and proxy network peers by name and direct address where assigned
-- **AND** the existing-admin credential enters privately over stdin and is absent from arguments, environment, inspection, grants, files and logs
+- **AND** every verifier, including one derived from legacy web, excludes bootstrap admin inputs, grants and aliases before the existing-admin credential enters privately over stdin
+- **AND** inability to exclude access or start the stripped prior image blocks release; original grants are restored only for normal prior-stack replay after verification passes
 - **AND** failed login, unexpected reachability or uncertain isolation blocks release and requires verifier and temporary network cleanup
 
 #### Scenario: Upgrade prerequisites cannot be established

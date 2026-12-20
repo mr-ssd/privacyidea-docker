@@ -22,6 +22,10 @@ Managed backup and restore SHALL use the saved canonical model as the sole recov
 - **WHEN** the saved model includes multiple original files, overrides and profiles
 - **THEN** recovery uses its verified web service, actual app-state attachment and effective secret source without reapplying implicit files
 
+#### Scenario: Managed Make recovery uses the launcher
+- **WHEN** an operator invokes a managed backup or restore Make target
+- **THEN** the launcher forwards supported recovery options, requires a restore archive, and supplies the verified saved deployment to the helper without starting or stopping services or accepting project or file overrides from helper options
+
 #### Scenario: Missing or ambiguous recovery provenance is refused
 - **WHEN** legacy intake or recovery cannot verify service identity, mount or secret mappings, or a same-service one-off makes selection ambiguous
 - **THEN** backup and restore refuse before staging or writes without falling back to a default file

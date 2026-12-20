@@ -38,6 +38,11 @@ Managed init SHALL distinguish empty, current, older, unreachable and incomplete
 - **THEN** the default invocation selects ordinary init and only the explicit controlled-upgrade invocation selects migration
 - **AND** unknown or conflicting roles, other arguments to init, and upgrade on another role are refused before setup
 
+#### Scenario: Managed roles agree with their service and scheduler mode
+- **WHEN** managed init, web or cron starts normally or through resolution-only dispatch
+- **THEN** its selector matches its service identity, and scheduler mode is true only for cron and absent or false for init and web
+- **AND** an unknown, missing or conflicting managed selection is refused before hooks or setup, while standalone flag handling keeps its existing behavior
+
 #### Scenario: Resolution-only probe returns effective configuration
 - **WHEN** the launcher requests configuration-only resolution for a matching role with read-only inputs and networking disabled
 - **THEN** init and web require both hook phases to return normally, and cron renders privately without hooks
