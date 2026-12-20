@@ -106,19 +106,23 @@ def inherit_web_environment(expected_config):
     path = environment.get(b"PRIVACYIDEA_CONFIGFILE")
     if not path:
         path = environment[b"PI_CFG_DIR"] + b"/" + environment[b"PI_CFG_FILE"]
-    if os.fsdecode(path) != expected_config:
+    config = Path(os.fsdecode(path))
+    if not config.is_absolute() or not config.is_file():
+        raise ValueError("effective web config is not an absolute readable file")
+    if expected_config and str(config) != expected_config:
         raise ValueError("effective web config differs from the recorded path")
     os.environb.clear()
     os.environb.update(environment)
-    os.environ["PRIVACYIDEA_CONFIGFILE"] = expected_config
+    os.environ["PRIVACYIDEA_CONFIGFILE"] = str(config)
+    return config
 
 
 def main():
     try:
         path, = sys.argv[1:]
-        inherit_web_environment(path)
+        config = inherit_web_environment(path)
         with redirect_stdout(sys.stderr):
-            result = inspect(runpy.run_path(path))
+            result = inspect(runpy.run_path(str(config)))
         print(json.dumps(result, allow_nan=False))
         return 0
     except (Exception, SystemExit):

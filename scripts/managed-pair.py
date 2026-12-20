@@ -55,6 +55,15 @@ def snapshot(pair, directory):
         source = pair / name
         check(source.is_file() and not source.is_symlink(), "pair member is not a regular file")
         shutil.copyfile(source, directory / name)
+    return verified_inventory(directory)
+
+
+def verified_inventory(directory):
+    check({entry.name for entry in directory.iterdir()} == PAIR_FILES | {"PAIR.SHA256"},
+          "unexpected recovery-pair members")
+    for name in PAIR_FILES | {"PAIR.SHA256"}:
+        source = directory / name
+        check(source.is_file() and not source.is_symlink(), "pair member is not a regular file")
     actual = {}
     for line in (directory / "PAIR.SHA256").read_text(encoding="ascii").splitlines():
         entry = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9.-]+)", line)

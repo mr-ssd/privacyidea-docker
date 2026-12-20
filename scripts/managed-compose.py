@@ -192,7 +192,7 @@ EVIDENCE_REASONS = {
 
 def inspect_upgrade_evidence(container, config):
     probe = Path(__file__).resolve().with_name("managed-evidence.py")
-    output = command("docker", "exec", "-i", container, "python", "-", config,
+    output = command("docker", "exec", "-i", container, "python", "-", config or "",
                      input_bytes=probe.read_bytes(), stage="read-only upgrade evidence")
     result = decode(output)
     require(set(result) == {"revision", "canary_present", *EVIDENCE_REASONS}
@@ -338,7 +338,7 @@ def verify_upgrade_state(container, config, expected_revision, *, prior_without_
             'evidence["inherit_web_environment"](sys.argv.pop(1))\n'
             f'exec(compile({probe.read_bytes()!r}, "enckey-canary.py", "exec"))\n'
         )
-        command("docker", "exec", "-i", container, "python", "-", config, "verify",
+        command("docker", "exec", "-i", container, "python", "-", config or "", "verify",
                 input_bytes=program.encode(), stage="verify retained encryption canary")
     else:
         require(prior_without_canary, "required encryption canary is absent")
@@ -648,6 +648,26 @@ class Launcher:
             self.drain()
             raise
 
+    def verify_recovery_record(self, record):
+        private_directory(record)
+        require(record.parent == self.store, "recovery record is outside the project store")
+        plan_file = record / "verification.json"
+        info = owned_path(plan_file)
+        require(info.st_uid == os.getuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600, "verification plan is not private")
+        plan = decode(plan_file.read_bytes())
+        pair = record / "pair"
+        private_directory(pair)
+        module = runpy.run_path(str(Path(__file__).resolve().with_name("managed-pair.py")))
+        try:
+            metadata = module["verified_inventory"](pair)
+            require(metadata["project"] == self.options.project
+                    and module["digest"](pair / "PAIR.SHA256") == plan["pair_checksum"],
+                    "verification plan does not identify the selected recovery pair")
+        except module["PairError"] as error:
+            raise Refusal(str(error)) from None
+        return plan
+
     def apply_preflighted_upgrade(self, compose, database, record, verify, enabled_profiles):
         """Run the write interval after the caller has verified the drained recovery pair."""
         pending = self.store / "migration-pending.json"
@@ -659,8 +679,7 @@ class Launcher:
         require(len(drained_database) == 1
                 and drained_database[0]["State"].get("Health", {}).get("Status") == "healthy",
                 "selected database is not healthy")
-        private_directory(record)
-        require(record.parent == self.store, "recovery record is outside the project store")
+        self.verify_recovery_record(record)
         with pending.open("x", encoding="utf-8") as handle:
             json.dump({"record": record.name}, handle)
             handle.flush()

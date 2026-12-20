@@ -287,6 +287,7 @@ PY
 
   run python3 - "$ROOT/scripts/managed-compose.py" "$BATS_TEST_TMPDIR" <<'PY'
 from argparse import Namespace
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -309,17 +310,30 @@ for check in prior:
         else:
             raise AssertionError(f"selected {check} unexpectedly accepted")
 
-record = Path(sys.argv[2])
+store = Path(sys.argv[2])
+record = store / "record"
+record.mkdir(mode=0o700)
+pair = record / "pair"
+pair.mkdir(mode=0o700)
+files = {"app-tree.tar": b"tree", "format-1.tar.gz": b"archive",
+         "deployment.json": b'{"project":"fixture"}'}
+lines = []
+for name, content in files.items():
+    (pair / name).write_bytes(content)
+    lines.append(f"{hashlib.sha256(content).hexdigest()}  {name}\n")
+inventory = "".join(lines).encode()
+(pair / "PAIR.SHA256").write_bytes(inventory)
+checksum = hashlib.sha256(inventory).hexdigest()
 save = api["save_verification_plan"]
 save.__globals__["private_directory"] = lambda _path: None
 revisions = {"upgrade": "target", "rollback": "prior"}
 state = dict(target, revision="prior", canary_present=True)
-recorded = save(record, "a"*64, revisions, state, state, {"hotp"})
+recorded = save(record, checksum, revisions, state, state, {"hotp"})
 destination = record / "verification.json"
 assert json.loads(destination.read_bytes()) == recorded
 assert destination.stat().st_mode & 0o777 == 0o600
 try:
-    save(record, "a"*64, revisions, state, state, set())
+    save(record, checksum, revisions, state, state, set())
 except api["Refusal"] as error:
     assert "already recorded" in str(error)
 else:
@@ -327,7 +341,16 @@ else:
 assert json.loads(destination.read_bytes()) == recorded
 
 
-launcher = api["Launcher"](Namespace(project="fixture", file=[], profile=[]), Path("."))
+launcher = api["Launcher"](Namespace(project="fixture", file=[], profile=[]), store)
+launcher.verify_recovery_record.__globals__["owned_path"] = lambda path: path.stat()
+assert launcher.verify_recovery_record(record) == recorded
+(pair / "app-tree.tar").write_bytes(b"changed")
+try:
+    launcher.verify_recovery_record(record)
+except api["Refusal"] as error:
+    assert "checksum mismatch" in str(error)
+else:
+    raise AssertionError("changed recovery pair was accepted")
 launcher.verify_isolated = lambda _model, _service, _database, action: action("verifier")
 globals_ = launcher.verify_migration_path.__globals__
 events = []
@@ -381,6 +404,7 @@ launcher = api["Launcher"](Namespace(project="fixture", file=[], profile=[]), st
 events = []
 launcher.drain = lambda: events.append("drain")
 launcher.containers = lambda: [{"Id": "db", "State": {"Health": {"Status": "healthy"}}}]
+launcher.verify_recovery_record = lambda _record: None
 launcher.complete_regular_init = lambda _: events.append("regular-init")
 launcher.release_managed_services = lambda *_: events.append("release")
 globals_ = launcher.apply_preflighted_upgrade.__globals__
