@@ -140,7 +140,7 @@ def restore_tree(directory, volume, image):
           "restored app tree differs from the paired archive")
 
 
-def restore_mariadb(directory, volume, image, user, database, container):
+def restore_mariadb(directory, volume, image, user, database, container, root_secret):
     check(re.fullmatch(r"[A-Za-z0-9_]+", database) and re.fullmatch(r"[A-Za-z0-9_]+", user)
           and user.casefold() != "root",
           "unsupported MariaDB user or database name")
@@ -149,11 +149,10 @@ def restore_mariadb(directory, volume, image, user, database, container):
             with named_member(archive, member) as source, (directory / name).open("xb") as destination:
                 shutil.copyfileobj(source, destination)
     check((directory / "database.sql").stat().st_size > 0, "empty MariaDB dump")
-    (directory / "root-password").write_text(secrets.token_urlsafe(32), encoding="ascii")
     identifier = invoke("docker", "run", "-d", "--pull", "never", "--network", "none",
                         "--name", container, "--mount", f"type=volume,source={volume},target=/var/lib/mysql",
                         "--mount", f"type=bind,source={directory / 'password'},target=/run/recovery-password,readonly",
-                        "--mount", f"type=bind,source={directory / 'root-password'},target=/run/recovery-root,readonly",
+                        "--mount", f"type=bind,source={root_secret},target=/run/recovery-root,readonly",
                         "-e", "MARIADB_ROOT_PASSWORD_FILE=/run/recovery-root",
                         "-e", "MARIADB_PASSWORD_FILE=/run/recovery-password",
                         "-e", f"MARIADB_USER={user}", "-e", f"MARIADB_DATABASE={database}",
@@ -247,7 +246,7 @@ def stage_pair(pair, project, service, source, vendor, image, app_volume, databa
                 create_volume(destination, project)
                 created.append(destination)
                 revision = restore_mariadb(directory, destination, database["image"], database["user"],
-                                           database["name"], f"{project}-{directory.name}")
+                                           database["name"], f"{project}-{directory.name}", database["root_secret"])
             check(revision == image_head(image), "restored revision does not match the prior image")
             return revision
         except BaseException:

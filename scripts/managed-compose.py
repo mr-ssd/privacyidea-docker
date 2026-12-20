@@ -558,8 +558,27 @@ class Launcher:
             db_mounts = [entry for entry in matches[0]["Mounts"] if entry["Destination"] == "/var/lib/mysql"]
             require(len(db_mounts) == 1 and db_mounts[0]["Type"] == "volume",
                     "bundled database volume is unavailable")
+            definition = canonical["services"][db_service]
+            root_target = definition["environment"]["MARIADB_ROOT_PASSWORD_FILE"]
+            grants = []
+            for grant in definition.get("secrets", []):
+                target = grant.get("target") or grant["source"]
+                if not target.startswith("/"):
+                    target = "/run/secrets/" + target
+                if target == root_target:
+                    grants.append(canonical["secrets"][grant["source"]]["file"])
+            require(len(grants) == 1, "cannot establish bundled database administrator grant")
+            root_secret = Path(grants[0])
+            owned_path(root_secret)
+            require(re.fullmatch(r"[^,\r\n\"]+", str(root_secret)) is not None,
+                    "unsupported bundled database administrator grant path")
+            actual = [entry for entry in matches[0]["Mounts"] if entry["Destination"] == root_target]
+            require(len(actual) == 1 and actual[0]["Type"] == "bind" and not actual[0]["RW"]
+                    and actual[0]["Source"] == str(root_secret),
+                    "bundled database administrator grant differs from deployed mount")
             database = {"image": matches[0]["Image"], "user": env["PI_DB_USER"], "name": env["PI_DB_NAME"],
-                        "original": db_mounts[0]["Name"], "destination": options.database_volume}
+                        "original": db_mounts[0]["Name"], "destination": options.database_volume,
+                        "root_secret": str(root_secret)}
         else:
             require(vendor == "sqlite" and not options.database_volume, "unsupported paired staging backend")
 
