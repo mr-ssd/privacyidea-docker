@@ -323,7 +323,7 @@ def verifier_endpoint(container):
 def read_verifier_login(username):
     require(isinstance(username, str) and username.strip(), "existing administrator account is required")
     try:
-        with open("/dev/tty", "r+", encoding="utf-8") as terminal, warnings.catch_warnings():
+        with open("/dev/tty", "w", encoding="utf-8") as terminal, warnings.catch_warnings():
             warnings.simplefilter("error", GetPassWarning)
             password = getpass("Existing administrator password: ", stream=terminal)
     except (OSError, EOFError, GetPassWarning):
