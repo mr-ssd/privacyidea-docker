@@ -265,6 +265,13 @@ PYTEST
   assert_rule_line "loopback-exposure" "example/docker-compose-posgresql.yml" "privacyidea" "example/docker-compose-posgresql.yml: service 'privacyidea' publishes exactly '127.0.0.1:8080->8080/tcp'"
 }
 
+@test "caddy waits for healthy web before starting" {
+  local config="$BATS_FILE_TMPDIR/root-rendered.json"
+  if ! jq -e '.services.caddy.depends_on.pi.condition == "service_healthy"' "$config" >/dev/null; then
+    fail "docker-compose.yml: caddy does not depend on healthy web"
+  fi
+}
+
 @test "the tls profile publishes exactly the caddy client pair" {
   assert_rule_line "proxy-pair" "docker-compose.yml" "caddy" "docker-compose.yml: service 'caddy' publishes exactly host 80->8080 and 443->8443"
 }

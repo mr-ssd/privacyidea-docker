@@ -2,8 +2,9 @@
 # Report whether privacyIDEA serves readiness on the listener its entrypoint
 # actually bound. The image HEALTHCHECK and the compose healthchecks of both
 # operator-facing stacks run this one probe, so a working TLS deployment or a
-# moved port is not reported as unhealthy. It observes readiness only: it never
-# gates startup, restarts the container or replaces the gunicorn exec handoff.
+# moved port is not reported as unhealthy. It reports web readiness without
+# controlling the web container's own startup or restart, or replacing the
+# gunicorn exec handoff; Compose consumes its status to order dependents.
 set -e
 
 readonly READINESS_PATH="/healthz/readyz"

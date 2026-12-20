@@ -1460,14 +1460,14 @@ main() {
       "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-cron:PI_CRON_MODE=true pi-cron:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-cron:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-cron:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-cron:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
     expect_names "docker-compose.yml" "scheduler image" "$(jq -r '.services["pi-cron"].image // empty' "$tmp/cron.json")" "privacyidea:dev"
     # The scheduler service itself is part of the contract: presence, opt-in
-    # profile, shared app-state volume, stop grace period and database ordering.
+    # profile, shared app-state volume, stop grace period and readiness ordering.
     if [ "$(jq -r '[.services["pi-cron"].profiles[]?] | join(",")' "$tmp/cron.json")" != "cron" ]; then
       fail "docker-compose.yml: the pi-cron service is missing or its 'cron' profile is not exactly ['cron']"
     else
       pass
     fi
-    if [ "$(jq -r '.services["pi-cron"].depends_on.pi.condition // empty' "$tmp/cron.json")" != "service_started" ]; then
-      fail "docker-compose.yml: the pi-cron service does not start after the web container has started"
+    if [ "$(jq -r '.services["pi-cron"].depends_on.pi.condition // empty' "$tmp/cron.json")" != "service_healthy" ]; then
+      fail "docker-compose.yml: the pi-cron service does not depend on healthy web"
     else
       pass
     fi

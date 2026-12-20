@@ -12,7 +12,7 @@ IMAGE_TAG ?= dev
 SHELL := /bin/bash
 .ONESHELL:
 
-.PHONY: help build push secrets run backup restore cleanup-secrets cleanup test \
+.PHONY: help build print-image push secrets run backup restore cleanup-secrets cleanup test \
 	test-wiring test-unit test-render test-structure test-runtime test-integration \
 	test-backup-restore-mariadb
 
@@ -137,6 +137,9 @@ help: ## Show this help message
 
 build: ## Build image
 	docker build -t $(IMAGE):$(IMAGE_TAG) .
+
+print-image: ## Print the image reference used by make build
+	@printf '%s\n' "$(IMAGE):$(IMAGE_TAG)"
 
 push: ## Push image
 	docker push $(IMAGE):$(IMAGE_TAG)

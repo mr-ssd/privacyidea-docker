@@ -225,7 +225,7 @@ Every service in `docker-compose.yml` and `example/docker-compose-posgresql.yml`
 - **THEN** the declared compose hardening check exits non-zero naming the file and the service
 
 ### Requirement: The privacyIDEA service reports readiness through compose
-The `pi` service in `docker-compose.yml` and the `privacyidea` service in the example stack SHALL declare a `healthcheck` that runs `/usr/local/bin/privacyidea_healthcheck.sh` with an interval of 30 seconds, a timeout of 5 seconds, 3 retries and a start period of 30 seconds, matching the image's `HEALTHCHECK` so a rendered stack and a standalone container report readiness the same way. The probe SHALL observe readiness only and SHALL NOT gate startup or restart the container.
+The operator and PostgreSQL example web services SHALL use the image's readiness probe with the same timing. The probe SHALL report web readiness without controlling the web container's own startup or restart. Compose SHALL use the status to order services that depend on healthy web.
 
 #### Scenario: The privacyIDEA development stack declares the probe
 - **WHEN** `docker compose config` renders `docker-compose.yml`
@@ -238,6 +238,10 @@ The `pi` service in `docker-compose.yml` and the `privacyidea` service in the ex
 #### Scenario: The compose probe matches the image probe
 - **WHEN** a rendered compose file and the image's `Config.Healthcheck` are compared
 - **THEN** both invoke `/usr/local/bin/privacyidea_healthcheck.sh` with interval 30 seconds, timeout 5 seconds, 3 retries and a start period of 30 seconds, after the inspect durations are normalised from nanoseconds
+
+#### Scenario: Compose consumes the web readiness report
+- **WHEN** Compose starts the operator scheduler or the optional proxy
+- **THEN** it waits for the web container to report healthy before starting the dependent service
 
 ### Requirement: The compose hardening check inventories every compose file
 The declared check SHALL inventory every tracked YAML file whose basename contains `compose` at any depth, case-insensitively, and SHALL match basenames only, never directory names. It SHALL require `docker-compose.yml` and `example/docker-compose-posgresql.yml`, SHALL classify `docker-compose-test.yml` and `docker-compose-backup-test.yml` as CI fixtures, and SHALL fail closed, naming the path, on an unclassified candidate or an inventory error.
@@ -561,7 +565,7 @@ privacyIDEA keeps its membership of the project network in every profile state, 
 - **THEN** the documentation states that the network remains because privacyIDEA is still attached, that removing it then fails with active endpoints, and the ordered steps to detach privacyIDEA, recreate it and remove the network when the range must be freed or renumbered
 
 ### Requirement: The scheduler service is part of the operator stack
-The operator compose stack SHALL define a scheduler service from the same image behind an opt-in cron profile. It SHALL share the web service's app-state mount and keys, receive the same database settings and secret files, carry no audit rotation settings, keep a two-minute stop grace period, the healthy-database dependency, a stable node identity and no HTTP health probe. It SHALL depend on the web container having started.
+The operator Compose stack SHALL offer an opt-in scheduler using the web image, app-state mount, keys, DB settings and secret files. Compose SHALL wait for healthy web and database services before starting cron. Web SHALL own initialization. Cron SHALL have a stable node identity, a two-minute stop grace, no audit rotation settings and no HTTP probe.
 
 #### Scenario: The cron profile is opt-in
 - **WHEN** an operator starts the operator compose stack without the cron profile
@@ -588,12 +592,36 @@ The operator compose stack SHALL define a scheduler service from the same image 
 - **THEN** it is given two minutes before the container runtime terminates it
 
 #### Scenario: Database ordering
-- **WHEN** the operator stack starts
-- **THEN** the scheduler service starts only after the database reports healthy, as the web service does
+- **WHEN** web reports healthy but the database has yet to report healthy
+- **THEN** Compose waits for the database to report healthy before starting the scheduler
 
 #### Scenario: The inherited volume orders container start, not bootstrap
-- **WHEN** the scheduler service starts after the web container has started but before web has completed bootstrap on the shared mount
-- **THEN** it runs no task and exits non-zero reporting that the web bootstrap is incomplete, and it starts normally on a later attempt
+This legacy scenario title refers to the previous start-order gate.
+- **WHEN** the web container has started and shares app state with cron while bootstrap is still in progress
+- **THEN** Compose keeps cron stopped until web reports healthy, even when the shared mount is available.
+
+#### Scenario: Cold startup waits for healthy dependencies
+- **WHEN** an operator starts the cron service and its dependencies from an uninitialized operator stack
+- **THEN** Compose starts the scheduler only after both the database and the initialized web service report healthy, and the scheduler passes its own preflight before running tasks
+
+#### Scenario: Warm startup reapplies dependency ordering
+- **WHEN** an operator stops the initialized operator stack, keeps its data, and brings the cron service and its dependencies back up
+- **THEN** Compose waits for both services to report healthy again before starting the scheduler, which can use the retained app state
+
+#### Scenario: Slow initialization can be retried
+- **WHEN** the database is healthy and web exhausts its health retry budget while initialization is still progressing
+- **THEN** Compose reports an unhealthy dependency and leaves the scheduler unstarted
+- **AND** once web reports healthy, rerunning the same startup invocation starts the scheduler if both dependencies are healthy
+- **AND** the operator instructions explain how to check health, wait and retry
+
+#### Scenario: Failed initialization holds the scheduler
+- **WHEN** web initialization fails before the web service reports healthy
+- **THEN** the scheduler does not start or run tasks
+- **AND** the operator instructions direct the operator to web logs for initialization errors and to Docker health state for probe output before retrying
+
+#### Scenario: The gate follows the supported web listener
+- **WHEN** the operator starts the cron profile with a supported default or custom HTTP bind or native TLS bind
+- **THEN** Compose waits for a healthy status from the actual web listener before starting cron
 
 #### Scenario: The documented cleanup stops the scheduler
 - **WHEN** an operator runs the repository's documented cleanup target
@@ -602,6 +630,10 @@ The operator compose stack SHALL define a scheduler service from the same image 
 #### Scenario: Local run target stays single-service
 - **WHEN** an operator runs the repository's local run target
 - **THEN** only the web role starts, and the README documents how to start the scheduler service separately
+
+#### Scenario: The documented local scheduler start selects a built image
+- **WHEN** an operator follows the documented local build and scheduler startup sequence from a clean checkout
+- **THEN** Compose uses the image produced by the documented build for both web and cron and starts cron after both dependencies report healthy
 
 ### Requirement: The web service owns audit rotation settings and its stop grace
 The operator compose stack SHALL put the seven `PI_CRON_AUDIT_*` variables on the `pi` service only as pass-through environment entries without `=` (never `${…:-}` or `${…-}`), leaving an unset host variable removed and an explicit blank one empty, add none to the scheduler, and give `pi` a stop grace period of three minutes strictly above Gunicorn's effective graceful timeout (120 seconds by default).
