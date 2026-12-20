@@ -1,6 +1,7 @@
 """Host-side managed Compose preflight and scoped service control."""
 
 import argparse
+import hashlib
 import fcntl
 import json
 import os
@@ -38,9 +39,9 @@ def unique_object(pairs):
     return result
 
 
-def command(*args, stage):
+def command(*args, stage, env=None):
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, start_new_session=True) as process:
+                          stderr=subprocess.DEVNULL, start_new_session=True, env=env) as process:
         try:
             output, _ = process.communicate()
         except BaseException:
@@ -311,7 +312,7 @@ class Launcher:
         mounts = [entry for item in inspected for entry in item["Mounts"]]
         for generation in self.store.glob("generation-*"):
             private_directory(generation)
-            if {entry.name for entry in generation.iterdir()} != {"compose.json", "reference.json"}:
+            if {entry.name for entry in generation.iterdir()} != {"compose.json", "reference.json", "selection.json"}:
                 continue
             if any(entry["Type"] == "bind" and overlaps(Path(entry["Source"]), generation)
                    for entry in mounts):
@@ -322,6 +323,7 @@ class Launcher:
         self.verify_store(self.containers())
         model = self.model()
         snapshots = validate_model(model, self.options.project)
+        selection = self.selection(model)
         image = self.pin(model)
         with tempfile.TemporaryDirectory(prefix="probe-", dir=self.store) as temporary:
             scratch = Path(temporary) / "state"
@@ -350,6 +352,7 @@ class Launcher:
             item["environment"]["PI_MANAGED_GENERATION"] = generation.name
             item["volumes"].append({"type": "bind", "source": str(reference), "target": REFERENCE,
                                     "read_only": True, "bind": {"create_host_path": False}})
+        (generation / "selection.json").write_text(json.dumps(selection), encoding="utf-8")
         frozen = generation / "compose.json"
         frozen.write_text(json.dumps(model), encoding="utf-8")
         compose = (*self.prefix, "-f", str(frozen))
@@ -396,6 +399,61 @@ class Launcher:
             self.drain()
             raise
 
+    def selection(self, model):
+        payload = json.dumps(model, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return {
+            "files": self.options.file,
+            "profiles": sorted(self.options.profile),
+            "model_sha256": hashlib.sha256(payload.encode()).hexdigest(),
+        }
+
+    def recovery(self):
+        containers = self.containers()
+        self.verify_store(containers)
+        web = [
+            item for item in containers
+            if item["Config"]["Labels"].get("com.docker.compose.service") == "pi"
+            and item["Config"]["Labels"].get("com.docker.compose.oneoff", "").lower() == "false"
+        ]
+        require(len(web) == 1, "a verified managed web container is required for recovery")
+        references = [item for item in web[0]["Mounts"] if item["Destination"] == REFERENCE]
+        require(len(references) == 1 and references[0]["Type"] == "bind" and not references[0]["RW"],
+                "deployed web has no retained read-only reference")
+        generation = Path(references[0]["Source"]).parent
+        private_directory(generation)
+        selection_path = generation / "selection.json"
+        frozen = generation / "compose.json"
+        for path in (selection_path, frozen):
+            metadata = owned_path(path)
+            require(metadata.st_uid == os.getuid() and stat.S_IMODE(metadata.st_mode) == 0o600,
+                    "retained recovery model is not private")
+        model = self.model()
+        validate_model(model, self.options.project)
+        require(self.selection(model) == decode(selection_path.read_bytes()),
+                "requested files, profiles or model differ from the saved deployment")
+        saved = decode(frozen.read_bytes())
+        require(saved["services"]["pi"]["image"] == web[0]["Image"],
+                "deployed web image differs from the saved model")
+        app_mount = next(item for item in saved["services"]["pi"]["volumes"]
+                         if item["target"] == "/data/privacyidea")
+        actual_mounts = [item for item in web[0]["Mounts"] if item["Destination"] == "/data/privacyidea"]
+        require(len(actual_mounts) == 1 and actual_mounts[0]["Type"] == "volume"
+                and actual_mounts[0]["Name"] == saved["volumes"][app_mount["source"]]["name"],
+                "deployed app-state differs from the saved model")
+        env = dict(os.environ, COMPOSE_PROJECT_NAME=self.options.project,
+                   COMPOSE_PROFILES=",".join(self.options.profile), PI_COMPOSE_FILE=str(frozen))
+        helper = Path(__file__).resolve().with_name(f"{self.options.action}.sh")
+        args = list(self.options.helper_args)
+        if self.options.action == "restore":
+            require(args and not args[0].startswith("-"), "restore requires an archive path")
+            archive = str(Path(args.pop(0)).resolve())
+            parsed = restore_arguments(args)
+            args = [archive, *parsed]
+        else:
+            args = backup_arguments(args)
+        output = command("bash", str(helper), *args, stage=f"managed {self.options.action}", env=env)
+        sys.stdout.buffer.write(output)
+
     def wait_service(self, service, expected, seconds):
         def regular():
             return [item for item in self.containers()
@@ -421,6 +479,33 @@ class Launcher:
         raise Refusal(f"{service} did not become {expected} before the deadline")
 
 
+def restore_arguments(values):
+    parser = argparse.ArgumentParser(prog="managed-compose restore")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--secrets-only", action="store_true")
+    parser.add_argument("--identity", type=Path)
+    result = parser.parse_args(values)
+    flags = []
+    if result.force:
+        flags.append("--force")
+    if result.secrets_only:
+        flags.append("--secrets-only")
+    if result.identity:
+        flags.extend(("--identity", str(result.identity.resolve())))
+    return flags
+
+
+def backup_arguments(values):
+    parser = argparse.ArgumentParser(prog="managed-compose backup")
+    parser.add_argument("--encrypt", action="store_true")
+    parser.add_argument("--db-service")
+    result = parser.parse_args(values)
+    flags = ["--encrypt"] if result.encrypt else []
+    if result.db_service:
+        flags.extend(("--db-service", result.db_service))
+    return flags
+
+
 def bind(source, target):
     require(not any(ch in str(source) + str(target) for ch in ',\r\n"'), "unsupported bind path")
     return f"type=bind,source={source},target={target},readonly"
@@ -436,8 +521,11 @@ def main():
     parser.add_argument("-f", required=True, action="append", dest="file")
     parser.add_argument("--profile", choices=("cron", "tls"), action="append", default=[])
     parser.add_argument("action", choices=("up", "stop", "down", "upgrade", "rollback", "backup", "restore"))
+    parser.add_argument("helper_args", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     try:
+        require(options.action in ("backup", "restore") or not options.helper_args,
+                "unexpected arguments for managed action")
         os.umask(0o077)
         signal.signal(signal.SIGTERM, interrupted)
         signal.signal(signal.SIGINT, interrupted)
@@ -470,8 +558,10 @@ def main():
                 launcher.drain(remove=options.action == "down")
                 if options.action == "down":
                     launcher.prune_generations()
+            elif options.action in ("backup", "restore"):
+                launcher.recovery()
             else:
-                raise Refusal("managed recovery action unavailable")
+                raise Refusal("managed migration action unavailable")
     except Refusal as error:
         print(f"Managed Compose refused: {error}.", file=sys.stderr)
         return 1

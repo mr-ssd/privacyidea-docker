@@ -212,7 +212,7 @@ run: build secrets ## Build the image, generate secrets, and run the privacyIDEA
 	PRIVACYIDEA_IMAGE=$(IMAGE):$(IMAGE_TAG) env -u COMPOSE_PROJECT_NAME scripts/managed-compose.sh -p "$(PI_PROJECT)" -f docker-compose.yml up
 
 backup: ## Write a verified backup archive of the deployment under backups/
-	@bash scripts/backup.sh $(ARGS)
+	@PRIVACYIDEA_IMAGE=$(IMAGE):$(IMAGE_TAG) env -u COMPOSE_PROJECT_NAME scripts/managed-compose.sh -p "$(PI_PROJECT)" -f docker-compose.yml backup $(ARGS)
 
 restore: ## Restore a deployment from an archive: make restore FILE=backups/<archive>
 	@set -euo pipefail
@@ -220,7 +220,7 @@ restore: ## Restore a deployment from an archive: make restore FILE=backups/<arc
 	  echo "Usage: make restore FILE=backups/<archive> [ARGS=\"--force\"]" >&2
 	  exit 1
 	fi
-	bash scripts/restore.sh "$(FILE)" $(ARGS)
+	PRIVACYIDEA_IMAGE=$(IMAGE):$(IMAGE_TAG) env -u COMPOSE_PROJECT_NAME scripts/managed-compose.sh -p "$(PI_PROJECT)" -f docker-compose.yml restore "$(FILE)" $(ARGS)
 
 cleanup-secrets: ## Delete the generated secret files, including operator-provided values
 	@set -euo pipefail
