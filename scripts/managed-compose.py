@@ -693,13 +693,13 @@ class Launcher:
         require(len(drained_database) == 1
                 and drained_database[0]["State"].get("Health", {}).get("Status") == "healthy",
                 "selected database is not healthy")
-        self.verify_recovery_record(record)
+        plan = self.verify_recovery_record(record)
         self.mark_migration_pending(pending, record)
         try:
             command(*compose, "run", "--rm", "--no-deps", "pi-init", "upgrade",
                     stage="explicit managed schema upgrade")
             self.complete_regular_init(compose)
-            verify()
+            verify(plan)
             self.release_managed_services(compose, enabled_profiles)
             pending.unlink()
             self.sync_store()
@@ -730,13 +730,13 @@ class Launcher:
                     and stat.S_IMODE(info.st_mode) == 0o600
                     and decode(pending.read_bytes()) == {"record": record.name},
                     "rollback record does not match the pending migration")
-        self.verify_recovery_record(record)
+        plan = self.verify_recovery_record(record)
         self.drain()
         if not pending.exists():
             self.mark_migration_pending(pending, record)
         try:
             restore()
-            verify()
+            verify(plan)
             replay()
             pending.unlink()
             self.sync_store()

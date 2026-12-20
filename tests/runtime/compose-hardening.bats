@@ -404,7 +404,8 @@ launcher = api["Launcher"](Namespace(project="fixture", file=[], profile=[]), st
 events = []
 launcher.drain = lambda: events.append("drain")
 launcher.containers = lambda: [{"Id": "db", "State": {"Health": {"Status": "healthy"}}}]
-launcher.verify_recovery_record = lambda _record: None
+recorded_plan = {"checks": "fixture"}
+launcher.verify_recovery_record = lambda _record: recorded_plan
 launcher.complete_regular_init = lambda _: events.append("regular-init")
 launcher.release_managed_services = lambda *_: events.append("release")
 globals_ = launcher.apply_preflighted_upgrade.__globals__
@@ -418,7 +419,8 @@ def command(*args, **kwargs):
     events.append("migration")
 
 
-def refuse():
+def refuse(plan):
+    assert plan is recorded_plan
     events.append("verify")
     raise api["Refusal"]("failed readiness")
 
@@ -455,7 +457,7 @@ assert events == ["drain", "restore", "verify", "drain"]
 assert pending.is_file()
 events.clear()
 launcher.apply_preflighted_rollback(record, lambda: events.append("restore"),
-                                   lambda: events.append("verify"), lambda: events.append("replay"))
+                                   lambda plan: events.append("verify") if plan is recorded_plan else sys.exit(1), lambda: events.append("replay"))
 assert events == ["drain", "restore", "verify", "replay"]
 assert not pending.exists()
 PY
