@@ -1,6 +1,7 @@
 """Host-side managed Compose preflight and scoped service control."""
 
 import argparse
+from copy import deepcopy
 import hashlib
 import fcntl
 import json
@@ -41,11 +42,12 @@ def unique_object(pairs):
     return result
 
 
-def command(*args, stage, env=None):
-    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+def command(*args, stage, env=None, input_bytes=None):
+    stdin = subprocess.DEVNULL if input_bytes is None else subprocess.PIPE
+    with subprocess.Popen(args, stdin=stdin, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, start_new_session=True, env=env) as process:
         try:
-            output, _ = process.communicate()
+            output, _ = process.communicate(input_bytes)
         except BaseException:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -96,6 +98,136 @@ def check_daemon():
     info = decode(command("docker", "info", "--format", "{{json .}}", stage="Docker daemon inspection"))
     require(info["OSType"] == "linux" and not any("rootless" in flag for flag in info["SecurityOptions"]),
             "managed launches require a rootful Linux Docker daemon")
+
+
+def verifier_model(model, service, network=None):
+    """Derive a web-only Compose model without ingress or bootstrap credentials."""
+    web = deepcopy(model["services"][service])
+    env = web["environment"]
+    password_target = env.get("PI_ADMIN_PASSWORD_FILE")
+    admin_sources = set()
+    retained = []
+    for grant in web.get("secrets", []):
+        source = grant["source"]
+        target = grant.get("target") or source
+        if not target.startswith("/"):
+            target = "/run/secrets/" + target
+        if target == password_target or source == "pi_admin_password":
+            admin_sources.add(source)
+        else:
+            retained.append(grant)
+    require(not password_target or admin_sources, "cannot identify bootstrap administrator grant")
+
+    def inputs(path):
+        return {(info[0], info[1]) for info in source_snapshot(Path(path)).values()}
+
+    removed = set()
+    for source in admin_sources:
+        removed.update(inputs(model["secrets"][source]["file"]))
+    for grant in retained:
+        require(removed.isdisjoint(inputs(model["secrets"][grant["source"]]["file"])),
+                "bootstrap administrator file is aliased by a verifier grant")
+    for volume in web.get("volumes", []):
+        if volume["type"] == "bind":
+            require(removed.isdisjoint(inputs(volume["source"])),
+                    "bootstrap administrator file is exposed through a verifier bind")
+        else:
+            require(volume["type"] == "volume" and not model["volumes"][volume["source"]].get("driver_opts"),
+                    "unsupported verifier volume source")
+    require(not any(web.get(field) for field in
+                    ("configs", "volumes_from", "external_links", "devices", "privileged", "use_api_socket")),
+            "unsupported verifier attachment")
+    for key in tuple(env):
+        if key.startswith("PI_ADMIN_"):
+            del env[key]
+    web["secrets"] = retained
+    for field in ("ports", "expose", "links", "networks", "network_mode", "depends_on", "container_name"):
+        web.pop(field, None)
+    web["restart"] = "no"
+    result = {"name": model["name"], "services": {service: web}}
+    secrets = {grant["source"]: model["secrets"][grant["source"]] for grant in retained}
+    volumes = {entry["source"]: model["volumes"][entry["source"]]
+               for entry in web.get("volumes", []) if entry["type"] == "volume"}
+    if secrets:
+        result["secrets"] = secrets
+    if volumes:
+        result["volumes"] = volumes
+    if network is None:
+        web["network_mode"] = "none"
+    else:
+        result["networks"] = {"verification": {"name": network, "external": True}}
+        web["networks"] = {"verification": None}
+    return result
+
+
+ADMIN_LOGIN = """
+import json
+import ssl
+import sys
+from urllib.parse import urlencode
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+credential = json.load(sys.stdin)
+opener = build_opener(ProxyHandler({}), NoRedirect(),
+                      HTTPSHandler(context=ssl._create_unverified_context()))
+with opener.open(sys.argv[1] + "/auth", urlencode(credential).encode(), timeout=10) as response:
+    result = json.load(response)["result"]
+if result.get("status") is not True or not result.get("value", {}).get("token"):
+    sys.exit(1)
+"""
+
+
+PEER_PROBE = """
+import errno
+import socket
+import ssl
+import sys
+from urllib.error import URLError
+from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, build_opener
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+scheme, port = sys.argv[1:3]
+opener = build_opener(ProxyHandler({}), NoRedirect(),
+                      HTTPSHandler(context=ssl._create_unverified_context()))
+for host in sys.argv[3:]:
+    try:
+        with opener.open(f"{scheme}://{host}:{port}/healthz/readyz", timeout=3):
+            sys.exit(1)
+    except URLError as error:
+        reason = error.reason
+        if isinstance(reason, (socket.gaierror, TimeoutError)):
+            continue
+        if getattr(reason, "errno", None) not in (errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH):
+            sys.exit(1)
+    except TimeoutError:
+        pass
+"""
+
+
+def verifier_endpoint(container):
+    output = command("docker", "exec", container, "/usr/local/bin/privacyidea_healthcheck.sh",
+                     stage="isolated web readiness").decode().strip()
+    ready = re.fullmatch(r"\[healthcheck\] (https?://127\.0\.0\.1:(\d+))/healthz/readyz is ready", output)
+    require(ready and 1 <= int(ready[2]) <= 65535, "could not identify the isolated readiness endpoint")
+    return ready[1]
+
+
+def verify_admin(container, username, password):
+    require(username and password, "existing administrator credentials are required")
+    payload = json.dumps({"username": username, "password": password}).encode()
+    command("docker", "exec", "-i", container, "python", "-c", ADMIN_LOGIN, verifier_endpoint(container),
+            stage="existing administrator login", input_bytes=payload)
 
 
 def roles(model):
@@ -616,6 +748,114 @@ class Launcher:
         output = command("bash", str(helper), *args, "--app-service", service,
                          stage=f"managed {self.options.action}", env=env)
         sys.stdout.buffer.write(output)
+
+    def verify_isolated(self, model, service, database, checks):
+        """Run checks inside an isolated one-off and remove all temporary attachments."""
+        project = self.options.project
+        name = f"{project}-verify"
+        vendor = model["services"][service]["environment"]["PI_DB_VENDOR"]
+        require(vendor in ("sqlite", "mariadb"), "unsupported verifier backend")
+        require(vendor == "sqlite" if database is None else vendor == "mariadb",
+                "verifier database attachment does not match backend")
+        census = command("docker", "ps", "-a", "--format", "{{.Names}}", stage="verifier census")
+        require(name not in census.decode().splitlines(), "a verifier with this name already exists")
+        with tempfile.TemporaryDirectory(prefix="verifier-", dir=self.store) as temporary:
+            path = Path(temporary) / "compose.json"
+            network = f"{project}-{Path(temporary).name}" if database else None
+            derived = verifier_model(model, service, network)
+            path.write_text(json.dumps(derived), encoding="utf-8")
+            verifier = None
+            created_network = None
+            try:
+                if database:
+                    require(model["services"][service]["environment"].get("PI_DB_HOST") == "pi-db",
+                            "external verifier database is unsupported")
+                    created_network = command("docker", "network", "create", "--internal", network,
+                                              stage="create private verifier network").decode().strip()
+                    command("docker", "network", "connect", "--alias", "pi-db", created_network, database,
+                            stage="attach database for verification")
+                command(*self.prefix, "-f", str(path), "run", "-d", "--no-deps", "--name", name, service,
+                        stage="start isolated verifier")
+                item, = decode(command("docker", "inspect", name, stage="inspect isolated verifier"))
+                labels = item["Config"]["Labels"]
+                require(labels.get("com.docker.compose.project") == project
+                        and labels.get("com.docker.compose.service") == service
+                        and labels.get("com.docker.compose.oneoff", "").lower() == "true",
+                        "unexpected verifier identity")
+                verifier = item["Id"]
+                require(not item["HostConfig"]["PortBindings"]
+                        and not any((item["NetworkSettings"]["Ports"] or {}).values()),
+                        "verifier exposes host ports")
+                memberships = set(item["NetworkSettings"]["Networks"])
+                if network:
+                    private, = decode(command("docker", "network", "inspect", created_network,
+                                              stage="inspect private verifier network"))
+                    require(memberships == {network} and private["Internal"] is True
+                            and set(private["Containers"]) == {database, verifier},
+                            "unexpected verifier network membership")
+                else:
+                    require(item["HostConfig"]["NetworkMode"] == "none"
+                            and memberships <= {"none"}, "SQLite verifier is networked")
+                require(not any(value.startswith("PI_ADMIN_") for value in item["Config"]["Env"]),
+                        "verifier retains bootstrap administrator environment")
+                expected_targets = {entry["target"] for entry in derived["services"][service].get("volumes", [])}
+                for grant in derived["services"][service]["secrets"]:
+                    target = grant.get("target") or grant["source"]
+                    expected_targets.add(target if target.startswith("/") else f"/run/secrets/{target}")
+                require({entry["Destination"] for entry in item["Mounts"]} == expected_targets,
+                        "unexpected verifier mounts")
+                endpoint = self.wait_verifier(verifier)
+                scheme, port = endpoint.split(":")[0], endpoint.rsplit(":", 1)[1]
+                targets = [name]
+                if network:
+                    address = item["NetworkSettings"]["Networks"][network]["IPAddress"]
+                    require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", address), "missing private verifier address")
+                    targets.append(address)
+                peers = model.get("networks", {})
+                for key in ("default", "tls_proxy"):
+                    if key in peers:
+                        peer = peers[key]["name"]
+                        networks = command("docker", "network", "ls", "--format", "{{.Name}}",
+                                           stage="discover verifier peer networks").decode().splitlines()
+                        if peer in networks:
+                            command("docker", "run", "--rm", "--pull", "never", "--network", peer,
+                                    "--read-only", "--entrypoint", "python", item["Image"],
+                                    "-c", PEER_PROBE, scheme, port, *targets, stage=f"prove isolation from {key}")
+                checks(verifier)
+            finally:
+                # A failed Compose run can leave a container behind before returning an ID.
+                if verifier is None:
+                    candidates = self.containers()
+                    for item in candidates:
+                        labels = item["Config"]["Labels"]
+                        if (item["Name"] == f"/{name}" and labels.get("com.docker.compose.service") == service
+                                and labels.get("com.docker.compose.oneoff", "").lower() == "true"):
+                            verifier = item["Id"]
+                            break
+                try:
+                    if verifier:
+                        command("docker", "rm", "-f", verifier, stage="remove isolated verifier")
+                finally:
+                    if created_network:
+                        try:
+                            network_info, = decode(command("docker", "network", "inspect", created_network,
+                                                           stage="inspect verifier network for cleanup"))
+                            if database in network_info["Containers"]:
+                                command("docker", "network", "disconnect", created_network, database,
+                                        stage="detach verifier database")
+                        finally:
+                            command("docker", "network", "rm", created_network, stage="remove verifier network")
+
+    def wait_verifier(self, verifier):
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            state = decode(command("docker", "inspect", "--format", "{{json .State}}", verifier,
+                                   stage="inspect verifier readiness"))
+            require(state["Running"], "isolated verifier stopped before readiness")
+            if state.get("Health", {}).get("Status") == "healthy":
+                return verifier_endpoint(verifier)
+            time.sleep(1)
+        raise Refusal("isolated verifier did not become ready before the deadline")
 
     def wait_service(self, service, expected, seconds):
         def regular():
