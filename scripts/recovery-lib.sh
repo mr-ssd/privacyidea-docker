@@ -48,18 +48,21 @@ resolve_application() {
         APP_SERVICE=$APP_SERVICE_OPTION
         [ "$(stack '.services | has($app)')" = true ] ||
             die "--app-service '$APP_SERVICE' is not a service of the rendered $COMPOSE_FILE (a service behind a profile needs COMPOSE_PROFILES)"
-        [ "$(stack '.services[$app].environment.PI_CRON_MODE // ""')" != true ] ||
+        [ "$(stack '.services[$app].environment.PI_MANAGED_ROLE // ""')" != init ] ||
+            die "--app-service '$APP_SERVICE' is an initializer; select the web service"
+        [ "$(stack '(.services[$app].environment // {}) |
+            (.PI_CRON_MODE == "true" or .PI_MANAGED_ROLE == "cron")')" != true ] ||
             die "--app-service '$APP_SERVICE' is a scheduler (PI_CRON_MODE=true); select the web service"
     else
         declared=$(stack '
             .services | to_entries[]
-            | select((.value.environment // {}) | has("PI_DB_VENDOR") and .PI_CRON_MODE != "true")
+            | select((.value.environment // {}) | has("PI_DB_VENDOR") and .PI_CRON_MODE != "true" and (.PI_MANAGED_ROLE | IN("init", "cron") | not))
             | .key')
         [ -n "$declared" ] ||
             die "no service in $COMPOSE_FILE defines PI_DB_VENDOR for a web role, so the application service cannot be identified"
         eligible=$(stack '
             .services | to_entries[]
-            | select((.value.environment // {}) | .PI_CRON_MODE != "true" and
+            | select((.value.environment // {}) | .PI_CRON_MODE != "true" and (.PI_MANAGED_ROLE | IN("init", "cron") | not) and
                 (.PI_DB_VENDOR | IN("sqlite", "mariadb", "mysql", "postgresql")))
             | .key')
         count=$(printf '%s\n' "$eligible" | grep -c . || true)
@@ -98,10 +101,14 @@ load_project_containers() {
             name: (.Name | ltrimstr("/")),
             service: (.Config.Labels["com.docker.compose.service"] // ""),
             status: (.State.Status // "unknown"),
+            oneoff: ((.Config.Labels["com.docker.compose.oneoff"] // "") | ascii_downcase == "true"),
+            nonweb_role: any(.Config.Env[]?; IN("PI_MANAGED_ROLE=init", "PI_MANAGED_ROLE=cron", "PI_CRON_MODE=true")),
             image: .Image,
             # A web or scheduler role of the application image: it carries the
             # vendor whether the stack or the image sets it.
-            writer_role: any(.Config.Env[]?; . == "PI_CRON_MODE=true" or startswith("PI_DB_VENDOR=")),
+            writer_role: (.Config.Labels["com.docker.compose.service"] == "pi-init" or
+                any(.Config.Env[]?; . == "PI_CRON_MODE=true" or startswith("PI_DB_VENDOR=") or
+                    startswith("PI_MANAGED_ROLE="))),
             # Docker lists a `tmpfs:` entry outside .Mounts.
             mounts: ([.Mounts[]? | {type: .Type, destination: .Destination,
                 source: (if .Type == "volume" then .Name else .Source end)}]
@@ -121,15 +128,15 @@ containers() {
 # source or target of the run.
 resolve_app_container() {
     local names count
-    names=$(containers '.[] | select(.service == $app) | .name')
+    names=$(containers '.[] | select(.service == $app and (.nonweb_role | not)) | .name')
     count=$(printf '%s\n' "$names" | grep -c . || true)
     [ "$count" -gt 0 ] ||
         die "no application container exists for service '$APP_SERVICE' in project '$PROJECT_NAME'. Create one without running bootstrap with: docker compose -f $COMPOSE_FILE create $APP_SERVICE"
     [ "$count" -eq 1 ] ||
         die "service '$APP_SERVICE' has several application containers ($(join_lines "$names")), so the application container is ambiguous; keep only the one that holds the data"
     # shellcheck disable=SC2034 # restore.sh reads the container's network
-    APP_CONTAINER=$(containers '.[] | select(.service == $app) | .id')
-    APP_IMAGE=$(containers '.[] | select(.service == $app) | .image // ""')
+    APP_CONTAINER=$(containers '.[] | select(.service == $app and (.nonweb_role | not)) | .id')
+    APP_IMAGE=$(containers '.[] | select(.service == $app and (.nonweb_role | not)) | .image // ""')
     [ -n "$APP_IMAGE" ] || die "could not read the image of the application container"
 }
 
@@ -183,19 +190,27 @@ resolve_data_mount() {
 # attachment at the data directory. Other project services may stay up. Only a created, exited or dead container is stopped;
 # paused, restarting and unknown states are not.
 require_stopped_writers() {
-    local ids id row name service status relevant active=""
+    local ids id row name service status relevant oneoff active="" regular=0
     ids=$(containers '.[] | select(.status | IN("created", "exited", "dead") | not) | .id')
     while IFS= read -r id; do
         [ -n "$id" ] || continue
         row=$(containers --arg id "$id" '.[] | select(.id == $id)
-            | [.name, .service, .status, (.service == $app or .writer_role)] | join("|")')
-        IFS='|' read -r name service status relevant <<<"$row"
+            | [.name, .service, .status, (.service == $app or .writer_role), .oneoff] | join("|")')
+        IFS='|' read -r name service status relevant oneoff <<<"$row"
         if [ "$relevant" = true ] || shares_data_mount "$id"; then
             active+="${active:+, }service '$service' is $status (container $name)"
+            if [ "$oneoff" = true ]; then
+                active+="; wait for the one-off or stop exact container: docker stop $id"
+            else
+                regular=1
+            fi
         fi
     done <<<"$ids"
-    [ -z "$active" ] ||
-        die "$active; stop it first and keep it stopped until this run ends: docker compose -f $COMPOSE_FILE stop <service>"
+    [ -n "$active" ] || return 0
+    if [ "$regular" = 1 ]; then
+        active+="; stop regular writers first: docker compose -f $COMPOSE_FILE stop <service>"
+    fi
+    die "$active; keep writers stopped until this run ends"
 }
 
 # Whether a container holds, at the data directory, the attachment of any
