@@ -15,10 +15,21 @@ The upgrade recovery path SHALL capture a verified full app tree in the same dra
 - **WHEN** the destination is nonempty, its identity is ambiguous, or it is the failed source
 - **THEN** recovery refuses before copying and preserves both sources
 
+### Requirement: Managed recovery uses the verified canonical deployment
+Managed backup and restore SHALL use the saved canonical model as the sole recovery definition with the recorded project and profiles. Legacy intake SHALL verify the full supplied definition against deployed containers before staging.
+
+#### Scenario: Overrides select the verified recovery target
+- **WHEN** the saved model includes multiple original files, overrides and profiles
+- **THEN** recovery uses its verified web service, actual app-state attachment and effective secret source without reapplying implicit files
+
+#### Scenario: Missing or ambiguous recovery provenance is refused
+- **WHEN** legacy intake or recovery cannot verify service identity, mount or secret mappings, or a same-service one-off makes selection ambiguous
+- **THEN** backup and restore refuse before staging or writes without falling back to a default file
+
 ## MODIFIED Requirements
 
 ### Requirement: Recovery resolves the intended application
-Backup and restore SHALL accept an explicit web service in the selected deployment. Init identified by `PI_MANAGED_ROLE=init` and scheduler services SHALL be ineligible for web selection. Without a selection, each helper SHALL require one eligible web service with a supported database vendor. Backup and full restore SHALL require exactly one corresponding application container.
+Backup and restore SHALL accept an explicit web service in the selected deployment. Init identified by the managed role selector and scheduler services SHALL be ineligible for web selection. Without a selection, each helper SHALL require one eligible web service with a supported database vendor. Backup and full restore SHALL require exactly one corresponding application container.
 
 #### Scenario: One eligible web service resolves without an override
 - **WHEN** the selected deployment has one web service with a supported database vendor and also declares init, a scheduler or both

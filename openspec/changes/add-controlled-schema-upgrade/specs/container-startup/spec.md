@@ -34,9 +34,18 @@ Managed init SHALL distinguish empty, current, older, unreachable and incomplete
 - **AND** web keeps its readiness, hook and direct Tini process handoff contracts
 
 #### Scenario: Managed init accepts only its supported invocation
-- **WHEN** the container is selected with `PI_MANAGED_ROLE=init`
-- **THEN** no argument selects ordinary init and the sole argument `upgrade` selects explicit upgrade
+- **WHEN** the container is selected as managed init
+- **THEN** the default invocation selects ordinary init and only the explicit controlled-upgrade invocation selects migration
 - **AND** unknown or conflicting roles, other arguments to init, and upgrade on another role are refused before setup
+
+#### Scenario: Resolution-only probe returns effective configuration
+- **WHEN** the launcher requests configuration-only resolution for a matching role with read-only inputs and networking disabled
+- **THEN** init and web require both hook phases to return normally, and cron renders privately without hooks
+- **AND** the probe returns a private comparison result without invoking the application factory, opening a database, writing persistent state or granting startup admission
+
+#### Scenario: Invalid resolution-only invocation is refused
+- **WHEN** the resolution-only request has an absent, conflicting or unknown role, extra inputs, an upgrade request or lacks the required isolation
+- **THEN** it refuses before setup and cannot satisfy regular init completion
 
 ## MODIFIED Requirements
 

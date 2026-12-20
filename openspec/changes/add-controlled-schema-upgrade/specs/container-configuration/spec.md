@@ -12,8 +12,18 @@ The host launcher SHALL validate one deployment-wide reference for managed init,
 - **THEN** the launcher refuses before writes even if individual roles would accept their own inputs
 
 #### Scenario: Bare managed startup lacks a validated reference
-- **WHEN** a managed role starts without the launcher's validated reference
+- **WHEN** a managed role starts without its generation's validated reference, or the reference is malformed, mismatched or writable
 - **THEN** startup refuses before writes and directs the operator to managed startup
+
+#### Scenario: Host inputs and consumer grants cannot be verified
+- **WHEN** the launcher encounters mutable or untrusted sources, duplicate model keys, unresolved mappings, source aliases or overlapping effective destinations
+- **THEN** it refuses before writes, including when a consumer can access the bootstrap admin source through a different grant or enclosing mount
+- **AND** the trusted administrator keeps verified local sources fixed throughout their referencing containers' lifetime
+
+#### Scenario: Preflight sees keys absent on a fresh mount
+- **WHEN** config-only probes see intended key paths with absent keys
+- **THEN** they compare sources and paths without generating keys
+- **AND** only init holding applicable exclusions can generate keys after proving the target empty, and consumers require verified keys before admission
 
 #### Scenario: File secrets retain precedence and refusal rules
 - **WHEN** a runtime credential is supplied through its file companion

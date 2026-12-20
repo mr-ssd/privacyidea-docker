@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Managed startup waits for successful initialization
-The root operator stack SHALL require successful regular init for the validated image and target before admitting web and cron. Init SHALL wait for a healthy bundled database when used. Cron SHALL retain its applicable web and database health gates. Caddy SHALL retain its web health gate. Init SHALL use `restart: "no"`, `healthcheck: {disable: true}`, and `stop_grace_period: 2m`.
+The root operator stack SHALL require successful regular init for the validated image and target before admitting web and cron. Init SHALL wait for a healthy bundled database when used. Cron SHALL retain its applicable web and database health gates. Caddy SHALL retain its web health gate. Init SHALL run once without automatic restart or an HTTP health probe and SHALL have a two-minute stop grace.
 
 #### Scenario: Cold managed deployment starts in order
 - **WHEN** the operator starts an empty managed target on SQLite or MariaDB with optional profiles enabled
@@ -21,6 +21,22 @@ The root operator stack SHALL require successful regular init for the validated 
 - **WHEN** init receives SIGTERM during a managed child operation
 - **THEN** it stops dispatch, signals and reaps the active child group before releasing its exclusions, exits nonzero and publishes no completion
 
+### Requirement: Managed operations use a validated deployment generation
+The launcher SHALL accept only supported project-scoped startup, lifecycle, upgrade and recovery operations. It SHALL validate the ordered files and profiles, refuse conflicting implicit inputs and arbitrary passthrough, and use the saved canonical model.
+
+#### Scenario: Supported Compose versions replay the selected deployment
+- **WHEN** the launcher runs on the minimum supported Compose version or the current verification version with ordered overrides and selected profiles
+- **THEN** the canonical model preserves that selection for validation, one-off operations, startup, recreation and stop
+
+#### Scenario: Containers retain their own reference generation
+- **WHEN** a container restarts or stops, or a new managed startup replaces it
+- **THEN** retained containers keep their original read-only reference and replacements receive a newly validated generation
+- **AND** cleanup removes only verified unreferenced generations after considering stopped and one-off containers and preserving rollback inputs
+
+#### Scenario: Unsupported inputs or failed generation cannot authorize writes
+- **WHEN** a request is unsupported, inputs change before dispatch, or a generation is missing, stale or invalid for this invocation
+- **THEN** the launcher refuses before invoking a writer and does not reuse an older admission for a new launch
+
 ### Requirement: Managed bootstrap credentials belong to init
 The operator stack SHALL grant the bootstrap admin credential only to init. Web and cron SHALL receive the runtime credentials needed for their roles.
 
@@ -37,8 +53,15 @@ Ordinary managed startup SHALL refuse pending schema migrations and direct the o
 
 #### Scenario: Explicit upgrade succeeds
 - **WHEN** the operator drains writers, verifies a backup of the database and matching application state, and invokes explicit init for the selected image against an older schema
-- **THEN** `docker compose run --rm --no-deps pi-init upgrade` applies required migrations from that image's installed migration directory within the validated procedure
+- **THEN** a dedicated one-off init applies required migrations from that image's installed migration directory within the validated procedure
 - **AND** regular init for the same reference must succeed before a named one-off verifier checks readiness and retained state without published ports or reachable ingress
+
+#### Scenario: Isolated verifier checks readiness and existing admin
+- **WHEN** upgrade or rollback verifies the selected web service before resuming traffic
+- **THEN** the verifier publishes no ports and uses no network for SQLite or a fresh internal network shared only with the intended MariaDB database
+- **AND** it proves internal readiness and denies default and proxy network peers by name and direct address where assigned
+- **AND** the existing-admin credential enters privately over stdin and is absent from arguments, environment, inspection, grants, files and logs
+- **AND** failed login, unexpected reachability or uncertain isolation blocks release and requires verifier and temporary network cleanup
 
 #### Scenario: Upgrade prerequisites cannot be established
 - **WHEN** the operator cannot verify writer drain, the paired recovery point or the selected image and target
