@@ -6,6 +6,7 @@ CMDLINE_IMAGE := $(if $(filter command line environment,$(origin IMAGE)),$(IMAGE
 CMDLINE_IMAGE_TAG := $(if $(filter command line environment,$(origin IMAGE_TAG)),$(IMAGE_TAG),)
 IMAGE ?= $(if $(REPOSITORY_OWNER),$(REPOSITORY_OWNER)/privacyidea,privacyidea)
 IMAGE_TAG ?= dev
+PI_PROJECT ?= $(or $(COMPOSE_PROJECT_NAME),$(notdir $(CURDIR)))
 
 # One Bash shell per recipe, so each target is a single readable script. Make
 # still expands the recipe first: every shell dollar is written as $$.
@@ -208,7 +209,7 @@ secrets: ## Create missing or empty secret files under secrets/ (never overwrite
 	echo "secrets: $$created file(s) created under $$dir"
 
 run: build secrets ## Build the image, generate secrets, and run the privacyIDEA stack
-	PRIVACYIDEA_IMAGE=$(IMAGE):$(IMAGE_TAG) docker compose -f docker-compose.yml up --no-build pi
+	PRIVACYIDEA_IMAGE=$(IMAGE):$(IMAGE_TAG) env -u COMPOSE_PROJECT_NAME scripts/managed-compose.sh -p "$(PI_PROJECT)" -f docker-compose.yml up
 
 backup: ## Write a verified backup archive of the deployment under backups/
 	@bash scripts/backup.sh $(ARGS)
@@ -244,8 +245,8 @@ cleanup-secrets: ## Delete the generated secret files, including operator-provid
 	rm -rf "$$staging_dir"
 	echo "cleanup-secrets: removed the seven $$dir files and make-owned staging"
 
-cleanup: ## Stop the dev stack, keeping containers, volumes and secret files
-	@docker compose -f docker-compose.yml stop pi pi-cron pi-db
+cleanup: ## Stop managed app services, keeping the database and state
+	@env -u COMPOSE_PROJECT_NAME scripts/managed-compose.sh -p "$(PI_PROJECT)" -f docker-compose.yml stop
 
 test-wiring: ## Run the declared checks/CI wiring guard
 	@set -euo pipefail

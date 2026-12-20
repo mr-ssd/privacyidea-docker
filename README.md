@@ -53,12 +53,15 @@ make build
 Before upgrading, stop any legacy audit rotation and verify a restorable backup. Keep web rotation disabled until you have reviewed its destination and retention.
 
 ```console
+umask 077
+export PI_MANAGED_STORE="$HOME/.local/state/privacyidea-compose"
+mkdir -p -m 0700 "$PI_MANAGED_STORE"
 PI_CRON_AUDIT_ROTATE=false make run
 ```
 
-`make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the privacyIDEA stack with Compose. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
+`make run` builds the image, creates any missing file under the git-ignored `secrets/` directory and starts the managed privacyIDEA stack through the launcher on a local rootful Docker daemon. Log in at <http://localhost:8080> as **admin**, with the password stored in `secrets/pi_admin_password`.
 
-`make run` starts only the web role. The maintenance scheduler is the same image behind an opt-in `cron` profile and can be started with its dependencies in one Compose command (see [Maintenance scheduler](#maintenance-scheduler-pi-cron)).
+`make run` starts the database, runs one-shot initialization, and admits web after init succeeds. To opt into the scheduler, run `scripts/managed-compose.sh -p PROJECT -f docker-compose.yml --profile cron up` with the same project and image as the original launch. Supply each override explicitly with another `-f` in order.
 
 `pi` publishes its plain-HTTP port on the host loopback only (`127.0.0.1:8080`), so the stack serves <http://localhost:8080> on the host and no interface on the network. The login is unchanged. Remote access goes through the optional [TLS reverse proxy](#tls-reverse-proxy-tls-profile); publishing plain HTTP on the network is the deliberate override described under [Publishing privacyIDEA beyond loopback](#publishing-privacyidea-beyond-loopback).
 

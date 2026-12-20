@@ -1,0 +1,485 @@
+"""Host-side managed Compose preflight and scoped service control."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import signal
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ROLES = {"pi-init": "init", "pi": "web", "pi-cron": "cron"}
+STOP_ORDER = ("caddy", "pi-cron", "pi", "pi-init")
+REFERENCE = "/run/pi-managed/reference.json"
+ROLE_PROFILES = {"pi": [], "pi-init": [], "pi-cron": ["cron"], "caddy": ["tls"]}
+
+
+class Refusal(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Refusal(message)
+
+
+def unique_object(pairs):
+    result = {}
+    for name, value in pairs:
+        require(name not in result, "duplicate configuration field")
+        result[name] = value
+    return result
+
+
+def command(*args, stage):
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as process:
+        try:
+            output, _ = process.communicate()
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            except ProcessLookupError:
+                process.wait()
+            raise
+        require(process.returncode == 0, f"{stage} failed (exit {process.returncode})")
+    return output
+
+
+def decode(payload):
+    def invalid_constant(_value):
+        raise Refusal("invalid JSON constant")
+
+    return json.loads(payload, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
+def owned_path(path, *, directory=False):
+    require(path.is_absolute() and path == path.resolve(strict=True), "source path is not canonical")
+    info = path.stat()
+    require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022, "source is writable by another user")
+    require(stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode),
+            "unsupported source type")
+    for ancestor in path.parents:
+        metadata = ancestor.stat()
+        require(metadata.st_uid in (0, os.getuid()) and not metadata.st_mode & 0o022,
+                "unsafe source ancestor")
+    return info
+
+
+def private_directory(path):
+    info = owned_path(path, directory=True)
+    require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
+            and os.access(path, os.W_OK | os.X_OK), "store directory must be operator-owned and private")
+
+
+def check_daemon():
+    require(sys.platform == "linux" and not os.environ.get("DOCKER_HOST"),
+            "managed launches require a local Docker context")
+    context = decode(command("docker", "context", "inspect", stage="Docker context inspection"))
+    host = context[0]["Endpoints"]["docker"]["Host"]
+    require(host.startswith("unix:///") and stat.S_ISSOCK(Path(host[7:]).stat().st_mode),
+            "managed launches require a local Docker socket")
+    info = decode(command("docker", "info", "--format", "{{json .}}", stage="Docker daemon inspection"))
+    require(info["OSType"] == "linux" and not any("rootless" in flag for flag in info["SecurityOptions"]),
+            "managed launches require a rootful Linux Docker daemon")
+
+
+def roles(model):
+    return {service: model["services"][service] for service in ROLES}
+
+
+def source_snapshot(path):
+    if path.is_dir():
+        paths = [path]
+        for parent, directories, files in os.walk(path, followlinks=False):
+            paths.extend(Path(parent) / name for name in (*directories, *files))
+    else:
+        paths = [path]
+    result = {}
+    for item in paths:
+        info = owned_path(item, directory=item.is_dir())
+        result[item] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return result
+
+
+def mount_target(value):
+    path = PurePosixPath(value)
+    require(path.is_absolute() and str(path) == value and ".." not in path.parts,
+            "invalid mount destination")
+    return path
+
+
+def overlaps(left, right):
+    return left == right or left in right.parents or right in left.parents
+
+
+def validate_model(model, project):
+    require(model.get("name") == project, "rendered project differs from selection")
+    for item in model["services"].values():
+        require(not any(
+            value and re.search(r"(?:PASSWORD|SECRET_KEY|PEPPER)$", key)
+            for key, value in item.get("environment", {}).items()
+        ), "embedded credential in rendered model")
+    snapshots = {}
+    secrets = {}
+    mounts = {}
+    for service, role in ROLES.items():
+        item = model["services"][service]
+        env = item["environment"]
+        require(env.get("PI_MANAGED_ROLE") == role and env.get("PI_CRON_MODE", "") in
+                ({"true"} if role == "cron" else {"", "false"}), "inconsistent managed role")
+        require(sorted(item.get("profiles", [])) == ROLE_PROFILES[service],
+                "unexpected managed role profile")
+        require(not any(item.get(key) for key in ("entrypoint", "command", "configs", "privileged",
+                                                   "devices", "volumes_from", "env_file", "user",
+                                                   "pid", "ipc", "tmpfs", "network_mode")),
+                "unsupported managed service override")
+        require(not any(key in env for key in ("PI_DB_PASSWORD", "PI_ADMIN_PASSWORD", "PI_PEPPER",
+                                               "PI_SECRET_KEY", "SQLALCHEMY_DATABASE_URI",
+                                               "PI_MANAGED_GENERATION")), "embedded credential or generation")
+        if role != "init":
+            require(not any(key.startswith("PI_ADMIN_") for key in env), "admin input on a consumer")
+
+        destinations = [mount_target(REFERENCE)]
+        mapping = {}
+        for grant in item.get("secrets", []):
+            spec = model["secrets"][grant["source"]]
+            target = grant.get("target") or grant["source"]
+            target = target if target.startswith("/") else "/run/secrets/" + target
+            target = mount_target(target)
+            require(not any(overlaps(target, prior) for prior in destinations), "overlapping secret mount")
+            destinations.append(target)
+            require(set(spec) <= {"name", "file"} and "file" in spec, "unsupported secret source")
+            path = Path(spec["file"])
+            snapshot = source_snapshot(path)
+            require(len(snapshot) == 1 and path.is_file(), "secret is not a regular file")
+            snapshots.update(snapshot)
+            mapping[str(target)] = path
+        required_files = ("PI_SECRET_KEY_FILE", "PI_PEPPER_FILE")
+        if env.get("PI_DB_VENDOR") != "sqlite":
+            required_files += ("PI_DB_PASSWORD_FILE",)
+        if role == "init":
+            required_files += ("PI_ADMIN_PASSWORD_FILE",)
+        require(all(env.get(name) in mapping for name in required_files),
+                "required credential does not resolve to a declared grant")
+        require(all(value in mapping for name, value in env.items()
+                    if name in {"PI_SECRET_KEY_FILE", "PI_PEPPER_FILE",
+                                "PI_DB_PASSWORD_FILE", "PI_ADMIN_PASSWORD_FILE"}),
+                "credential path does not resolve to a declared grant")
+        secrets[role] = mapping
+
+        app = None
+        visible = {}
+        for entry in item.get("volumes", []):
+            target = mount_target(entry["target"])
+            require(not any(overlaps(target, prior) for prior in destinations), "overlapping input mount")
+            destinations.append(target)
+            if str(target) == "/data/privacyidea":
+                require(entry["type"] == "volume" and not entry.get("volume", {}).get("subpath"),
+                        "managed application state must use a whole named volume")
+                app = entry["source"]
+                continue
+            require(entry["type"] == "bind" and entry.get("read_only") is True,
+                    "extra application inputs must be read-only binds")
+            snapshot = source_snapshot(Path(entry["source"]))
+            snapshots.update(snapshot)
+            visible.update(snapshot)
+        require(app is not None, "managed application volume is missing")
+        mounts[role] = (app, visible)
+
+    require(len({entry[0] for entry in mounts.values()}) == 1, "application volume differs between roles")
+    admin_target = model["services"]["pi-init"]["environment"]["PI_ADMIN_PASSWORD_FILE"]
+    admin = secrets["init"].pop(admin_target)
+    admin_identity = snapshots[admin][:2]
+    require(secrets["web"] == secrets["cron"] == secrets["init"], "runtime secret grants differ")
+    for role in mounts:
+        require(all(snapshots[path][:2] != admin_identity for path in secrets[role].values()),
+                "admin source aliases a runtime secret")
+        require(all(value[:2] != admin_identity for value in mounts[role][1].values()),
+                "admin source is visible through an input mount")
+
+    expected = {"pi": {"pi-db", "pi-init"}, "pi-init": {"pi-db"},
+                "pi-cron": {"pi", "pi-db", "pi-init"}, "caddy": {"pi"}, "pi-db": set()}
+    for service, dependencies in expected.items():
+        require(set(model["services"][service].get("depends_on", {})) == dependencies,
+                "unexpected application dependency")
+    require(sorted(model["services"]["caddy"].get("profiles", [])) == ["tls"],
+            "unexpected proxy profile")
+    return snapshots
+
+
+class Launcher:
+    def __init__(self, options, store):
+        self.options = options
+        self.store = store
+        self.prefix = ("docker", "compose", "-p", options.project)
+        self.profiles = tuple(flag for value in options.profile for flag in ("--profile", value))
+
+    def model(self):
+        files = tuple(flag for path in self.options.file for flag in ("-f", path))
+        return decode(command(*self.prefix, *files, "--profile", "cron", "--profile", "tls",
+                              "config", "--format", "json", stage="Compose rendering"))
+
+    def containers(self):
+        ids = command("docker", "ps", "-aq", "--filter",
+                      f"label=com.docker.compose.project={self.options.project}",
+                      stage="container census").decode().split()
+        return decode(command("docker", "inspect", *ids, stage="container inspection")) if ids else []
+
+    def drain(self, *, remove=False):
+        containers = self.containers()
+        self.verify_store(containers)
+        regular = {service: [] for service in STOP_ORDER}
+        for container in containers:
+            labels = container["Config"]["Labels"]
+            role = labels.get("com.docker.compose.service")
+            if role not in regular:
+                continue
+            oneoff = labels.get("com.docker.compose.oneoff", "").lower() == "true"
+            if oneoff and container["State"]["Status"] not in ("exited", "created", "dead"):
+                raise Refusal(f"drain active one-off {container['Id']} before continuing")
+            if not oneoff:
+                regular[role].append(container["Id"])
+        for service in STOP_ORDER:
+            if regular[service]:
+                command("docker", "stop", *regular[service], stage=f"stop {service}")
+                if remove:
+                    command("docker", "rm", *regular[service], stage=f"remove {service}")
+
+    def pin(self, model):
+        identities = set()
+        for item in roles(model).values():
+            identities.add(command("docker", "image", "inspect", "--format", "{{.Id}}",
+                                   item["image"], stage="application image inspection").decode().strip())
+        require(len(identities) == 1, "managed images differ")
+        image = identities.pop()
+        require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "unrecognized image identity")
+        for item in roles(model).values():
+            item["image"] = image
+            item["pull_policy"] = "never"
+            item.pop("build", None)
+        return image
+
+    def probe(self, image, model, scratch):
+        payloads = []
+        for service, role in ROLES.items():
+            item = model["services"][service]
+            args = ["docker", "run", "--rm", "--pull", "never", "--read-only", "--network", "none",
+                    "--tmpfs", "/tmp:mode=1777", "--entrypoint", "/usr/local/bin/privacyidea_entrypoint.sh"]
+            for key, value in item["environment"].items():
+                if value is not None:
+                    args += ["--env", f"{key}={value}"]
+            for grant in item.get("secrets", []):
+                source = model["secrets"][grant["source"]]["file"]
+                target = grant.get("target") or grant["source"]
+                if not target.startswith("/"):
+                    target = "/run/secrets/" + target
+                args += ["--mount", bind(source, target)]
+            for entry in item["volumes"]:
+                source = scratch if entry["type"] == "volume" else entry["source"]
+                args += ["--mount", bind(source, entry["target"])]
+            payloads.append(decode(command(*args, image, "--resolve-only", role,
+                                           stage=f"{role} configuration probe")))
+        require(payloads[0] == payloads[1] == payloads[2], "effective configuration differs between roles")
+        identity = payloads[0]["identity"]
+        require(set(identity) == {"database", "state", "keys"}, "unexpected probe identity")
+        require(identity["state"] == "/data/privacyidea", "effective application mount differs")
+        return identity
+
+    def verify_store(self, containers):
+        for container in containers:
+            for entry in container["Mounts"]:
+                if entry["Destination"] == REFERENCE:
+                    require(Path(entry["Source"]).parent.parent == self.store, "deployed reference uses another store")
+
+    def prune_generations(self):
+        # Include stopped containers and containers outside this project: a
+        # surviving bind is enough to retain the reference.
+        ids = command("docker", "ps", "-aq", stage="generation census").decode().split()
+        inspected = decode(command("docker", "inspect", *ids, stage="generation reference census")) if ids else []
+        mounts = [entry for item in inspected for entry in item["Mounts"]]
+        for generation in self.store.glob("generation-*"):
+            private_directory(generation)
+            if {entry.name for entry in generation.iterdir()} != {"compose.json", "reference.json"}:
+                continue
+            if any(entry["Type"] == "bind" and overlaps(Path(entry["Source"]), generation)
+                   for entry in mounts):
+                continue
+            shutil.rmtree(generation)
+
+    def up(self):
+        self.verify_store(self.containers())
+        model = self.model()
+        snapshots = validate_model(model, self.options.project)
+        image = self.pin(model)
+        with tempfile.TemporaryDirectory(prefix="probe-", dir=self.store) as temporary:
+            scratch = Path(temporary) / "state"
+            scratch.mkdir(mode=0o755)
+            scratch.chmod(0o755)
+            # Bind visibility also checks that the selected Docker context
+            # sees the operator's actual filesystem.
+            marker = scratch / "host-marker"
+            marker.write_text(scratch.name, encoding="utf-8")
+            marker.chmod(0o444)
+            seen = command("docker", "run", "--rm", "--pull", "never", "--network", "none",
+                           "--read-only", "--mount", bind(marker, "/probe-marker"),
+                           "--entrypoint", "/bin/cat", image, "/probe-marker", stage="daemon bind probe")
+            require(seen == b"state", "daemon cannot read operator files")
+            identity = self.probe(image, model, scratch)
+        for path, expected in snapshots.items():
+            info = owned_path(path, directory=path.is_dir())
+            actual = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            require(actual == expected, "application input changed during preflight")
+
+        generation = Path(tempfile.mkdtemp(prefix="generation-", dir=self.store))
+        reference = generation / "reference.json"
+        reference.write_text(json.dumps({"generation": generation.name, "identity": identity}), encoding="utf-8")
+        reference.chmod(0o444)
+        for item in roles(model).values():
+            item["environment"]["PI_MANAGED_GENERATION"] = generation.name
+            item["volumes"].append({"type": "bind", "source": str(reference), "target": REFERENCE,
+                                    "read_only": True, "bind": {"create_host_path": False}})
+        frozen = generation / "compose.json"
+        frozen.write_text(json.dumps(model), encoding="utf-8")
+        compose = (*self.prefix, "-f", str(frozen))
+        replay = decode(command(*compose, "--profile", "cron", "--profile", "tls",
+                                "config", "--format", "json", stage="frozen model verification"))
+        require(model == replay, "frozen model changed during rendering")
+
+        app_volume_key = next(v["source"] for v in model["services"]["pi"]["volumes"]
+                              if v["target"] == "/data/privacyidea")
+        app_volume = model["volumes"][app_volume_key]["name"]
+        selected_ids = {item["Id"] for item in self.containers()
+                        if item["Config"]["Labels"].get("com.docker.compose.service") in STOP_ORDER}
+        peers = command("docker", "ps", "-q", "--no-trunc", "--filter", f"volume={app_volume}",
+                        stage="shared application volume census").decode().split()
+        require(set(peers) <= selected_ids, "unrelated containers share application state")
+
+        database = [item for item in self.containers()
+                    if item["Config"]["Labels"].get("com.docker.compose.service") == "pi-db"]
+        require(len(database) <= 1, "ambiguous database service")
+        if database:
+            actual = database[0]["Config"]["Labels"].get("com.docker.compose.config-hash")
+            expected = command(*compose, "config", "--hash", "pi-db",
+                               stage="database model comparison").decode().split()
+            require(len(expected) == 2 and expected[0] == "pi-db" and actual == expected[1],
+                    "running database configuration differs from the selected deployment")
+
+        self.drain()
+        command(*compose, "up", "-d", "--no-deps", "--no-recreate", "pi-db", stage="start database")
+        self.wait_service("pi-db", "healthy", 120)
+        try:
+            command(*compose, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "pi-init",
+                    stage="start ordinary init")
+            self.wait_service("pi-init", "completed", 180)
+            command(*compose, "up", "-d", "--no-deps", "--no-build", "--force-recreate", "pi",
+                    stage="start web")
+            self.wait_service("pi", "healthy", 120)
+            if "cron" in self.options.profile:
+                command(*compose, *self.profiles, "up", "-d", "--no-deps", "--no-build",
+                        "--force-recreate", "pi-cron", stage="start scheduler")
+            if "tls" in self.options.profile:
+                command(*compose, *self.profiles, "up", "-d", "--no-deps", "--no-build",
+                        "--force-recreate", "caddy", stage="start proxy")
+        except BaseException:
+            self.drain()
+            raise
+
+    def wait_service(self, service, expected, seconds):
+        def regular():
+            return [item for item in self.containers()
+                    if item["Config"]["Labels"].get("com.docker.compose.service") == service
+                    and item["Config"]["Labels"].get("com.docker.compose.oneoff", "").lower() == "false"]
+
+        candidates = regular()
+        require(len(candidates) == 1, f"cannot identify regular {service} container")
+        identifier = candidates[0]["Id"]
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            items = regular()
+            require(len(items) == 1 and items[0]["Id"] == identifier,
+                    f"{service} changed during verification")
+            state = items[0]["State"]
+            if expected == "completed" and state["Status"] == "exited":
+                require(state["ExitCode"] == 0, f"{service} failed (exit {state['ExitCode']})")
+                return
+            if expected == "healthy" and state.get("Health", {}).get("Status") == "healthy":
+                return
+            require(state["Status"] not in ("dead", "exited"), f"{service} stopped during startup")
+            time.sleep(1)
+        raise Refusal(f"{service} did not become {expected} before the deadline")
+
+
+def bind(source, target):
+    require(not any(ch in str(source) + str(target) for ch in ',\r\n"'), "unsupported bind path")
+    return f"type=bind,source={source},target={target},readonly"
+
+
+def interrupted(_signal, _frame):
+    raise Refusal("interrupted")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-p", required=True, dest="project")
+    parser.add_argument("-f", required=True, action="append", dest="file")
+    parser.add_argument("--profile", choices=("cron", "tls"), action="append", default=[])
+    parser.add_argument("action", choices=("up", "stop", "down", "upgrade", "rollback", "backup", "restore"))
+    options = parser.parse_args()
+    try:
+        os.umask(0o077)
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGINT, interrupted)
+        require(re.fullmatch(r"[a-z0-9][a-z0-9_-]*", options.project), "invalid project name")
+        require(not any(os.environ.get(key) for key in
+                        ("COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "COMPOSE_ENV_FILES")),
+                "implicit Compose selection is unsupported")
+        options.file = [str(Path(file).absolute()) for file in options.file]
+        for file in options.file:
+            owned_path(Path(file))
+        root = Path(os.environ.get("PI_MANAGED_STORE", Path.home() / ".local/state/privacyidea-compose"))
+        private_directory(root)
+        check_daemon()
+        store = root / options.project
+        store.mkdir(mode=0o700, exist_ok=True)
+        private_directory(store)
+        descriptor = os.open(store / "launcher.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+        with os.fdopen(descriptor, "rb") as lock:
+            info = os.fstat(lock.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+                    and stat.S_IMODE(info.st_mode) == 0o600, "invalid project lock")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refusal("another managed action owns this project") from None
+            launcher = Launcher(options, store)
+            if options.action == "up":
+                launcher.up()
+            elif options.action in ("stop", "down"):
+                launcher.drain(remove=options.action == "down")
+                if options.action == "down":
+                    launcher.prune_generations()
+            else:
+                raise Refusal("managed recovery action unavailable")
+    except Refusal as error:
+        print(f"Managed Compose refused: {error}.", file=sys.stderr)
+        return 1
+    except (OSError, KeyError, ValueError, TypeError, IndexError):
+        print("Managed Compose refused: configuration or runtime identity could not be verified.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
