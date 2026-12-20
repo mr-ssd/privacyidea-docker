@@ -17,8 +17,8 @@ Managed init SHALL distinguish empty, current, older, unreachable and incomplete
 
 #### Scenario: Incomplete bootstrap can be retried safely
 - **WHEN** init is interrupted before successful completion and the operator retries
-- **THEN** init resumes only when it can establish which work safely remains, preserving existing valid keys and credentials
-- **AND** otherwise it refuses and identifies the prerequisite or recovery action
+- **THEN** the only permitted remaining bootstrap write is publication of a missing marker after verifying the current schema, required objects, existing admin, intact keys and existing canary under the applicable exclusions
+- **AND** otherwise init refuses, preserves the existing state and identifies the prerequisite or recovery action
 
 #### Scenario: Duplicate init shares a target
 - **WHEN** two init invocations target the same database or shared app state and their writes could conflict
@@ -67,19 +67,25 @@ Standalone web SHALL run privacyIDEA bootstrap — tables, keys and the admin us
 - **THEN** no bootstrap runs, the canary cannot be recorded, and startup refuses to serve instead of starting privacyIDEA
 
 ### Requirement: The encryption key canary is recorded once per database
-Before privacyIDEA serves requests, managed init or standalone web SHALL record a canary in the privacyIDEA configuration table under the reserved key `__enckey_canary_v1` whenever that row is absent, and SHALL leave an existing row unchanged. The canary SHALL be a fixed known plaintext encrypted with the configured encryption key. When the canary cannot be recorded, startup SHALL refuse to serve.
+Standalone web SHALL record an absent canary before serving. Managed init SHALL create it only during the same uninterrupted fresh bootstrap that generates the keys. Both SHALL leave an existing canary unchanged. The canary SHALL hold fixed known plaintext encrypted with the configured key under `__enckey_canary_v1` in the configuration table. A recording failure SHALL block startup.
 
 #### Scenario: First start after bootstrap
-- **WHEN** the configuration table exists and no row holds the reserved canary key
+- **WHEN** standalone web finds the configuration table without a canary, or managed init generates keys and creates the schema and admin in one uninterrupted fresh bootstrap
 - **THEN** a canary encrypted with the configured key is stored before privacyIDEA starts
+- **AND** managed init verifies it before publishing completion
 
 #### Scenario: Re-run over an existing canary
 - **WHEN** a row already holds the reserved canary key
 - **THEN** its stored value is left unchanged and no new value is written, so a canary written with the original key is never replaced
 
 #### Scenario: Upgrade of an existing deployment
-- **WHEN** a database was initialized by an earlier image that recorded no canary
-- **THEN** a canary is recorded by the responsible initialization role before traffic is admitted, and later starts are verified against it
+- **WHEN** standalone web starts against a database initialized by an earlier image that recorded no canary
+- **THEN** a canary is recorded on that start even though bootstrap does not run, and later starts are verified against it
+
+#### Scenario: A populated managed target lacks a verified canary
+- **WHEN** ordinary managed init or explicit upgrade encounters a populated target with a missing, mismatched or unverifiable canary, including a legacy target with an existing bootstrap marker
+- **THEN** init refuses before mutation and directs the operator to restore a verified matching database and app-state pair with a valid canary
+- **AND** it preserves any existing marker and grants no admission from it
 
 #### Scenario: Canary row is not exported or imported
 - **WHEN** `pi-manage config export` runs on a database that holds the canary, or an export that explicitly supplies the reserved key is imported, on a privacyIDEA version that filters instance-internal `__` keys
