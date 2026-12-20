@@ -293,19 +293,21 @@ The published image provides a second role: when `PI_CRON_MODE=true` the contain
 
 **Before the first web start or upgrade**, including `make run` and standalone starts, stop legacy cron, set `PI_CRON_AUDIT_ROTATE=false` on `pi`, and verify a restorable backup. Move all audit settings and explicit opt-outs to the web role before first start, including any file-backed SQLite destination override keys. Review retention before enabling rotation: file-backed SQLite web deployments delete audit rows by default. External audit destinations, including the shipped MariaDB stack, receive the refusal pair, delete nothing, keep their audit rows and need audit backups until SMIT-123. Keep rotation disabled until the destination (file-backed SQLite only) and retention policy have been reviewed. Drain all web owners before changing destination or writer; outside a shared local inode enable only one web replica per destination.
 
-Start the scheduler and its dependencies together after building the matching image. `make build` tags the image with the Makefile defaults, which for this repository is `mr-ssd/privacyidea:dev`; select the same image reference when starting Compose:
+Start the scheduler and its dependencies together after building the image. Use the same `IMAGE` and `IMAGE_TAG` settings for `make build` and `make print-image` if you override either default:
 
 ```console
 make build
 make secrets
-PI_CRON_AUDIT_ROTATE=false PRIVACYIDEA_IMAGE=mr-ssd/privacyidea:dev docker compose --profile cron up -d --no-build pi-cron
+image_ref=$(make -s --no-print-directory print-image)
+PI_CRON_AUDIT_ROTATE=false PRIVACYIDEA_IMAGE="$image_ref" docker compose --profile cron up -d --no-build pi-cron
 ```
 
 Compose waits for a healthy `pi-db` and for `pi` to pass its readiness probe before starting `pi-cron`. If `up` returns an unhealthy dependency while web initialization is still progressing, check `docker compose ps`, wait until `pi` reports healthy, then rerun the same command in the same Compose context:
 
 ```console
 docker compose ps
-PI_CRON_AUDIT_ROTATE=false PRIVACYIDEA_IMAGE=mr-ssd/privacyidea:dev docker compose --profile cron up -d --no-build pi-cron
+image_ref=$(make -s --no-print-directory print-image)
+PI_CRON_AUDIT_ROTATE=false PRIVACYIDEA_IMAGE="$image_ref" docker compose --profile cron up -d --no-build pi-cron
 ```
 
 If web initialization fails or the readiness probe keeps failing, inspect `docker compose logs pi` for initialization errors and the container's Docker health state for probe output, resolve the problem, then retry. Use `docker compose ps -a` to see an exited web container; `docker compose ps -a -q pi` prints its ID for `docker inspect`:

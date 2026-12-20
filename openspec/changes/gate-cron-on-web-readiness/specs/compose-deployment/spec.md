@@ -51,8 +51,9 @@ The operator Compose stack SHALL offer an opt-in scheduler using the web image, 
 - **THEN** Compose waits for the database to report healthy before starting the scheduler
 
 #### Scenario: The inherited volume orders container start, not bootstrap
+This legacy scenario title refers to the previous start-order gate.
 - **WHEN** the web container has started and shares app state with cron while bootstrap is still in progress
-- **THEN** seeing the shared mount does not satisfy the scheduler's web dependency. Compose waits for web health before starting cron.
+- **THEN** Compose keeps cron stopped until web reports healthy, even when the shared mount is available.
 
 #### Scenario: Cold startup waits for healthy dependencies
 - **WHEN** an operator starts the cron service and its dependencies from an uninitialized operator stack
