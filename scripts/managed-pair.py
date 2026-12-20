@@ -35,9 +35,16 @@ def invoke(*args, stage, input_file=None):
     return output
 
 
+def checksum_stream(stream):
+    checksum = hashlib.sha256()
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        checksum.update(block)
+    return checksum.hexdigest()
+
+
 def digest(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return checksum_stream(stream)
 
 
 def snapshot(pair, directory):
@@ -102,8 +109,7 @@ def prove_tree_pair(directory, vendor):
         for name, archive_name in paths.items():
             check(name in members and members[name].isreg(), "required app file is missing or not regular")
             with tree.extractfile(members[name]) as left, named_member(archive, archive_name) as right:
-                check(hashlib.file_digest(left, "sha256").digest() ==
-                      hashlib.file_digest(right, "sha256").digest(),
+                check(checksum_stream(left) == checksum_stream(right),
                       "app tree does not match its format-1 archive")
 
 
