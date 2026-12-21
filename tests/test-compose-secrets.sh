@@ -431,7 +431,7 @@ check_diagnostics() {
     pass
   fi
 
-  grant_diagnostic="$file: service 'pi' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'"
+  grant_diagnostic="$file: service 'pi-init' grant 'pi_admin_password' does not mount at '/run/secrets/pi_admin_password'"
 
   sed "s|      - pi_admin_password$|      - source: pi_admin_password\n        target: renamed_admin_password|" \
     "$repo_root/docker-compose.yml" >"$file"
@@ -440,7 +440,7 @@ check_diagnostics() {
     return
   fi
   expect_exact_failure "a renamed mount target" "$grant_diagnostic" \
-    expect_grant_target "$file" "$rendered" pi pi_admin_password
+    expect_grant_target "$file" "$rendered" pi-init pi_admin_password
 
   sed "s|      - pi_admin_password$|      - source: pi_admin_password\n        target: 'SYNTHETIC-MARKER suffix'|" \
     "$repo_root/docker-compose.yml" >"$file"
@@ -449,7 +449,7 @@ check_diagnostics() {
     return
   fi
   expect_exact_failure "a whitespace-containing target" "$grant_diagnostic" \
-    expect_grant_target "$file" "$rendered" pi pi_admin_password
+    expect_grant_target "$file" "$rendered" pi-init pi_admin_password
 
   # A grant target whose only defect is a trailing line feed: the exact jq
   # comparison must reject it, and the diagnostic must not echo the line feed.
@@ -460,7 +460,7 @@ check_diagnostics() {
     return
   fi
   expect_exact_failure "a grant target ending in a line feed" "$grant_diagnostic" \
-    expect_grant_target "$file" "$rendered" pi pi_admin_password
+    expect_grant_target "$file" "$rendered" pi-init pi_admin_password
 
   # The same defect on a *_FILE value.
   sed "s|      - PI_PEPPER_FILE=/run/secrets/pi_pepper\$|      - \"PI_PEPPER_FILE=/run/secrets/pi_pepper\\\\n\"|" \
@@ -1323,12 +1323,13 @@ app_state_source() {
   ' "$1"
 }
 
-# Succeeds only when web and the scheduler both mount the same effective source.
+# All three managed roles must mount the same effective source.
 app_state_shared() {
-  local web cron
+  local web cron init
+  init="$(app_state_source "$1" pi-init)"
   web="$(app_state_source "$1" pi)"
   cron="$(app_state_source "$1" pi-cron)"
-  [ -n "$web" ] && [ "$web" != "volume:" ] && [ "$web" = "$cron" ]
+  [ -n "$web" ] && [ "$web" != "volume:" ] && [ "$web" = "$cron" ] && [ "$web" = "$init" ]
 }
 
 # Project, services and the resolved database and proxy volume names.
@@ -1337,7 +1338,7 @@ deployment_identity() {
     | {pi_db_data, wp_db_data, caddy_data, caddy_config} | map_values(.name))}' "$1"
 }
 
-# The app-state mount contract: one source for both roles in the default render
+# The app-state mount contract: one source for all managed roles in the default render
 # and under a bind or recorded-volume override, a detectable mismatch when an
 # override names one role only, and unchanged identities throughout.
 check_app_state_mount() {
@@ -1345,7 +1346,7 @@ check_app_state_mount() {
   local name source expected role roles base
 
   for name in default bind legacy web-only; do
-    roles="pi pi-cron"
+    roles="pi pi-cron pi-init"
     source=""
     case "$name" in
       bind) source="$dir/state"; expected="bind:$dir/state" ;;
@@ -1384,11 +1385,11 @@ check_app_state_mount() {
         pass
       fi
     elif ! app_state_shared "$dir/$name.json"; then
-      fail "docker-compose.yml: pi and pi-cron do not mount the same app-state source in the $name render"
+      fail "docker-compose.yml: managed roles do not mount the same app-state source in the $name render"
     else
       pass
     fi
-    base='{"name":"app-state-check","services":["caddy","pi","pi-cron","pi-db","wp","wp-db"],"volumes":{"caddy_config":"app-state-check_caddy_config","caddy_data":"app-state-check_caddy_data","pi_db_data":"app-state-check_pi_db_data","wp_db_data":"app-state-check_wp_db_data"}}'
+    base='{"name":"app-state-check","services":["caddy","pi","pi-cron","pi-db","pi-init","wp","wp-db"],"volumes":{"caddy_config":"app-state-check_caddy_config","caddy_data":"app-state-check_caddy_data","pi_db_data":"app-state-check_pi_db_data","wp_db_data":"app-state-check_wp_db_data"}}'
     if [ "$(deployment_identity "$dir/$name.json")" != "$base" ]; then
       fail "docker-compose.yml: the $name app-state render changes a project, service, database or proxy volume identity"
     else
@@ -1418,8 +1419,8 @@ main() {
   if render "docker-compose.yml" "$tmp/root.json"; then
     check_stack "docker-compose.yml" "$tmp/root.json" \
       "pi_admin_password pi_db_password pi_db_root_password pi_pepper pi_secret_key wp_db_password wp_db_root_password" \
-      "pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" \
-      "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
+      "pi=pi_db_password,pi_pepper,pi_secret_key pi-init=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" \
+      "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_MANAGED_ROLE=web pi-init:PI_MANAGED_ROLE=init pi-init:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-init:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-init:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-init:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
     expect_names "docker-compose.yml" "privacyIDEA image" "$(jq -r '.services.pi.image // empty' "$tmp/root.json")" "privacyidea:dev"
     if jq -r '.services.pi.environment.PI_DB_ARGS // empty' "$tmp/root.json" | grep -q 'ssl_check_hostname'; then
       fail "docker-compose.yml: PI_DB_ARGS carries the TLS-forcing ssl_check_hostname"
@@ -1456,8 +1457,26 @@ main() {
   if render_profile "docker-compose.yml" "$tmp/cron.json"; then
     check_stack "docker-compose.yml (cron profile)" "$tmp/cron.json" \
       "pi_admin_password pi_db_password pi_db_root_password pi_pepper pi_secret_key wp_db_password wp_db_root_password" \
-      "pi=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-cron=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" \
-      "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-cron:PI_CRON_MODE=true pi-cron:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-cron:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-cron:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-cron:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
+      "pi=pi_db_password,pi_pepper,pi_secret_key pi-init=pi_admin_password,pi_db_password,pi_pepper,pi_secret_key pi-cron=pi_db_password,pi_pepper,pi_secret_key pi-db=pi_db_password,pi_db_root_password wp=wp_db_password wp-db=wp_db_password,wp_db_root_password" \
+      "pi:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi:PI_PEPPER_FILE=/run/secrets/pi_pepper pi:PI_MANAGED_ROLE=web pi-init:PI_MANAGED_ROLE=init pi-init:PI_ADMIN_PASSWORD_FILE=/run/secrets/pi_admin_password pi-init:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-init:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-init:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-cron:PI_CRON_MODE=true pi-cron:PI_DB_PASSWORD_FILE=/run/secrets/pi_db_password pi-cron:PI_SECRET_KEY_FILE=/run/secrets/pi_secret_key pi-cron:PI_PEPPER_FILE=/run/secrets/pi_pepper pi-cron:PI_MANAGED_ROLE=cron pi-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/pi_db_root_password pi-db:MARIADB_PASSWORD_FILE=/run/secrets/pi_db_password wp-db:MARIADB_ROOT_PASSWORD_FILE=/run/secrets/wp_db_root_password wp-db:MARIADB_PASSWORD_FILE=/run/secrets/wp_db_password wp:WORDPRESS_DB_PASSWORD_FILE=/run/secrets/wp_db_password"
+    if jq -e '
+      .services as $s
+      | $s["pi-init"] as $init
+      | ($init.restart == "no")
+        and ($init.healthcheck.disable == true)
+        and ($init.stop_grace_period == "2m0s")
+        and ($init.depends_on["pi-db"].condition == "service_healthy")
+        and (($init.ports // []) | length == 0)
+        and all($s.pi, $s["pi-cron"];
+          .image == $init.image
+          and .depends_on["pi-init"].condition == "service_completed_successfully"
+          and (.environment | keys | all(startswith("PI_ADMIN_") | not)))
+        and all($s.pi, $init; (.environment.PI_CRON_MODE // "false") == "false")
+    ' "$tmp/cron.json" >/dev/null; then
+      pass
+    else
+      fail "docker-compose.yml: managed role dependencies, init isolation, or consumer credentials differ from the contract"
+    fi
     expect_names "docker-compose.yml" "scheduler image" "$(jq -r '.services["pi-cron"].image // empty' "$tmp/cron.json")" "privacyidea:dev"
     # The scheduler service itself is part of the contract: presence, opt-in
     # profile, shared app-state volume, stop grace period and readiness ordering.

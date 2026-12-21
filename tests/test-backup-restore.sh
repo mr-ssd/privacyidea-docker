@@ -779,6 +779,29 @@ dk unpause "${PROJECT}-pi-cron-1" >/dev/null || fail "resuming the scheduler fai
 compose stop pi-app pi-cron >/dev/null 2>&1 || fail "draining web and cron failed"
 backup_accepted "$COMPOSE_FILE"
 
+scenario "initializer selection and one-off writer refusal use role and project identity"
+render_variant managed-init '
+    .services["pi-init"] = {
+        image: .services["pi-app"].image,
+        profiles: ["init-test"],
+        entrypoint: ["sleep", "infinity"],
+        environment: {
+            PI_MANAGED_ROLE: "init",
+            PI_DB_VENDOR: .services["pi-app"].environment.PI_DB_VENDOR
+        }
+    }'
+COMPOSE_PROFILES=init-test backup_accepted "$VARIANT"
+COMPOSE_PROFILES=init-test expect_backup_refusal "is an initializer" "$VARIANT" --app-service pi-init
+COMPOSE_PROFILES=init-test expect_restore_refusal "is an initializer" "$VARIANT" --app-service pi-init
+init_id=$(timeout "$HELPER_TIMEOUT" docker compose -f "$VARIANT" --profile init-test \
+    run -d --no-deps --name "${PROJECT}-active-init" pi-init) ||
+    fail "could not start a disposable one-off initializer"
+expect_backup_refusal "docker stop $init_id" "$COMPOSE_FILE"
+expect_restore_refusal "docker stop $init_id" "$COMPOSE_FILE"
+expect_restore_refusal "docker stop $init_id" "$COMPOSE_FILE" --secrets-only
+dk rm -fv "$init_id" >/dev/null || fail "removing the one-off initializer failed"
+backup_accepted "$COMPOSE_FILE"
+
 scenario "a writer that starts while a restore verifies is refused before the first write"
 # The first checksum call comes after the opening writer check has passed.
 mkdir "$WORKDIR/shim-race"

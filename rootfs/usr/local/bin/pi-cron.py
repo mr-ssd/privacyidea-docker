@@ -278,7 +278,7 @@ def readiness(uri):
         refuse("[pi-cron] refused: privacyIDEA schema missing")
     if result.returncode != 0:
         refuse("[pi-cron] refused: database unavailable")
-    if os.environ.get("PI_SKIP_BOOTSTRAP", "") != "true":
+    if os.environ.get("PI_MANAGED_ROLE") == "cron" or os.environ.get("PI_SKIP_BOOTSTRAP") != "true":
         marker = os.path.join(data_dir(), ".privacyidea_initialized")
         if not os.path.isfile(marker):
             refuse("[pi-cron] refused: web bootstrap incomplete")

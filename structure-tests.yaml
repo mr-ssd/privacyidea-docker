@@ -43,6 +43,12 @@ fileExistenceTests:
     path: "/usr/local/bin/enckey-canary.py"
     shouldExist: true
     permissions: "-rwxr-xr-x"
+  - name: "Managed initialization script"
+    path: "/usr/local/bin/privacyidea-init.py"
+    shouldExist: true
+  - name: "Managed configuration script"
+    path: "/usr/local/bin/privacyidea-managed-config.py"
+    shouldExist: true
   - name: "Scheduler script"
     path: "/usr/local/bin/pi-cron.py"
     shouldExist: true
@@ -135,9 +141,9 @@ commandTests:
         print("enckey canary runs before gunicorn")
         PY
     exitCode: 0
-  - name: "Scheduler script compiles"
+  - name: "Scheduler and managed scripts compile"
     command: "/opt/privacyidea/bin/python"
-    args: ["-m", "py_compile", "/usr/local/bin/pi-cron.py", "/opt/privacyidea/audit_rotation.py", "/opt/privacyidea/gunicorn_conf.py"]
+    args: ["-m", "py_compile", "/usr/local/bin/pi-cron.py", "/usr/local/bin/privacyidea-init.py", "/usr/local/bin/privacyidea-managed-config.py", "/opt/privacyidea/audit_rotation.py", "/opt/privacyidea/gunicorn_conf.py"]
     exitCode: 0
   - name: "Entrypoint selects the scheduler role before mount selection and hooks"
     command: "bash"
@@ -159,11 +165,13 @@ commandTests:
         condition = first("role condition", lambda line: "PI_CRON_MODE" in line and '= "true"' in line)
         scheduler_exec = first("scheduler exec", lambda line: line.lstrip().startswith(
             "exec /opt/privacyidea/bin/python /usr/local/bin/pi-cron.py"))
-        mount = first("mount-directory selection", lambda line: "/etc/privacyidea/mount" in line)
-        pre_configure = first("pre-configure hook", lambda line:
-                              "execute_scripts /usr/local/privacyidea/scripts/pre-configure" in line)
-        pre_startup = first("pre-startup hook", lambda line:
-                             "execute_scripts /usr/local/privacyidea/scripts/pre-startup" in line)
+        standalone = lines[condition:]
+        mount = condition + next(i for i, line in enumerate(standalone)
+                                 if "/etc/privacyidea/mount" in line)
+        pre_configure = condition + next(i for i, line in enumerate(standalone)
+                                         if "execute_scripts /usr/local/privacyidea/scripts/pre-configure" in line)
+        pre_startup = condition + next(i for i, line in enumerate(standalone)
+                                       if "execute_scripts /usr/local/privacyidea/scripts/pre-startup" in line)
         gunicorn = [index for index, line in enumerate(lines)
                     if line.lstrip().startswith("exec /opt/privacyidea/bin/gunicorn")]
 

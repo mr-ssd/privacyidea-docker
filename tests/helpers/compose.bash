@@ -47,7 +47,7 @@ _compose_cleanup() {
 # checked by the compose hardening suites.
 _compose_required_files="docker-compose.yml example/docker-compose-posgresql.yml"
 _compose_fixture_files="docker-compose-test.yml docker-compose-backup-test.yml"
-_compose_expected_services="docker-compose.yml:pi,pi-cron,pi-db,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"
+_compose_expected_services="docker-compose.yml:pi,pi-cron,pi-db,pi-init,wp,wp-db example/docker-compose-posgresql.yml:privacyidea,postgresql"
 _compose_probe_command='CMD /usr/local/bin/privacyidea_healthcheck.sh'
 _compose_probe_command_array='["CMD","/usr/local/bin/privacyidea_healthcheck.sh"]'
 _compose_probe_services="docker-compose.yml:pi example/docker-compose-posgresql.yml:privacyidea"
