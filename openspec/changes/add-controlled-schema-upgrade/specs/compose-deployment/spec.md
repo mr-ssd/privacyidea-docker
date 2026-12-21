@@ -41,7 +41,7 @@ The launcher SHALL accept only supported project-scoped startup, lifecycle, upgr
 - **WHEN** an operator starts or recreates a selected managed deployment with only the supported optional scheduler and proxy profiles
 - **THEN** startup targets web with its managed init and bundled database dependencies and enables only the selected optional services, without starting unrelated workloads or recreating a running database
 - **AND** stop drains proxy, cron, web and regular init in that order without starting missing containers; removal affects only those stopped regular containers and retains the database, volumes, networks and unrelated services
-- **AND** active one-offs are identified individually, and upgrade and rollback release only the recorded application set after verification
+- **AND** active one-offs are identified individually, and upgrade releases only the recorded application set after verification
 
 #### Scenario: Supported Compose versions replay the selected deployment
 - **WHEN** the launcher runs on the minimum supported Compose version or the current verification version with ordered overrides and selected profiles
@@ -50,11 +50,15 @@ The launcher SHALL accept only supported project-scoped startup, lifecycle, upgr
 #### Scenario: Containers retain their own reference generation
 - **WHEN** a container restarts or stops, or a new managed startup replaces it
 - **THEN** retained containers keep their original read-only reference and replacements receive a newly validated generation
-- **AND** cleanup removes only verified unreferenced generations after considering stopped and one-off containers and preserving rollback inputs
+- **AND** cleanup removes only verified unreferenced generations after considering stopped and one-off containers and preserving recovery inputs
 
 #### Scenario: Unsupported inputs or failed generation cannot authorize writes
 - **WHEN** a request is unsupported, inputs change before dispatch, or a generation is missing, stale or invalid for this invocation
 - **THEN** the launcher refuses before invoking a writer and does not reuse an older admission for a new launch
+
+#### Scenario: A rollback request is refused
+- **WHEN** an operator requests automated rollback through the managed launcher
+- **THEN** the unsupported request is rejected without changing deployment state
 
 ### Requirement: Managed bootstrap credentials belong to init
 The operator stack SHALL grant the bootstrap admin credential only to init. Web and cron SHALL receive the runtime credentials needed for their roles.
@@ -71,16 +75,16 @@ Ordinary managed startup SHALL refuse pending schema migrations and direct the o
 - **THEN** ordinary startup does not migrate that database or admit the application roles and identifies the controlled upgrade path
 
 #### Scenario: Explicit upgrade succeeds
-- **WHEN** the operator drains writers, verifies a backup of the database and matching application state, and invokes explicit init for the selected image against an older schema
+- **WHEN** the operator invokes the public controlled upgrade against an older schema and preflight confirms writer drain, the matching recovery pair and verifier inputs
 - **THEN** a dedicated one-off init applies required migrations from that image's installed migration directory within the validated procedure
-- **AND** regular init for the same reference must succeed before a named one-off verifier checks readiness and retained state without published ports or reachable ingress
+- **AND** regular init for the same reference must succeed before a named one-off verifier checks readiness and retained state without published ports or reachable ingress before the recorded services resume
 
 #### Scenario: Isolated verifier checks readiness and existing admin
-- **WHEN** upgrade or rollback verifies the selected web service before resuming traffic
+- **WHEN** controlled upgrade verifies the selected web service before resuming traffic
 - **THEN** the verifier publishes no ports and uses no network for SQLite or a fresh internal network shared only with the intended MariaDB database
 - **AND** it proves internal readiness and denies default and proxy network peers by name and direct address where assigned
 - **AND** every verifier, including one derived from legacy web, excludes bootstrap admin inputs, grants and aliases before the existing-admin credential enters privately over stdin
-- **AND** inability to exclude access or start the stripped prior image blocks release; original grants are restored only for normal prior-stack replay after verification passes
+- **AND** inability to exclude access or run the stripped verifier blocks release
 - **AND** failed login, unexpected reachability or uncertain isolation blocks release and requires verifier and temporary network cleanup
 
 #### Scenario: Upgrade prerequisites cannot be established
@@ -88,49 +92,49 @@ Ordinary managed startup SHALL refuse pending schema migrations and direct the o
 - **THEN** the procedure stops before schema mutation and identifies what must be resolved
 
 #### Scenario: Failed upgrade keeps traffic closed
-- **WHEN** explicit init fails or post-upgrade checks cannot verify the expected result
-- **THEN** the procedure keeps traffic closed and requires paired restoration after possible writes
-- **AND** the verified full app tree is restored into a distinct empty destination, with the corresponding database restored as required for the engine
-- **AND** the stripped verifier validates the recovered sources against the prior image and saved configuration before normal replay with the original grants
+- **WHEN** migration fails, completion is uncertain, or verification or verifier cleanup fails
+- **THEN** the upgrade exits nonzero, keeps application writers and traffic stopped, preserves the verified recovery pair and identifies the failed stage
+- **AND** it directs the operator to manual recovery without retrying migration, restarting the prior image or automatically rolling back
+- **AND** the existing manual restore procedure uses full SQLite restore or separately imports the MariaDB dump and restores the matching app state and keys; secrets-only restore performs neither MariaDB step
 
-### Requirement: Upgrade and rollback use a recorded verification plan
-Before schema writes, the operator SHALL verify the matching recovery pair and required verifier inputs using an isolated restored copy. Both release paths SHALL require the respective pinned image's expected revision, applicable existing key and canary checks, isolated readiness and existing-admin login. Selected optional checks SHALL be confirmed before migration and retained on rollback.
+### Requirement: Controlled upgrade uses a recorded verification plan
+Before schema writes, the operator SHALL confirm the matching recovery pair and required verifier inputs using an isolated scratch copy. Upgrade release SHALL require the selected image's expected revision, applicable existing key and canary checks, isolated readiness and existing-admin login. The operator SHALL confirm selected optional checks before migration.
 
-#### Scenario: Mandatory evidence is verified on both paths
-- **WHEN** the operator prepares an upgrade and later verifies either release path
-- **THEN** preflight proves the prior revision, key pairing, readiness and existing-admin login on the isolated restored copy without modifying the saved recovery point
-- **AND** upgrade verification requires the selected image's head, and rollback verification requires the prior image's head against restored state, with applicable key and canary checks, isolated readiness and existing-admin login on both paths
+#### Scenario: Mandatory evidence is verified before writes and before release
+- **WHEN** the operator prepares and verifies a controlled upgrade
+- **THEN** preflight confirms the pair, prior revision, key pairing, isolated readiness, existing administrator access and private credential input on the scratch copy without replacing live data or changing the saved archive
+- **AND** after migration the verifier checks the selected image's expected head, applicable existing keys and canary, isolated readiness and fresh existing-admin login before traffic resumes
 
 #### Scenario: Optional evidence is classified before login
-- **WHEN** preflight prepares the verification plan
-- **THEN** read-only inspection of the drained state and effective configuration for both paths records each check as selected, available but unselected, or not applicable with the specific reason
-- **AND** zero case-insensitive HOTP enrollments or no pre-migration entry with a nonempty signature in the configured audit store makes the respective check not applicable; disabled signing makes new signatures not applicable on that path
-- **AND** failed inspection records unknown and unselected unless the check was requested, never establishes absence, and blocks migration if the inspection is required
+- **WHEN** preflight prepares the upgrade verification plan
+- **THEN** read-only inspection of drained state and effective configuration records each check as selected, available but unselected, or not applicable with a specific reason
+- **AND** zero case-insensitive HOTP rows or no pre-migration nonempty signature candidate in the configured store makes the respective check not applicable; disabled effective signing makes new signatures not applicable
+- **AND** failed inspection leaves availability unknown and unselected unless requested, never establishes absence and blocks migration if required
 
-#### Scenario: Selected checks require usable inputs on both paths
-- **WHEN** the operator selects next-HOTP authentication, historical signature verification or new signature verification
-- **THEN** preflight confirms the usable enrollment and account, valid code and any PIN including after restoration of the earlier counter; or the specific retained entry, verification key and working verification; or enabled signing, usable keys and a distinguishable auditable action without requiring historical rows, respectively
+#### Scenario: Selected checks require usable upgrade inputs
+- **WHEN** an operator selects next-HOTP authentication, historical signature verification or new signature verification
+- **THEN** preflight confirms the usable enrollment and account, next valid code and any PIN; or the specific retained entry, verification key and working verification; or enabled signing, usable keys and a distinguishable auditable action without requiring historical rows, respectively
 - **AND** preflight consumes no HOTP code, stores no codes, PINs or seeds, and does not enroll a token, enable signing or manufacture history to qualify production
-- **AND** missing evidence, inputs or a reliable check on either path blocks migration
+- **AND** missing evidence, inputs or a reliable check blocks migration
 
 #### Scenario: Selected verification failure keeps traffic closed
-- **WHEN** a selected check fails, becomes unavailable or yields an indeterminate outcome after upgrade or rollback
-- **THEN** traffic remains closed and rollback retains the same selections
+- **WHEN** a selected check fails, becomes unavailable or yields an indeterminate outcome after migration
+- **THEN** traffic remains closed
 - **AND** a new audit entry never substitutes for missing historical evidence, and a nonempty signature alone never establishes validity
 
 #### Scenario: Unselected checks do not gate release
 - **WHEN** an optional check is unselected, including due to absent enrollment, absent signed history or disabled signing
-- **THEN** its status and any specific absence reason are recorded, and release can proceed once mandatory and any selected checks pass
+- **THEN** its status and specific absence reason, if applicable, are recorded and release can proceed once mandatory and any selected checks pass
 
 #### Scenario: Seeded integration proves retained and new evidence
-- **WHEN** disposable SQLite and MariaDB integration fixtures exercise upgrade and rollback
+- **WHEN** disposable SQLite and MariaDB fixtures exercise the public upgrade from an older revision through traffic release
 - **THEN** each fixture requires a pre-backup enrolled test HOTP with controlled counter state, retained signing keys and an identified signed audit entry
-- **AND** after each path, the next valid HOTP authenticates, the identified historical signature verifies and a distinct new entry is generated and its signature verifies
+- **AND** after actual migration, mandatory verification and next HOTP authentication succeed, the identified historical signature verifies and a distinct new signed entry verifies before traffic release
 - **AND** missing seed evidence fails the fixture
 
-#### Scenario: Unseeded integration verifies both release paths
-- **WHEN** disposable SQLite and MariaDB fixtures with no enrollment, no signed history and signing disabled exercise upgrade and rollback
-- **THEN** the mandatory checks pass and each absent optional check is explicitly recorded as not applicable
+#### Scenario: Unseeded integration verifies the public upgrade
+- **WHEN** disposable SQLite and MariaDB fixtures with no enrollment, no signed history and signing disabled exercise the public upgrade
+- **THEN** the revision advances, mandatory checks pass, each absent optional check is explicitly recorded as not applicable and traffic is released
 
 ## MODIFIED Requirements
 

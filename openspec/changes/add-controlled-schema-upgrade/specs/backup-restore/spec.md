@@ -1,19 +1,15 @@
 ## ADDED Requirements
 
-### Requirement: Controlled upgrade recovery restores an exact offline app tree
-The upgrade recovery path SHALL capture a verified full app tree in the same drained interval as its paired database recovery point. It SHALL restore the tree into a distinct empty destination and verify exact contents and metadata before attachment. Legacy format-1 archives SHALL remain supported.
+### Requirement: Controlled upgrade preflight verifies the matching recovery pair
+Preflight SHALL capture and verify the complete app tree and matching database backup in the same drained interval on SQLite and MariaDB. Verification SHALL use a private scratch copy and preserve live state and the saved recovery point. Legacy format-1 archives SHALL remain supported.
 
 #### Scenario: Paired capture includes optional files and sidecars
 - **WHEN** the drained deployment is backed up for a controlled SQLite or MariaDB upgrade
 - **THEN** the recovery point binds the complete app tree, including hidden entries and any SQLite sidecars, to the correct database and prior deployment
 
-#### Scenario: Clean destination restores the exact recorded tree
-- **WHEN** paired recovery restores into a distinct empty volume or directory
-- **THEN** the result matches the saved inventory, contents, ownership, permissions and link targets before attachment, including absence of files missing from the saved tree
-
-#### Scenario: Destination is nonempty or cannot be established as distinct
-- **WHEN** the destination is nonempty, its identity is ambiguous, or it is the failed source
-- **THEN** recovery refuses before copying and preserves both sources
+#### Scenario: Preflight cannot verify the matching pair
+- **WHEN** source identity, app state, keys, database revision or backup integrity cannot be verified on the isolated copy
+- **THEN** preflight refuses before schema writes without replacing live state or modifying the saved recovery point
 
 ### Requirement: Managed recovery uses the verified canonical deployment
 Managed backup and restore SHALL use the saved canonical model as the sole recovery definition with the recorded project and profiles. Legacy intake SHALL verify the full supplied definition against deployed containers before staging.
