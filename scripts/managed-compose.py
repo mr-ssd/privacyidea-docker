@@ -792,6 +792,36 @@ class Launcher:
             finally:
                 command("docker", "network", "rm", network, stage="remove recovery database network")
 
+    def upgrade(self):
+        pending = self.store / "migration-pending.json"
+        require(not pending.exists() and not pending.is_symlink(),
+                "a prior migration requires manual recovery")
+        try:
+            with open("/dev/tty", "r", encoding="utf-8") as terminal, \
+                 open("/dev/tty", "w", encoding="utf-8") as prompt:
+                prompt.write("Existing administrator account: ")
+                prompt.flush()
+                username = terminal.readline().strip()
+                require(username, "existing administrator account is required")
+                prompt.write("Optional checks (blank for mandatory checks only): ")
+                prompt.flush()
+                selection = terminal.readline()
+                require(selection and not selection.strip(), "requested optional checks are unavailable")
+        except OSError:
+            raise Refusal("upgrade requires a private operator terminal") from None
+
+        target, compose = self.prepare_managed_launch()
+        record = Path(tempfile.mkdtemp(prefix="upgrade-", dir=self.store))
+        print(f"Recovery record: {record}", flush=True)
+        database, prior = self.migration_preflight(record, target, username)
+        database_id = database["Id"] if target["services"]["pi"]["environment"]["PI_DB_VENDOR"] == "mariadb" else None
+
+        def verify(plan):
+            self.verify_migration_path(target, "pi", database_id, None, plan, "upgrade",
+                                       lambda: read_verifier_login(username), {})
+
+        self.apply_preflighted_upgrade(compose, database["Id"], record, verify, prior["profiles"])
+
     def migration_preflight(self, record, target, username):
         frozen, web, database, selection = self.capture_prior_deployment(record)
         prior, app_volume, database_volume = self.stage_prior_record(record, frozen, web)
@@ -1390,8 +1420,10 @@ def main():
                     launcher.prune_generations()
             elif options.action in ("backup", "restore"):
                 launcher.recovery()
+            elif options.action == "upgrade":
+                launcher.upgrade()
             else:
-                raise Refusal("managed migration action unavailable")
+                raise Refusal("automated rollback is deferred; use the manual recovery runbook")
     except Refusal as error:
         print(f"Managed Compose refused: {error}.", file=sys.stderr)
         return 1
