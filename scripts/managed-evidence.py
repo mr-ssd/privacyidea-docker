@@ -79,7 +79,16 @@ def inspect(config):
         hotp = presence(lambda: has_hotp(connection))
 
     signing = config.get("PI_AUDIT_NO_SIGN", False)
+    url = make_url(uri)
+    database = url.database
+    if url.get_backend_name() == "sqlite":
+        database = str(Path("/" + database.lstrip("/")).resolve())
     return {
+        "identity": {
+            "database": [url.drivername, url.username, url.host, url.port, database],
+            "state": str(Path(config["PI_DATA_DIR"]).resolve()),
+            "keys": {name: str(Path(config[name]).resolve()) for name in KEY_FIELDS},
+        },
         "revision": heads[0],
         "canary_present": has_canary,
         "hotp": hotp,

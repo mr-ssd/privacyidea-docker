@@ -1,6 +1,7 @@
 """Host-side managed Compose preflight and scoped service control."""
 
 import argparse
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 from getpass import getpass, GetPassWarning
@@ -197,7 +198,7 @@ def inspect_upgrade_evidence(container, config):
     output = command("docker", "exec", "-i", container, "python", "-", config or "",
                      input_bytes=probe.read_bytes(), stage="read-only upgrade evidence")
     result = decode(output)
-    require(set(result) == {"revision", "canary_present", *EVIDENCE_REASONS}
+    require(set(result) == {"revision", "canary_present", "identity", *EVIDENCE_REASONS}
             and re.fullmatch(r"[A-Za-z0-9_]+", result["revision"])
             and isinstance(result["canary_present"], bool)
             and all(result[name] in ("available", "absent", "unknown") for name in EVIDENCE_REASONS),
@@ -661,6 +662,169 @@ class Launcher:
         except BaseException:
             self.drain()
             raise
+
+    def capture_prior_deployment(self, record):
+        """Freeze the deployed prior model and capture its drained recovery pair."""
+        private_directory(record)
+        require(record.parent == self.store, "recovery record is outside the project store")
+        containers = self.containers()
+        self.verify_store(containers)
+        regular = {}
+        for item in containers:
+            labels = item["Config"]["Labels"]
+            name = labels.get("com.docker.compose.service")
+            if name in {*STOP_ORDER, "pi-db"} and labels.get("com.docker.compose.oneoff", "").lower() == "false":
+                require(name not in regular, "ambiguous prior service")
+                regular[name] = item
+        require("pi" in regular and "pi-db" in regular, "prior web and database must be identifiable")
+        web = regular["pi"]
+        database = regular["pi-db"]
+        require(database["State"].get("Health", {}).get("Status") == "healthy", "prior database is not healthy")
+        frozen = record / "prior-compose.json"
+        reference = [item for item in web["Mounts"] if item["Destination"] == REFERENCE]
+        if reference:
+            require(len(reference) == 1 and reference[0]["Type"] == "bind" and not reference[0]["RW"],
+                    "prior managed reference is ambiguous")
+            generation = Path(reference[0]["Source"]).parent
+            private_directory(generation)
+            for path in (generation / "compose.json", generation / "selection.json"):
+                info = owned_path(path)
+                require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+                        "prior generation is not private")
+            original = decode((generation / "selection.json").read_bytes())
+            saved = decode((generation / "compose.json").read_bytes())
+            require(saved["services"]["pi"]["image"] == web["Image"], "prior image differs from generation")
+            profiles = original["profiles"]
+            files = original["files"]
+        else:
+            labels = web["Config"]["Labels"]
+            files = labels["com.docker.compose.project.config_files"].split(",")
+            require(all(files), "legacy Compose files are unavailable")
+            for file in files:
+                owned_path(Path(file))
+            profiles = [profile for profile, role in (("cron", "pi-cron"), ("tls", "caddy")) if role in regular]
+            args = tuple(flag for file in files for flag in ("-f", file))
+            saved = decode(command(*self.prefix, *args, "--profile", "cron", "--profile", "tls",
+                                   "config", "--format", "json", stage="render prior legacy deployment"))
+            self.freeze_legacy_recovery(saved, "pi", web, frozen)
+        require(set(profiles) <= {"cron", "tls"}, "unsupported prior profiles")
+        require(saved["name"] == self.options.project, "prior Compose project differs")
+        app = [entry for entry in web["Mounts"] if entry["Destination"] == "/data/privacyidea"]
+        require(len(app) == 1 and app[0]["Type"] == "volume", "prior app state must be a named volume")
+        mount = next(entry for entry in saved["services"]["pi"]["volumes"] if entry["target"] == "/data/privacyidea")
+        require(mount["type"] == "volume" and saved["volumes"][mount["source"]]["name"] == app[0]["Name"],
+                "prior app volume differs from the deployed mount")
+
+        db_hash = command(*self.prefix, *(("-f", str(frozen)) if not reference else
+                          ("-f", str(generation / "compose.json"))), "config", "--hash", "pi-db",
+                          stage="verify prior database service").decode().split()
+        require(db_hash == ["pi-db", database["Config"]["Labels"].get("com.docker.compose.config-hash")],
+                "prior database differs from the deployed definition")
+        db_image = command("docker", "image", "inspect", "--format", "{{.Id}}",
+                           saved["services"]["pi-db"]["image"], stage="pin prior database").decode().strip()
+        require(db_image == database["Image"], "prior database image differs")
+        frozen.write_text(json.dumps(saved), encoding="utf-8")
+        deployment = {"files": files, "profiles": profiles, "web": web["Id"], "database": database["Id"],
+                      "database_image": db_image}
+        (record / "prior-selection.json").write_text(json.dumps(deployment), encoding="utf-8")
+        self.drain()
+        helper = Path(__file__).resolve().with_name("backup.sh")
+        env = dict(os.environ, COMPOSE_PROJECT_NAME=self.options.project,
+                   COMPOSE_PROFILES=",".join(profiles), PI_COMPOSE_FILE=str(frozen),
+                   PI_BACKUP_DIR=str(record / "backups"))
+        command("bash", str(helper), "--capture-pair", str(record / "pair"), "--app-service", "pi",
+                stage="capture drained prior deployment", env=env)
+        return frozen, web, database, deployment
+
+    def stage_prior_record(self, record, frozen, web):
+        """Restore a private verification copy without replacing deployed inputs."""
+        model = decode(frozen.read_bytes())
+        vendor = model["services"]["pi"]["environment"]["PI_DB_VENDOR"]
+        suffix = record.name + "-" + Path(tempfile.mkdtemp(prefix="copy-", dir=record)).name
+        application = f"{self.options.project}-{suffix}-app"
+        database = f"{self.options.project}-{suffix}-db" if vendor == "mariadb" else None
+        options = argparse.Namespace(app_volume=application, database_volume=database, force=False,
+                                     secrets_only=False, identity=None)
+        self.stage_recovery_pair(frozen, "pi", web, str(record / "pair" / "format-1.tar.gz"), options)
+        for service in ROLES:
+            for volume in model["services"].get(service, {}).get("volumes", []):
+                if volume["target"] == "/data/privacyidea":
+                    model["volumes"][volume["source"]] = {"name": application, "external": True}
+        if database:
+            for volume in model["services"]["pi-db"]["volumes"]:
+                if volume["target"] == "/var/lib/mysql":
+                    model["volumes"][volume["source"]] = {"name": database, "external": True}
+        return model, application, database
+
+    @contextmanager
+    def recovered_database(self, volume, image):
+        if volume is None:
+            yield None
+            return
+        network_name = f"{volume}-verification"
+        network = command("docker", "network", "create", "--internal", network_name,
+                          stage="create recovery database network").decode().strip()
+        name = f"{volume}-verification"
+        try:
+            command("docker", "run", "-d", "--pull", "never", "--name", name, "--network", network,
+                    "--mount", f"type=volume,source={volume},target=/var/lib/mysql",
+                    image, "--event-scheduler=OFF", stage="start recovered database")
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                try:
+                    command("docker", "exec", name, "healthcheck.sh", "--connect", "--innodb_initialized",
+                            stage="check recovered database readiness")
+                except Refusal:
+                    time.sleep(1)
+                else:
+                    break
+            else:
+                raise Refusal("recovered database did not become ready")
+            identifier = command("docker", "inspect", "--format", "{{.Id}}", name,
+                                 stage="identify recovered database").decode().strip()
+            yield identifier
+        finally:
+            try:
+                names = command("docker", "ps", "-a", "--format", "{{.Names}}",
+                                stage="recovery database census").decode().splitlines()
+                if name in names:
+                    command("docker", "rm", "-f", name, stage="remove recovered database container")
+            finally:
+                command("docker", "network", "rm", network, stage="remove recovery database network")
+
+    def migration_preflight(self, record, target, username):
+        frozen, web, database, selection = self.capture_prior_deployment(record)
+        prior, app_volume, database_volume = self.stage_prior_record(record, frozen, web)
+        revisions = {"rollback": installed_head(web["Image"]),
+                     "upgrade": installed_head(target["services"]["pi"]["image"])}
+        require(revisions["upgrade"] != revisions["rollback"], "selected image has no new migration head")
+        reference = next(entry["source"] for entry in target["services"]["pi"]["volumes"]
+                         if entry["target"] == REFERENCE)
+        identity = decode(Path(reference).read_bytes())["identity"]
+        evidence = {}
+
+        def verify(container):
+            prior_state = verify_upgrade_state(container, None, revisions["rollback"])
+            require(prior_state["identity"] == identity, "target configuration differs from the recovered prior state")
+            evidence.update(prior_state)
+            account, password = read_verifier_login(username)
+            try:
+                verify_admin(container, account, password)
+            finally:
+                del password
+
+        try:
+            with self.recovered_database(database_volume, selection["database_image"]) as clone:
+                self.verify_isolated(prior, "pi", clone, verify)
+        finally:
+            for volume in (app_volume, database_volume):
+                if volume:
+                    command("docker", "volume", "rm", volume, stage="remove preflight recovery copy")
+
+        target_evidence = dict(evidence, new_audit="unknown")
+        checksum = hashlib.sha256((record / "pair" / "PAIR.SHA256").read_bytes()).hexdigest()
+        save_verification_plan(record, checksum, revisions, evidence, target_evidence, ())
+        return database, selection
 
     def verify_recovery_record(self, record):
         private_directory(record)

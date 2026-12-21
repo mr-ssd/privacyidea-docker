@@ -511,6 +511,12 @@ main() {
     done
 
     umask 077
+    if [ -n "${PI_BACKUP_DIR:-}" ]; then
+        [ -n "$PAIR_DIRECTORY" ] && [ "$PI_BACKUP_DIR" = "$(dirname -- "$PAIR_DIRECTORY")/backups" ] ||
+            die "private backup output must accompany the paired capture"
+        BACKUP_DIR=$PI_BACKUP_DIR
+        LOCK_DIR="$BACKUP_DIR/.lock"
+    fi
 
     # Encryption fails closed before anything is written.
     if [ "$ENCRYPT" = 1 ]; then
