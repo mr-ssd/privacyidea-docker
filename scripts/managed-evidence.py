@@ -86,7 +86,7 @@ def inspect(config):
     return {
         "identity": {
             "database": [url.drivername, url.username, url.host, url.port, database],
-            "state": str(Path(config["PI_DATA_DIR"]).resolve()),
+            "state": str(Path(config.get("PI_DATA_DIR", os.environ.get("PI_DATA_DIR", "/data/privacyidea"))).resolve()),
             "keys": {name: str(Path(config[name]).resolve()) for name in KEY_FIELDS},
         },
         "revision": heads[0],
